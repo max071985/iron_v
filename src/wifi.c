@@ -616,6 +616,28 @@ wifi_status_t wifi_init(void)
 }
 
 
+void wifi_ssid_printable(const char *ssid, char out[WIFI_MAX_SSID_LEN + 1U])
+{
+    size_t n = 0U;
+    while (n < WIFI_MAX_SSID_LEN && ssid[n] != '\0')
+    {
+        uint8_t c = (uint8_t)ssid[n];
+        out[n++] = (c < WIFI_SSID_PRINT_MIN || c > WIFI_SSID_PRINT_MAX) ? '?' : (char)c;
+    }
+    out[n] = '\0';
+}
+
+void wifi_print_ssid(const char *ssid)
+{
+#if defined(__riscv)
+    char safe[WIFI_MAX_SSID_LEN + 1U];
+    wifi_ssid_printable(ssid, safe);
+    console_puts(safe);
+#else
+    (void)ssid;
+#endif
+}
+
 /* ========================================================================= */
 /* Zero-Copy Packet Reception & Transmission                                 */
 /* ========================================================================= */
@@ -941,7 +963,7 @@ wifi_status_t wifi_scan(const char *ssid, uint8_t channel, bool passive, uint32_
     if (ssid != NULL && ssid[0] != '\0')
     {
         console_puts(" for SSID '");
-        console_puts(ssid);
+        wifi_print_ssid(ssid);
         console_puts("'");
     }
     console_puts("...\r\n");
@@ -1028,7 +1050,7 @@ wifi_status_t wifi_scan(const char *ssid, uint8_t channel, bool passive, uint32_
             console_puts("  #");
             put_dec((uint32_t)(i + 1U));
             console_puts(": '");
-            console_puts((char *)recs[i].ssid);
+            wifi_print_ssid((char *)recs[i].ssid);
             console_puts("' Chan=");
             put_dec((uint32_t)recs[i].primary);
             console_puts(" RSSI=");
@@ -1124,7 +1146,7 @@ static void wifi_promiscuous_rx_callback(void *buf, wifi_promiscuous_pkt_type_t 
                     if (ssid_buf[0] != '\0')
                     {
                         console_puts(" SSID='");
-                        console_puts(ssid_buf);
+                        wifi_print_ssid(ssid_buf);
                         console_puts("'");
                     }
                     console_puts("\r\n");
@@ -1718,7 +1740,7 @@ static wifi_status_t wifi_sta_begin(const char *ssid, const char *password, uint
         wifi_fence();
 
         console_puts("[Wi-Fi] Connecting to '");
-        console_puts(ssid);
+        wifi_print_ssid(ssid);
         if (channel > 0U)
         {
             console_puts("' on channel ");

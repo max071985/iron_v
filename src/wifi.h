@@ -32,6 +32,8 @@
 #define WIFI_FRAME_MIN_LEN               14U
 #define WIFI_FRAME_MAX_LEN               1536U
 #define WIFI_MAX_SSID_LEN                32U
+#define WIFI_SSID_PRINT_MIN              0x20U   /* printable ASCII, see wifi_print_ssid() */
+#define WIFI_SSID_PRINT_MAX              0x7EU
 #define WIFI_MAX_PASSPHRASE_LEN          64U
 #define WIFI_SCAN_DEFAULT_DURATION_MS    20000U
 #define WIFI_SCAN_CHANNEL_DWELL_MS       1500U
@@ -226,6 +228,11 @@ const net_packet_t *wifi_get_rx_packet(uint32_t index);
 
 /* Event Handling from Vendor Wi-Fi Stack */
 void wifi_handle_vendor_event(int32_t event_id, void *event_data);
+
+/* SSIDs come from the air: control and non-ASCII bytes become '?' so a name cannot drive the
+ * terminal. wifi_print_ssid() writes that to the console; every SSID printed there goes through it */
+void wifi_ssid_printable(const char *ssid, char out[WIFI_MAX_SSID_LEN + 1U]);
+void wifi_print_ssid(const char *ssid);
 
 /* Active/Passive Scanning & Sniffing */
 wifi_status_t wifi_scan(const char *ssid, uint8_t channel, bool passive, uint32_t duration_ms) FLASH_TEXT_ATTR;

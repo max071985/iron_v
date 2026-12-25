@@ -2168,7 +2168,7 @@ void shell_execute(char *input_buffer)
 
                 const char *use_ssid = (ssid_buf[0] != '\0') ? ssid_buf : WIFI_DEFAULT_AP_SSID;
                 console_puts("Starting SoftAP (SSID: '");
-                console_puts(use_ssid);
+                wifi_print_ssid(use_ssid);
                 console_puts("', Channel: ");
                 put_dec((uint32_t)chan);
                 console_puts(")...\r\n");
@@ -2237,7 +2237,7 @@ void shell_execute(char *input_buffer)
                 console_puts("SoftAP Status: ");
                 console_puts(active ? "ACTIVE\r\n" : "INACTIVE\r\n");
                 console_puts("  SSID:        ");
-                console_puts(wifi_get_ap_ssid());
+                wifi_print_ssid(wifi_get_ap_ssid());
                 console_puts("\r\n  Channel:     ");
                 put_dec((uint32_t)wifi_get_ap_channel());
 #if defined(__riscv)
@@ -2907,7 +2907,7 @@ void shell_execute(char *input_buffer)
                         console_puts("Warning: flash write failed, not saved yet (will retry).\r\n");
                     }
                     console_puts("Provisioning credentials saved to NVS for SSID: '");
-                    console_puts(ssid);
+                    wifi_print_ssid(ssid);
                     console_puts("'\r\n");
                 }
                 else
@@ -2929,7 +2929,7 @@ void shell_execute(char *input_buffer)
             {
                 console_puts("Configured Wi-Fi Credentials:\r\n");
                 console_puts("  SSID:        '");
-                console_puts(creds.ssid);
+                wifi_print_ssid(creds.ssid);
                 console_puts("'\r\n");
                 console_puts("  Provisioned: YES\r\n");
             }
@@ -3025,7 +3025,7 @@ void shell_execute(char *input_buffer)
                 else
                 {
                     console_puts("Initiating WPA2-PSK connection to '");
-                    console_puts(ssid);
+                    wifi_print_ssid(ssid);
                     if (chan > 0U)
                     {
                         console_puts("' (channel ");

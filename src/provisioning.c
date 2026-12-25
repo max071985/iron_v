@@ -1239,7 +1239,7 @@ void provisioning_print_status(void)
     console_puts(" Active SSID:  ");
     if (s_prov_creds.provisioned && s_prov_creds.ssid[0] != '\0')
     {
-        console_puts(s_prov_creds.ssid);
+        wifi_print_ssid(s_prov_creds.ssid);
     }
     else
     {
@@ -1247,7 +1247,7 @@ void provisioning_print_status(void)
     }
     console_puts("\r\n");
     console_puts(" SoftAP SSID:  ");
-    console_puts(wifi_get_ap_ssid());
+    wifi_print_ssid(wifi_get_ap_ssid());
     console_puts("\r\n");
     console_puts(" SoftAP State: ");
     console_puts(wifi_is_ap_active() ? "BROADCASTING" : "STANDBY");
@@ -1359,7 +1359,7 @@ void provisioning_print_scan(void)
             prov_u32_to_dec((uint32_t)(i + 1U), num, sizeof(num));
             console_puts(num);
             console_puts(": '");
-            console_puts(s_prov_scan_items[i].ssid);
+            wifi_print_ssid(s_prov_scan_items[i].ssid);
             console_puts("' | RSSI: ");
             prov_i32_to_dec((int32_t)s_prov_scan_items[i].rssi, num, sizeof(num));
             console_puts(num);

@@ -1542,7 +1542,7 @@ void wpa2_client_print_status(void)
     console_puts("\r\n  Last Failure:        ");
     console_puts(wpa2_fail_to_str(s_wpa2_telem.last_fail));
     console_puts("\r\n  Target SSID:         ");
-    console_puts(s_wpa2_telem.target_ssid);
+    wifi_print_ssid(s_wpa2_telem.target_ssid);
     console_puts("\r\n  Target BSSID:        ");
     const char hex_chars[] = "0123456789abcdef";
     for (uint32_t i = 0U; i < WPA2_MAC_ADDR_LEN; i++)

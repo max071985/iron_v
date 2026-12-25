@@ -267,6 +267,16 @@ static void test_full_length_credentials(void)
 }
 
 /* SoftAP and manual scan stay inside the world-safe channels; joining a channel 13 AP stays possible */
+/* An SSID from the air must not drive the terminal */
+static void test_ssid_printable(void)
+{
+    char out[WIFI_MAX_SSID_LEN + 1U];
+    wifi_ssid_printable("net\x1b[2J\r\n\x7f\x80\xff ~!", out);
+    REGRESS_ASSERT(strcmp(out, "net?[2J????? ~!") == 0, "control and high bytes replaced");
+    wifi_ssid_printable("0123456789abcdefghijklmnopqrstuvXYZ", out);
+    REGRESS_ASSERT(strcmp(out, "0123456789abcdefghijklmnopqrstuv") == 0, "at most 32 bytes");
+}
+
 static void test_world_safe_channels(void)
 {
     bool ap_was_active = wifi_is_ap_active();
@@ -438,6 +448,7 @@ void regress_wifi(void)
     test_group_rekey_install_failure();
     test_ptk_rekey_install_failure();
     test_full_length_credentials();
+    test_ssid_printable();
     test_world_safe_channels();
     test_wait_feed_decision();
     test_missing_beacon_ie();

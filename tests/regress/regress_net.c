@@ -83,6 +83,7 @@ static struct {
 static uint32_t s_rn_now = 1000000U;
 static uint32_t s_rn_rx;       /* bytes delivered to the application */
 static uint32_t s_rn_errs;     /* err_cb calls */
+static bool     s_rn_refuse;   /* the driver has no TX buffer */
 
 static bool rn_tx_hook(const uint8_t *frame, uint16_t len)
 {
@@ -90,6 +91,10 @@ static bool rn_tx_hook(const uint8_t *frame, uint16_t len)
     if (len < ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN || ip->protocol != IPV4_PROTO_TCP)
     {
         return true;
+    }
+    if (s_rn_refuse)
+    {
+        return false;
     }
     const tcp_header_t *t = (const tcp_header_t *)(frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN);
     uint16_t hlen = (uint16_t)((t->data_offset_reserved >> TCP_DATA_OFFSET_SHIFT) * TCP_HDR_WORD_BYTES);
@@ -337,6 +342,39 @@ static void rn_zero_window(void)
     c = rn_stall(2202U, &s1);
     rn_probe_for(c, 2202U, s1, TCP_PERSIST_MAX_MS + 2U * TCP_RTO_MAX_MS, true);
     REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "a window closed beyond the overall limit drops the connection");
+}
+
+/* A segment the driver refuses is retried after 20 ms, whatever timer or window update comes in between */
+static void rn_tx_refused(void)
+{
+    uint32_t s1;
+    tcp_pcb_t *c = rn_stall(2250U, &s1);
+    s_rn_refuse = true;
+    rn_advance(c->rto_ms);
+    REGRESS_ASSERT(c->tx_blocked, "window probe refused by the driver");
+    s_rn_refuse = false;
+    s_rn.frames = 0U;
+    rn_seg(2250U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.len == 7U && c->rtx_armed && !c->tx_blocked,
+                   "window reopens meanwhile: the data still goes out");
+
+    c = rn_stall(2251U, &s1);
+    s_rn_refuse = true;
+    rn_advance(c->rto_ms);
+    s_rn_refuse = false;
+    s_rn.frames = 0U;
+    rn_advance(TCP_TX_BLOCKED_RETRY_MS);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.len == 1U, "refused probe repeated after the short retry");
+
+    c = rn_open(2252U, &s1);
+    (void)tcp_write(c, "LOST", 4U);
+    s_rn_refuse = true;
+    rn_advance(c->rto_ms);
+    s_rn_refuse = false;
+    s_rn.frames = 0U;
+    rn_advance(TCP_TX_BLOCKED_RETRY_MS);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.seq == s1 && s_rn.len == 4U,
+                   "refused retransmission repeated after the short retry, not at the next RTO");
 }
 
 /* Accepts a SYN carrying opt, then sends 2000 bytes; returns the first segment's payload length */
@@ -763,6 +801,7 @@ void regress_net(void)
     rn_syn_flood();
     rn_rst();
     rn_zero_window();
+    rn_tx_refused();
     rn_mss();
     rn_data_needs_ack();
     wifi_host_set_tx_hook(NULL);

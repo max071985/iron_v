@@ -385,6 +385,19 @@ static bool tcp_state_can_send_data(tcp_state_t st)
            st == TCP_STATE_CLOSING || st == TCP_STATE_LAST_ACK;
 }
 
+/* The next tcp_output starts again at the oldest unacknowledged byte */
+static void tcp_go_back(tcp_pcb_t *pcb)
+{
+    pcb->snd_nxt = pcb->snd_una;
+    if (pcb->fin_sent && pcb->snd_una != pcb->snd_max)
+    {
+        pcb->fin_sent = false;
+    }
+    pcb->rtx_armed = false;
+    pcb->tx_blocked = false;   /* its retry timer is the one just disarmed */
+    pcb->rtt_active = false;
+}
+
 /* Sends buffered data from snd_nxt within min(peer window, cwnd), then the FIN if queued.
  * probe: zero window, send one byte anyway (persist). A TX error counts as a loss: the timer resends. */
 static void tcp_output(tcp_pcb_t *pcb, bool probe)
@@ -969,13 +982,7 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
         /* The window opened: what the probes sent was refused, send it now instead of at the backed-off RTO */
         pcb->persisting = false;
         pcb->retries = 0U;
-        pcb->snd_nxt = pcb->snd_una;
-        if (pcb->fin_sent && pcb->snd_una != pcb->snd_max)
-        {
-            pcb->fin_sent = false;
-        }
-        pcb->rtx_armed = false;
-        pcb->rtt_active = false;
+        tcp_go_back(pcb);
         uint32_t rto = (pcb->srtt_ms != 0U) ? (pcb->srtt_ms + TCP_RTT_VAR_FACTOR * pcb->rttvar_ms)
                                             : TCP_RTO_INITIAL_MS;
         pcb->rto_ms = (rto < TCP_RTO_MIN_MS) ? TCP_RTO_MIN_MS : TCP_MIN(rto, (uint32_t)TCP_RTO_MAX_MS);
@@ -1475,14 +1482,13 @@ static void tcp_on_rto(tcp_pcb_t *pcb, uint32_t now)
     }
     else
     {
-        pcb->snd_nxt = pcb->snd_una;   /* go back: cwnd lets one segment out, ACKs open it again */
-        if (pcb->fin_sent && pcb->snd_una != pcb->snd_max)
-        {
-            pcb->fin_sent = false;
-        }
+        tcp_go_back(pcb);   /* cwnd lets one segment out, ACKs open it again */
         tcp_output(pcb, pcb->snd_wnd == 0U);
     }
-    tcp_rtx_arm(pcb, now);
+    if (!pcb->rtx_armed)   /* tcp_output armed it: the RTO, or the short retry if the driver refused */
+    {
+        tcp_rtx_arm(pcb, now);
+    }
 }
 
 void tcp_tick(void)
@@ -1500,7 +1506,7 @@ void tcp_tick(void)
             {
                 pcb->tx_blocked = false;
                 pcb->rtx_armed = false;
-                tcp_output(pcb, false);
+                tcp_output(pcb, pcb->snd_wnd == 0U);   /* the refused segment may have been a probe */
                 if (!pcb->rtx_armed && pcb->snd_una != pcb->snd_max)
                 {
                     tcp_rtx_arm(pcb, now);   /* earlier segments still in flight */

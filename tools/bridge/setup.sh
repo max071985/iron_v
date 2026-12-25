@@ -45,6 +45,9 @@ ha_api() { # method path [curl args]
 # ha_http.py inside the HA container; the token travels in the environment, not on a command line.
 ha_ws() { HA_TOKEN="$(cat "$TOKEN")" "$RUNTIME" exec -i -e HA_TOKEN ironv-homeassistant python3 - "$@" < ha_http.py; }
 
+# Docker has no `container exists`; inspect works with both
+is_running() { [ "$("$RUNTIME" container inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+
 set_secret() { # key value
     sed -i "s|^$1:.*|$1: \"$2\"|" "$SECRETS"
 }
@@ -69,14 +72,31 @@ cmd_init() {
 
     # Password file (hashes only), rebuilt when missing or older than the credentials. Written inside the
     # container: after the first start the broker owns mosquitto/ (rootless podman maps it to a sub-UID).
+    # mosquitto_passwd -U hashes a user:password file, so no password is a command-line argument; the plain
+    # file stays in the throwaway container.
+    local rebuilt=
     if [ ! -s mosquitto/passwd ] || [ "$CRED" -nt mosquitto/passwd ]; then
+        case "$MQTT_BOARD_PASS$MQTT_HA_PASS" in
+            *[:[:space:]]*) die "$CRED: a password must not contain ':' or whitespace" ;;
+        esac
         "$RUNTIME" run --rm --env-file "$CRED" -v "$PWD/mosquitto:/m:Z" "$IMAGE" sh -c '
-            rm -f /m/passwd && touch /m/passwd && chmod 0600 /m/passwd &&
-            mosquitto_passwd -b /m/passwd "$MQTT_BOARD_USER" "$MQTT_BOARD_PASS" &&
-            mosquitto_passwd -b /m/passwd "$MQTT_HA_USER" "$MQTT_HA_PASS" &&
+            umask 077 &&
+            printf "%s:%s\n" "$MQTT_BOARD_USER" "$MQTT_BOARD_PASS" "$MQTT_HA_USER" "$MQTT_HA_PASS" > /tmp/passwd &&
+            mosquitto_passwd -U /tmp/passwd &&
+            rm -f /m/passwd && cp /tmp/passwd /m/passwd && chmod 0600 /m/passwd &&
             chown mosquitto:mosquitto /m/passwd' >/dev/null
         echo "mosquitto/passwd: users $MQTT_BOARD_USER, $MQTT_HA_USER"
-        if "$RUNTIME" container exists ironv-mosquitto 2>/dev/null; then
+        rebuilt=1
+    fi
+
+    # The file was replaced, not rewritten: a running container holds the old one until it restarts (a stopped
+    # one picks up the new file when it starts)
+    if is_running ironv-mosquitto; then
+        # A container from before the ACL keeps its old mounts, and a restart would not start the broker
+        if ! "$RUNTIME" container inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' ironv-mosquitto |
+            grep -qx /ironv/acl; then
+            echo "ironv-mosquitto has no ACL yet; re-create it: $RUNTIME compose down && $RUNTIME compose up -d"
+        elif [ -n "$rebuilt" ]; then
             "$RUNTIME" restart ironv-mosquitto >/dev/null
             echo "restarted ironv-mosquitto (new password file)"
         fi
@@ -117,15 +137,39 @@ d = json.load(sys.stdin)
 print("HA: MQTT integration", d.get("type"), d.get("title", ""), d.get("errors") or "")'
 }
 
+# HTTP status of the GET in the last line, the body before it. $1 is the URL.
+http_get() { curl -sS --noproxy '*' --max-time "${2:-10}" -w '\n%{http_code}' "$1"; }
+
 cmd_board() {
     load_cred
-    local addr="${1:-iron-v.local}" board_ip host_ip
+    local addr="${1:-iron-v.local}" board_ip host_ip reply device mac answer
     board_ip="$(getent ahostsv4 "$addr" | awk 'NR == 1 { print $1 }')"
     [ -n "$board_ip" ] || die "cannot resolve $addr"
     host_ip="$(local_ip "$board_ip")"
+    # Nothing is sent until the address answers like a board. This is no authentication (README).
+    reply="$(http_get "http://$board_ip/api/v1/device")" || die "no answer from http://$board_ip/api/v1/device"
+    [ "${reply##*$'\n'}" = 200 ] || die "http://$board_ip/api/v1/device: HTTP ${reply##*$'\n'}; is this the board?"
+    # device_id comes from the network: checked before it reaches the terminal
+    device="$(printf '%s' "${reply%$'\n'*}" | python3 -I -c '
+import json, re, sys
+d = json.load(sys.stdin).get("device_id")
+if not isinstance(d, str) or not re.fullmatch("[A-Za-z0-9_-]{1,64}", d):
+    sys.exit(1)
+print(d)' 2>/dev/null)" || die "http://$board_ip/api/v1/device has no valid device_id; is this the board?"
     # The MQTT client is an optional firmware module (src/modules/mqtt/README.md): no module, no /api/v1/mqtt
-    if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://$board_ip/api/v1/mqtt")" = 404 ]; then
-        die "the board's image has no MQTT module; build it with MODULES_ADD=mqtt in .config (src/modules/mqtt/README.md)"
+    reply="$(http_get "http://$board_ip/api/v1/mqtt")" || die "no answer from http://$board_ip/api/v1/mqtt"
+    case "${reply##*$'\n'}" in
+        200) ;;
+        404) die "the board's image has no MQTT module; build it with MODULES_ADD=mqtt in .config (src/modules/mqtt/README.md)" ;;
+        *)   die "http://$board_ip/api/v1/mqtt: HTTP ${reply##*$'\n'}" ;;
+    esac
+    mac="$(ip -4 neigh show "$board_ip" 2>/dev/null | sed -n 's/.* lladdr \([0-9a-f:]*\).*/\1/p;q')" || mac=
+    echo "board: IP $board_ip, MAC ${mac:-unknown}, device_id $device"
+    # A name is answered by whoever claims it on the LAN: confirm before the password goes there
+    if [ -z "${1:-}" ]; then
+        [ -t 0 ] || die "no terminal to confirm on; check the device and pass its address: ./setup.sh board <ip>"
+        read -r -p "send the broker password to this device? [y/N] " answer || answer=
+        case "$answer" in y|Y) ;; *) die "nothing sent" ;; esac
     fi
     # Body built by the printf builtin and sent on stdin: the password never appears in a process list.
     # The board answers with its GET view, which has no password (has_password only).
@@ -154,9 +198,35 @@ cmd_http() {
     ha_ws show
 }
 
+# Until the owner account exists, whoever opens HA first can create it: never publish such an instance.
+require_onboarded() {
+    local reply code
+    reply="$(http_get "$HA_URL/api/onboarding" 15)" ||
+        die "cannot reach HA at $HA_URL; start it and create the owner account first (README step 3)"
+    code="${reply##*$'\n'}"
+    # Once every onboarding step is done, HA (2026.9) no longer serves that view after a restart. /auth/providers
+    # answers 400 while there is no owner, so it tells a finished HA from a server that just has no such path.
+    if [ "$code" = 404 ]; then
+        reply="$(http_get "$HA_URL/auth/providers" 15)" || die "cannot reach HA at $HA_URL"
+        if [ "${reply##*$'\n'}" != 200 ] || ! printf '%s' "${reply%$'\n'*}" | python3 -I -c '
+import json, sys
+sys.exit(not isinstance(json.load(sys.stdin).get("providers"), list))' 2>/dev/null; then
+            die "cannot tell whether HA at $HA_URL has an owner account; not publishing"
+        fi
+        return
+    fi
+    [ "$code" = 200 ] || die "$HA_URL/api/onboarding: HTTP $code; not publishing"
+    # [{"step": "user", "done": true}, ...]
+    printf '%s' "${reply%$'\n'*}" | python3 -I -c '
+import json, sys
+sys.exit(not any(s["step"] == "user" and s["done"] is True for s in json.load(sys.stdin)))' 2>/dev/null ||
+        die "HA has no owner account yet; create it first (README step 3)"
+}
+
 cmd_funnel() {
     command -v tailscale >/dev/null || die "tailscale not installed (README step 1)"
     [ -f "$SECRETS" ] || die "$SECRETS missing; run ./setup.sh first"
+    require_onboarded
     # Public https://<pc>.<tailnet>.ts.net:443 -> HA on this PC (trusted proxy 127.0.0.1: ./setup.sh http).
     # On a tailnet without HTTPS/Funnel this prints a one-click enable link and waits for it.
     tailscale funnel --bg "http://127.0.0.1:$HA_PORT"
@@ -180,8 +250,12 @@ cmd_google() {
 cmd_check() {
     load_cred
     echo "== retained on the broker (ironv/#, homeassistant/#)"
-    "$RUNTIME" exec ironv-mosquitto mosquitto_sub -h 127.0.0.1 -p "$BROKER_PORT" \
-        -u "$MQTT_HA_USER" -P "$MQTT_HA_PASS" -t 'ironv/#' -t 'homeassistant/#' -v --retained-only -W 3 || true
+    # Login from a client config file written from stdin, so the password is in no process's arguments
+    printf '%s\n' "-u $MQTT_HA_USER" "-P $MQTT_HA_PASS" |
+        "$RUNTIME" exec -i ironv-mosquitto sh -c '
+            umask 077; d=$(mktemp -d) || exit 1; trap "rm -rf $d" EXIT
+            cat > "$d/mosquitto_sub" && XDG_CONFIG_HOME=$d mosquitto_sub -h 127.0.0.1 -p "$1" \
+                -t "ironv/#" -t "homeassistant/#" -v --retained-only -W 3' sh "$BROKER_PORT" || true
     [ -s "$TOKEN" ] || { echo "(no $TOKEN: HA state skipped)"; return; }
     echo "== HA $ENTITY"
     ha_api GET "/api/states/$ENTITY" | python3 -I -c '

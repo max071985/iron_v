@@ -4,7 +4,8 @@
 # profile (profiles/<PROFILE>.config, default light) and then .config, and turns both into
 # build/<profile>/gen/config_gen.h, which overrides the defaults in src/config.h. Keys you
 # leave out keep their defaults; .config applies to every profile you build.
-# Format: KEY=VALUE, one per line, no quotes (everything after '=' is the value).
+# Format: KEY=VALUE, one per line, no quotes (everything after '=' is the value). Spaces around values are
+# trimmed, except in SSIDs and passphrases: there leading and trailing spaces are part of the value.
 
 # Device name on the LAN: http://<HOSTNAME>.local (mDNS) and the DNS name on the SoftAP.
 # Lowercase letters, digits and inner hyphens, up to 32 characters. Default: iron-v

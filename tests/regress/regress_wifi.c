@@ -83,12 +83,17 @@ static void sta_snonce(uint8_t *out)
     memcpy(out, ((const eapol_key_header_t *)f)->key_nonce, WPA2_NONCE_LEN);
 }
 
-static void sta_tx_done(void)
+static void sta_tx_result(bool failed)
 {
     uint8_t m[256];
     uint16_t n = (uint16_t)(g_wpa_drv_host.last_tx_len - sizeof(eapol_eth_hdr_t));
     memcpy(m, g_wpa_drv_host.last_tx + sizeof(eapol_eth_hdr_t), n);
-    wpa2_client_eapol_txdone(m, n, false);
+    wpa2_client_eapol_txdone(m, n, failed);
+}
+
+static void sta_tx_done(void)
+{
+    sta_tx_result(false);
 }
 
 static wpa2_status_t ap_m1(const uint8_t *anonce)
@@ -144,6 +149,34 @@ static void ap_setup(void)
     memcpy(s_sta, t.local_mac, sizeof(s_sta));
     wpa2_crypto_pbkdf2_sha1("password", "IEEE", WPA2_PBKDF2_ITERATIONS, s_pmk_ieee);
     s_replay = 0U;
+}
+
+/* The driver could not send M4: no key goes in, and the AP's next M3 completes the join */
+static void test_m4_tx_failure_recovers(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t f[256];
+    uint8_t kd[128];
+    wpa2_ptk_t p;
+    wpa2_telemetry_t t;
+    memset(an, 0x33, sizeof(an));
+
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    uint16_t k = ap_kd(kd, p.kek, true, 0x11U, 1U);
+    uint16_t n = ap_frame(f, WPA2_MSG3_KEY_INFO_NOMINAL, an, kd, k, p.kck);
+    REGRESS_ASSERT(wpa2_client_rx_eapol(s_ap, f, n) == WPA2_OK, "M3 accepted");
+    sta_tx_result(true);
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.last_fail == WPA2_FAIL_M4_TX && !wpa2_client_is_authenticated() &&
+                   g_wpa_drv_host.set_key_calls == 0U, "failed M4: no key installed");
+    REGRESS_ASSERT(ap_m3(an, &p, 0x11U, 1U) == WPA2_OK && wpa2_client_is_authenticated() &&
+                   g_wpa_drv_host.set_key_calls == 2U && g_wpa_drv_host.auth_done_calls == 1U,
+                   "the retransmitted M3 completes the join");
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.last_fail == WPA2_FAIL_NONE, "failure cleared");
 }
 
 static void test_key_reinstallation(void)
@@ -289,6 +322,7 @@ void regress_wifi(void)
 {
     printf("  [TEST] regressions: wifi...\n");
     test_key_reinstallation();
+    test_m4_tx_failure_recovers();
     test_full_length_credentials();
     test_world_safe_channels();
     test_wait_feed_decision();

@@ -135,6 +135,27 @@ void tcp_sndbuf_peak_reset(void)
     s_sndbuf_peak_chunks = TCP_SNDBUF_CHUNKS - tcp_sndbuf_free_chunks();
 }
 
+/* Free chunks this connection may take. The outbound reserve is open to tcp_connect() connections only;
+ * chunks they already hold count towards it. */
+static uint32_t tcp_sndbuf_available_chunks(const tcp_pcb_t *pcb)
+{
+    uint32_t free_chunks = tcp_sndbuf_free_chunks();
+    if (pcb->active_open)
+    {
+        return free_chunks;
+    }
+    uint32_t outbound = 0U;
+    for (uint32_t i = 0U; i < TCP_MAX_PCBS; i++)
+    {
+        if (s_tcp_pcbs[i].active_open)
+        {
+            outbound += s_tcp_pcbs[i].sndbuf_chunk_count;
+        }
+    }
+    uint32_t reserve = TCP_SNDBUF_OUTBOUND_CHUNKS - TCP_MIN(outbound, TCP_SNDBUF_OUTBOUND_CHUNKS);
+    return free_chunks - TCP_MIN(free_chunks, reserve);
+}
+
 uint32_t tcp_sndbuf_space(const tcp_pcb_t *pcb)
 {
     if (pcb == NULL)
@@ -143,7 +164,7 @@ uint32_t tcp_sndbuf_space(const tcp_pcb_t *pcb)
     }
     uint32_t chain_end = (uint32_t)pcb->sndbuf_head + pcb->sndbuf_len;
     uint32_t tail_room = (uint32_t)pcb->sndbuf_chunk_count * TCP_SNDBUF_CHUNK_SIZE - chain_end;
-    uint32_t more_chunks = TCP_MIN(tcp_sndbuf_free_chunks(),
+    uint32_t more_chunks = TCP_MIN(tcp_sndbuf_available_chunks(pcb),
                                    TCP_SNDBUF_PCB_MAX_CHUNKS - (uint32_t)pcb->sndbuf_chunk_count);
     uint32_t room = tail_room + more_chunks * TCP_SNDBUF_CHUNK_SIZE;
     return TCP_MIN(room, TCP_SNDBUF_PCB_MAX_BYTES - (uint32_t)pcb->sndbuf_len);

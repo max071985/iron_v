@@ -44,7 +44,10 @@
 /* Send buffer (REV-13): unacknowledged data is kept for retransmission in chunks of a shared pool, so a
  * 4 KB HTTP response and a small persistent backlog fit together without a 4 KB buffer per PCB */
 #define TCP_SNDBUF_CHUNK_SIZE            256U
-#define TCP_SNDBUF_CHUNKS                24U           /* pool: 6 KB */
+#define TCP_SNDBUF_SHARED_CHUNKS         24U           /* any connection: 6 KB */
+/* Only for tcp_connect() connections: one MQTT session start (discovery, states, SUBSCRIBE) */
+#define TCP_SNDBUF_OUTBOUND_CHUNKS       5U
+#define TCP_SNDBUF_CHUNKS                (TCP_SNDBUF_SHARED_CHUNKS + TCP_SNDBUF_OUTBOUND_CHUNKS)
 #define TCP_SNDBUF_PCB_MAX_BYTES         4096U         /* one PCB's backlog (HTTP_RESPONSE_BUF_SIZE) */
 #define TCP_SNDBUF_PCB_MAX_CHUNKS        ((TCP_SNDBUF_PCB_MAX_BYTES / TCP_SNDBUF_CHUNK_SIZE) + 1U)
 #define TCP_SNDBUF_NO_CHUNK              0xFFU

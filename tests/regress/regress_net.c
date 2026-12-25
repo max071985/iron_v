@@ -397,6 +397,29 @@ static void rn_slow_reader(void)
                    "a client reading 100 bytes every 20 s gets the whole page");
 }
 
+/* Server connections that never read cannot use up the send pool of the outbound (MQTT) connection */
+static void rn_pool_reserve(void)
+{
+    static const uint8_t page[TCP_SNDBUF_PCB_MAX_BYTES];
+    (void)rn_listen();
+    tcp_pcb_t *m = tcp_new();
+    (void)tcp_connect(m, RN_PEER_IP, 1883U);
+    rn_seg(1883U, m->local_port, RN_PEER_ISN, m->snd_max, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    uint32_t taken = 0U;
+    for (uint16_t i = 0U; i < 6U; i++)
+    {
+        uint32_t s1 = rn_syn((uint16_t)(2230U + i));
+        rn_ack((uint16_t)(2230U + i), s1);
+        tcp_pcb_t *c = rn_find((uint16_t)(2230U + i));
+        uint32_t n = tcp_sndbuf_space(c);
+        taken += n;
+        (void)tcp_write(c, page, (uint16_t)n);
+    }
+    REGRESS_ASSERT(taken == TCP_SNDBUF_SHARED_CHUNKS * TCP_SNDBUF_CHUNK_SIZE, "six clients take the shared part");
+    REGRESS_ASSERT(tcp_write(m, page, TCP_SNDBUF_OUTBOUND_CHUNKS * TCP_SNDBUF_CHUNK_SIZE) == TCP_OK,
+                   "the outbound connection still gets its reserve");
+}
+
 /* A segment the driver refuses is retried after 20 ms, whatever timer or window update comes in between */
 static void rn_tx_refused(void)
 {
@@ -1029,6 +1052,7 @@ void regress_net(void)
     rn_window_toggle(5000U);
     rn_window_toggle(500U);
     rn_slow_reader();
+    rn_pool_reserve();
     rn_tx_refused();
     rn_mss();
     rn_data_needs_ack();

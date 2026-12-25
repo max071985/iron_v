@@ -3453,19 +3453,21 @@ static void test_tcp_reliability(void)
     uint32_t full0 = tt.sndbuf_full;
     TEST_ASSERT(tcp_write(a, big, sizeof(big)) == TCP_OK, "4 KB response buffered");
     TEST_ASSERT(tcp_write(a, big, 1U) == TCP_ERR_MEM, "per-connection cap");
-    uint32_t left = TCP_SNDBUF_CHUNKS * TCP_SNDBUF_CHUNK_SIZE - TCP_SNDBUF_PCB_MAX_BYTES;
+    uint32_t left = TCP_SNDBUF_SHARED_CHUNKS * TCP_SNDBUF_CHUNK_SIZE - TCP_SNDBUF_PCB_MAX_BYTES;
     TEST_ASSERT(tcp_sndbuf_space(b) == left && tcp_write(b, big, (uint16_t)(left + 1U)) == TCP_ERR_MEM,
                 "pool exhaustion refuses the whole write");
-    TEST_ASSERT(tcp_write(b, big, (uint16_t)left) == TCP_OK && tcp_sndbuf_free_chunks() == 0U, "the rest of the pool fits");
+    TEST_ASSERT(tcp_write(b, big, (uint16_t)left) == TCP_OK && tcp_sndbuf_free_chunks() == TCP_SNDBUF_OUTBOUND_CHUNKS,
+                "the rest of the pool fits");
     tcp_sndbuf_usage(&pool_now, &pool_peak);
-    TEST_ASSERT(pool_now == TCP_SNDBUF_CHUNKS && pool_peak == TCP_SNDBUF_CHUNKS, "send-pool usage and peak: all chunks");
+    TEST_ASSERT(pool_now == TCP_SNDBUF_SHARED_CHUNKS && pool_peak == TCP_SNDBUF_SHARED_CHUNKS,
+                "send-pool usage and peak: all shared chunks");
     tcp_get_telemetry(&tt);
     TEST_ASSERT(tt.sndbuf_full == full0 + 2U, "refusals counted");
     tcp_abort(a);
     tcp_abort(b);
     TEST_ASSERT(tcp_sndbuf_free_chunks() == TCP_SNDBUF_CHUNKS, "abort returns the buffers");
     tcp_sndbuf_usage(&pool_now, &pool_peak);
-    TEST_ASSERT(pool_now == 0U && pool_peak == TCP_SNDBUF_CHUNKS, "peak kept after the buffers return");
+    TEST_ASSERT(pool_now == 0U && pool_peak == TCP_SNDBUF_SHARED_CHUNKS, "peak kept after the buffers return");
     tcp_sndbuf_peak_reset();
     tcp_sndbuf_usage(&pool_now, &pool_peak);
     TEST_ASSERT(pool_peak == 0U, "peak reset to the current use");

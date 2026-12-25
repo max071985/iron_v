@@ -141,7 +141,8 @@ typedef enum {
     WPA2_FAIL_IE_MISMATCH,          /* RSN IE in M3 differs from the beacon */
     WPA2_FAIL_BAD_KEY_DATA,         /* key data not decryptable or no CCMP GTK */
     WPA2_FAIL_M4_TX,                /* blob reported M4 TX failure */
-    WPA2_FAIL_KEY_INSTALL           /* the driver refused the PTK or GTK */
+    WPA2_FAIL_KEY_INSTALL,          /* the driver refused the PTK or GTK */
+    WPA2_FAIL_M3_MIC                /* only M3s with a wrong MIC came: forged frames, not the passphrase */
 } wpa2_fail_t;
 
 /* ========================================================================= */

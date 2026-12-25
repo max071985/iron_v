@@ -60,6 +60,7 @@ static uint8_t          s_installed_gtk_mask = 0U;
 static bool             s_leave_pending = false;  /* a key or its M4 failed: wpa2_client_tick() leaves */
 static uint8_t          s_last_replay[WPA2_REPLAY_LEN];
 static bool             s_replay_set = false;     /* set by the first frame with a valid MIC */
+static bool             s_m3_mic_failed = false;  /* in this association */
 static bool             s_install_pending = false;/* keys of the last M3 wait for the TX done of an M4 */
 static uint64_t         s_install_deadline_us = 0ULL;
 static uint8_t          s_ap_bssid[WPA2_MAC_ADDR_LEN];
@@ -1161,6 +1162,28 @@ static wpa2_status_t wpa2_process_group1(const eapol_key_header_t *key, uint16_t
 }
 
 /*
+ * M1 is not authenticated: a forged one after our M2 replaces the ANonce in s_tptk. The AP's M3
+ * repeats its own ANonce, and its MIC proves that ANonce and our SNonce belong together.
+ */
+static bool wpa2_tptk_from_m3(const uint8_t *frame, uint16_t frame_len, const eapol_key_header_t *key)
+{
+    if (!s_tptk_valid || !s_snonce_valid || memcmp(key->key_nonce, s_anonce, WPA2_NONCE_LEN) == 0)
+    {
+        return false;
+    }
+    wpa2_ptk_t ptk;
+    wpa2_crypto_prf512(s_pmk, s_ap_bssid, s_sta_mac, key->key_nonce, s_snonce, &ptk);
+    bool ok = wpa2_verify_mic(&ptk, frame, frame_len, key);
+    if (ok)
+    {
+        memcpy(&s_tptk, &ptk, sizeof(s_tptk));
+        memcpy(s_anonce, key->key_nonce, WPA2_NONCE_LEN);
+    }
+    wpa2_wipe(&ptk, sizeof(ptk));
+    return ok;
+}
+
+/*
  * EAPOL frame from the blob (wpa_funcs.wpa_sta_rx_eapol). The buffer starts at
  * the IEEE 802.1X header; the blob has already removed the 802.11/LLC headers.
  */
@@ -1228,8 +1251,13 @@ wpa2_status_t wpa2_client_rx_eapol(const uint8_t *src_mac, const uint8_t *frame,
     bool from_tptk = pairwise && s_tptk_valid && wpa2_verify_mic(&s_tptk, frame, frame_len, key);
     if (!from_tptk && (!s_ptk_valid || !wpa2_verify_mic(&s_ptk, frame, frame_len, key)))
     {
-        s_wpa2_telem.mic_failures++;
-        return WPA2_ERR_MIC_FAIL;
+        from_tptk = pairwise && wpa2_tptk_from_m3(frame, frame_len, key);
+        if (!from_tptk)
+        {
+            s_m3_mic_failed |= pairwise;
+            s_wpa2_telem.mic_failures++;
+            return WPA2_ERR_MIC_FAIL;
+        }
     }
     memcpy(s_last_replay, key->replay_counter, WPA2_REPLAY_LEN);
     s_replay_set = true;
@@ -1380,6 +1408,7 @@ static void wpa2_reset_session(void)
     s_snonce_valid = false;
     s_tptk_valid = false;
     s_ptk_valid = false;
+    s_m3_mic_failed = false;
     s_install_pending = false;
     s_leave_pending = false;
     s_wpa2_telem.has_ptk = false;
@@ -1411,7 +1440,8 @@ void wpa2_client_on_disconnected(uint8_t reason)
     (void)reason;
     if (s_wpa2_state == WPA2_STATE_4WAY_M2_SENT)
     {
-        wpa2_fail(WPA2_FAIL_NO_M3);
+        /* With a wrong passphrase the AP refuses our M2 and never sends an M3 */
+        wpa2_fail(s_m3_mic_failed ? WPA2_FAIL_M3_MIC : WPA2_FAIL_NO_M3);
     }
     wpa2_reset_session();
     wpa2_set_state(WPA2_STATE_DISCONNECTED);
@@ -1651,6 +1681,7 @@ const char *wpa2_fail_to_str(wpa2_fail_t fail)
         case WPA2_FAIL_BAD_KEY_DATA:         return "message 3 key data invalid (no CCMP group key)";
         case WPA2_FAIL_M4_TX:                return "message 4 transmit failed";
         case WPA2_FAIL_KEY_INSTALL:          return "the Wi-Fi driver did not accept a key";
+        case WPA2_FAIL_M3_MIC:               return "message 3 failed verification (disturbed or forged frames?)";
         default:                             return "unknown";
     }
 }

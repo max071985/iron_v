@@ -312,6 +312,49 @@ static void test_rekey_unconfirmed_leaves(void)
     wpa2_client_on_disconnected(8U);
 }
 
+/* A forged plaintext M1 between M2 and M3 neither fails the join nor blames the password */
+static void test_forged_m1(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t forged[WPA2_NONCE_LEN];
+    uint8_t m4[M4_LEN];
+    wpa2_ptk_t p;
+    wpa2_ptk_t wrong;
+    wpa2_telemetry_t t;
+    memset(an, 0x33, sizeof(an));
+    memset(forged, 0x99, sizeof(forged));
+
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m1(forged);
+    REGRESS_ASSERT(ap_m3(an, &p, 0x11U, 1U) == WPA2_OK && wpa2_client_is_authenticated() &&
+                   memcmp(g_wpa_drv_host.last_key, "\x11\x11", 2U) == 0 && g_wpa_drv_host.set_key_calls == 2U,
+                   "the AP's M3 still completes the join");
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.mic_failures == 0U, "and is no MIC failure");
+    /* A forged M1 after the join, then the AP's M3 again: nothing reinstalled */
+    ap_m1(forged);
+    REGRESS_ASSERT(ap_m3(an, &p, 0x11U, 1U) == WPA2_OK && g_wpa_drv_host.set_key_calls == 2U,
+                   "no key reinstalled");
+
+    /* Forged M3: rejected, and the failed join is not blamed on the password */
+    wpa2_client_on_disconnected(3U);
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    memset(&wrong, 0x77, sizeof(wrong));
+    REGRESS_ASSERT(ap_m3_only(forged, &wrong, 0x11U, m4) == WPA2_ERR_MIC_FAIL, "forged M3 refused");
+    wpa2_client_on_disconnected(15U);
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.last_fail == WPA2_FAIL_M3_MIC && t.mic_failures == 1U, "reported as bad frames");
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    wpa2_client_on_disconnected(15U);
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.last_fail == WPA2_FAIL_NO_M3, "no M3 at all still points at the password");
+}
+
 static void test_key_reinstallation(void)
 {
     uint8_t an1[WPA2_NONCE_LEN];
@@ -643,6 +686,7 @@ void regress_wifi(void)
     test_m4_tx_failure_recovers();
     test_m4_several_in_flight();
     test_rekey_unconfirmed_leaves();
+    test_forged_m1();
     test_key_install_failure_on_join(1U);
     test_key_install_failure_on_join(2U);
     test_group_rekey_install_failure();

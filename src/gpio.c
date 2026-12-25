@@ -42,7 +42,8 @@ static inline void gpio_fence(void)
 
 bool gpio_pin_usable(uint32_t pin)
 {
-    return pin <= GPIO_PIN_MAX && (pin < GPIO_FLASH_PIN_FIRST || pin > GPIO_FLASH_PIN_LAST);
+    return pin <= GPIO_PIN_MAX && (pin < GPIO_FLASH_PIN_FIRST || pin > GPIO_FLASH_PIN_LAST) &&
+           (pin < GPIO_USB_PIN_FIRST || pin > GPIO_USB_PIN_LAST);
 }
 
 /* ========================================================================= */

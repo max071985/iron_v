@@ -1,8 +1,8 @@
 # Iron V: Bare-Metal RISC-V Operating System for ESP32-C6
 
-Iron V is a freestanding, zero-dependency bare-metal C11 and GNU Assembly operating system and runtime built for the Espressif ESP32-C6 RISC-V microcontroller. Operating completely independently of ESP-IDF and third-party RTOS kernels, Iron V implements direct hardware control over memory, interrupt dispatching, multi-tier watchdog supervision, coroutine scheduling, and wireless transceivers.
+Iron V is a freestanding bare-metal C11 and GNU Assembly operating system and runtime built for the Espressif ESP32-C6 RISC-V microcontroller. It uses neither ESP-IDF nor a third-party RTOS kernel (the Wi-Fi and PHY layers are Espressif's closed static libraries) and implements direct hardware control over memory, interrupt dispatching, watchdog supervision, coroutine scheduling, and wireless transceivers.
 
-The runtime is designed for continuous operational stability with zero dynamic heap fragmentation, using static memory pools, a lock-free Single-Producer Single-Consumer (SPSC) Deferred Procedure Call (DPC) engine, and a dual-console command shell accessible over both hardware UART0 and native USB-Serial-JTAG.
+The runtime is designed for continuous operation: its own code uses static memory pools and no heap (the Wi-Fi library gets a static 60 KB heap of its own). It has a lock-free Single-Producer Single-Consumer (SPSC) Deferred Procedure Call (DPC) engine, and a dual-console command shell accessible over both hardware UART0 and native USB-Serial-JTAG.
 
 ---
 
@@ -14,16 +14,16 @@ The runtime targets the official ESP32-C6-DevKitC-1 development board:
 - **High-Performance (HP) Core:** Single-core 32-bit RISC-V RV32IMAC operating at 160 MHz (clocked from a 480 MHz PLL)
 - **Low-Power (LP) Core:** 32-bit RISC-V coprocessor operating at 20 MHz with 16 KB LP SRAM
 - **Memory Architecture:**
-  - 512 KB Internal HP SRAM partitioned into Instruction RAM (164 KB IRAM) and Data RAM (348 KB DRAM) to enforce execute/data segregation
+  - 512 KB internal HP SRAM, one region shared by code, constants, data, `.bss` and the main stack (`ld/link.ld`). No memory protection is configured: the ELF's segments separate code from data, the hardware does not enforce it
   - 16 KB Low-Power RTC SRAM
-- **External Storage:** 8 MB SPI NOR Flash (Quad/Dual SPI) mapped via hardware cache
+- **External Storage:** 8 MB SPI NOR Flash (DIO at 80 MHz) mapped via hardware cache
 - **Console & Communication:**
   - On-chip native USB-Serial-JTAG (CDC-ACM)
   - Hardware UART0 (GPIO 16 TX, GPIO 17 RX)
 - **Wireless Capabilities:**
   - 2.4 GHz Wi-Fi 6 (802.11ax)
   - Bluetooth 5 (LE) (radio present on the SoC; not used by Iron V)
-  - IEEE 802.15.4 (Zigbee and Thread support)
+  - IEEE 802.15.4 (radio driver in the dev build only; no Zigbee or Thread stack)
 
 ---
 
@@ -34,7 +34,7 @@ iron-v/
 ├── Makefile                                     # Build, test, flash, and serial monitor automation
 ├── README.md                                    # Project documentation
 ├── ld/                                          # Linker scripts
-│   ├── link.ld                                  # Master Harvard-partitioned linker script
+│   ├── link.ld                                  # Linker script
 │   └── rom/                                     # Espressif ROM symbol table linker scripts
 ├── lp_core/                                     # Low-Power coprocessor firmware
 │   ├── main.c                                   # LP core entry and firmware logic
@@ -59,15 +59,15 @@ iron-v/
 ├── src/                                         # The core: kernel, drivers, Wi-Fi, IP stack, HTTP, shell
 │   ├── crt0.S                                   # Reset vector, CSR initialization, and C runtime boot
 │   ├── trap_entry.S / trap.c                    # Machine-mode trap entry, exception decoding, panic dump
-│   ├── main.c                                   # Kernel initialization and interactive shell
+│   ├── main.c                                   # Kernel initialization and main loop
 │   ├── clock.c                                  # System clock configuration (160 MHz CPU, 40 MHz APB)
-│   ├── wdt.c                                    # Multi-tier watchdog supervisor (TIMG0 and SWD)
+│   ├── wdt.c                                    # Watchdog supervisor (TIMG0; SWD and RTC watchdog off at boot)
 │   ├── console.c / uart.c / usb_serial.c        # Dual multiplexed console (UART0 & USB CDC-ACM)
 │   ├── arena.c / arena.h                        # Static memory allocator and linear scratchpad
 │   ├── dpc.c / dpc.h                            # Lock-free SPSC deferred procedure call ring buffer
 │   ├── interrupt.c / systimer.c / timer.c       # Interrupt matrix, high-res SYSTIMER, and periodic timer
 │   ├── task.c / task_switch.S                   # Cooperative coroutine task engine
-│   ├── pmp.c / power.c / lp_core.c              # RISC-V PMP isolation, sleep control, and LP mailbox
+│   ├── pmp.c / power.c / lp_core.c              # PMP/APM drivers (no protection set up), sleep, LP mailbox
 │   ├── gpio.c / gdma.c                          # GPIO Matrix routing and multi-channel GDMA engine
 │   ├── module.c / module.h                      # Module registry (init, routes, tick, events, commands)
 │   ├── modem.c / wifi.c                         # Modem clocks, Wi-Fi (Espressif blob glue)
@@ -161,7 +161,7 @@ make PROFILE=dev
 # Every profile
 make profiles
 ```
-All outputs go to `build/<profile>/` (`build/host/` for host tests); `make clean` removes `build/`.
+All outputs go to `build/<profile>/` (`build/host/` and `build/host-asan/` for host tests); `make clean` removes `build/`.
 A module that a profile does not select is not compiled or linked. Header, linker-script and
 profile edits trigger the right rebuilds (`-MMD -MP` dependency tracking).
 
@@ -170,6 +170,9 @@ Neither target needs connected hardware:
 ```bash
 # Host C unit tests of the core and every module (native gcc only, no RISC-V toolchain needed)
 make host-test
+
+# The same under AddressSanitizer and UBSan (Linux), built in build/host-asan/
+make host-test-asan
 
 # host-test, then every profile built and its ELF/BIN checked (modules linked, budgets)
 make test

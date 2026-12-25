@@ -473,7 +473,7 @@ void shell_print_info(void)
     console_puts(" APB:     ");
     put_dec(clk.apb_mhz);
     console_puts(" MHz\r\n");
-    console_puts(" Memory:  HP SRAM 512KB (Harvard Split)\r\n");
+    console_puts(" Memory:  HP SRAM 512KB (code and data)\r\n");
     console_puts(" Flash:   8 MB SPI NOR Flash (DIO @ 80M)\r\n");
 
     wdt_supervisor_t wdt;
@@ -1702,7 +1702,7 @@ void shell_execute(char *input_buffer)
 
         if (shell_gpio_refused(subcmd))
         {
-            console_puts("GPIO pin refused: 24-30 are the SPI flash, pins above 30 do not exist\r\n");
+            console_puts("GPIO pin refused: 12-13 are USB, 24-30 the SPI flash, pins above 30 do not exist\r\n");
         }
         else if (strncmp(subcmd, "set", 3) == 0)
         {

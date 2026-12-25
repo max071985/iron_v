@@ -106,8 +106,8 @@ def check(key, value, modules_dir=MODULES_DIR):
         if (kind == 'ssid' and not value) or len(value.encode()) > SSID_MAX:
             raise ConfigError('%s: 1 to %d bytes' % (key, SSID_MAX) if kind == 'ssid' else '%s: up to %d bytes' % (key, SSID_MAX))
     elif kind == 'passphrase':
-        if value and not (PASS_MIN <= len(value) <= PASS_MAX):
-            raise ConfigError('%s: %d to %d characters (or empty)' % (key, PASS_MIN, PASS_MAX))
+        if value and not (PASS_MIN <= len(value.encode()) <= PASS_MAX):   # bytes, as the firmware counts
+            raise ConfigError('%s: %d to %d bytes (or empty)' % (key, PASS_MIN, PASS_MAX))
     elif kind == 'channel':
         if not INT_RE.match(value) or not (CHANNEL_MIN <= int(value) <= CHANNEL_MAX):
             raise ConfigError('%s: %d to %d' % (key, CHANNEL_MIN, CHANNEL_MAX))
@@ -134,7 +134,7 @@ def check(key, value, modules_dir=MODULES_DIR):
 def c_string(value):
     out = []
     for ch in value.encode():
-        if ch in (0x22, 0x5C):                      # " and backslash
+        if ch in (0x22, 0x3F, 0x5C):                # " ? and backslash (??= would be a trigraph)
             out.append('\\' + chr(ch))
         elif 0x20 <= ch < 0x7F:
             out.append(chr(ch))
@@ -219,6 +219,18 @@ def self_test():
         assert '#define CONFIG_MAIN_STACK_MIN        8192U' in ok, ok
         assert 'CONFIG_WIFI_AP_SSID' not in ok, 'unset keys keep the defaults'
         assert 'PROFILE_MODULES := light\n' in mk and 'PROFILE_MAIN_STACK_MIN := 8192\n' in mk, mk
+
+        # No trigraphs: the compiler would rewrite the value and quote it in its warning
+        ok, _ = gen(light, 'STA_SSID=who??\nSTA_PASSPHRASE=abc??=defgh\n')
+        assert '"who\\?\\?"' in ok and '"abc\\?\\?=defgh"' in ok, ok
+        # Lengths are bytes: 4 two-byte characters are a long enough passphrase, 32 of them too long
+        assert gen(light, 'STA_SSID=x\nSTA_PASSPHRASE=' + '\u00e9' * 4 + '\n')
+        for bad in ('STA_PASSPHRASE=' + '\u00e9' * 32, 'STA_SSID=' + '\u00e9' * 17):
+            try:
+                gen(light, bad if bad.startswith('STA_SSID') else 'STA_SSID=x\n' + bad)
+            except ConfigError:
+                continue
+            raise AssertionError('accepted too many bytes: %r' % bad)
 
         # MODULES_ADD appends to the profile's list, skips modules it already has
         ok, mk = gen('MODULES=light\nMAIN_STACK_MIN=8192\nPOOL_SMALL_BLOCKS=4\n', 'MODULES_ADD=mqtt\n')

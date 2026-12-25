@@ -90,6 +90,7 @@ typedef struct {
     uint32_t          deauth_calls;
     uint8_t           last_deauth_reason;
     uint32_t          tx_calls;
+    bool              fail_tx;              /* the driver refuses EAPOL frames */
     uint8_t           last_tx[256];
     uint16_t          last_tx_len;
     uint8_t           random_fill;

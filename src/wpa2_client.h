@@ -53,6 +53,9 @@ extern "C" {
 #define WPA2_AES_KEYWRAP_BLOCK              8U
 #define WPA2_AES_KEYWRAP_MIN_LEN            24U     /* IV + two 64-bit blocks */
 #define WPA2_KEY_DATA_MAX_LEN               256U
+/* A rekey whose message 4 is not confirmed in this time ends the connection; an AP repeats
+ * message 3 for about 4 s (hostapd: 4 tries, 1 s apart) */
+#define WPA2_REKEY_CONFIRM_TIMEOUT_US       5000000ULL
 
 /* Association RSN element buffer handed to the blob by reference:
  * struct wifi_appie header + IE (ESP-IDF assoc_ie_buf, ASSOC_IE_LEN + 2) */
@@ -227,7 +230,7 @@ void          wpa2_client_on_associated(const uint8_t *bssid);
 void          wpa2_client_on_disconnected(uint8_t reason);
 wpa2_status_t wpa2_client_rx_eapol(const uint8_t *src_mac, const uint8_t *frame, uint16_t len);
 void          wpa2_client_eapol_txdone(uint8_t *eapol, size_t len, bool tx_failure);
-/* Main loop: leaves the connection after a failure seen in the TX-done callback */
+/* Main loop: leaves the connection after a failed key install or a rekey without a confirmed M4 */
 void          wpa2_client_tick(void);
 
 /* Handover & Home LAN Join Orchestrator */

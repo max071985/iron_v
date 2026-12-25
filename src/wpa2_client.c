@@ -57,11 +57,11 @@ static uint8_t          s_installed_tk[WPA2_TK_LEN];
 static bool             s_installed_tk_valid = false;
 static uint8_t          s_installed_gtk[WPA2_GTK_KEY_SLOTS][WPA2_GTK_LEN];
 static uint8_t          s_installed_gtk_mask = 0U;
-static bool             s_leave_pending = false;  /* key install failed in TX done: wpa2_client_tick() leaves */
+static bool             s_leave_pending = false;  /* a key or its M4 failed: wpa2_client_tick() leaves */
 static uint8_t          s_last_replay[WPA2_REPLAY_LEN];
 static bool             s_replay_set = false;     /* set by the first frame with a valid MIC */
-static bool             s_m4_pending = false;     /* M4 handed to the blob, waiting for TX done */
-static bool             s_install_pending = false;/* keys of this M3 not installed yet */
+static bool             s_install_pending = false;/* keys of the last M3 wait for the TX done of an M4 */
+static uint64_t         s_install_deadline_us = 0ULL;
 static uint8_t          s_ap_bssid[WPA2_MAC_ADDR_LEN];
 static uint8_t          s_sta_mac[WPA2_MAC_ADDR_LEN];
 static char             s_configured_ssid[WPA2_MAX_SSID_LEN + 1U];
@@ -936,11 +936,22 @@ typedef enum {
     WPA2_KEY_FAILED
 } wpa2_key_result_t;
 
+static bool wpa2_gtk_present(void)
+{
+    uint32_t slot = (uint32_t)s_gtk_keyidx % WPA2_GTK_KEY_SLOTS;
+    return (s_installed_gtk_mask & (1U << slot)) != 0U &&
+           memcmp(s_installed_gtk[slot], s_gtk, WPA2_GTK_LEN) == 0;
+}
+
+static bool wpa2_ptk_present(void)
+{
+    return s_installed_tk_valid && memcmp(s_installed_tk, s_ptk.tk, WPA2_TK_LEN) == 0;
+}
+
 static wpa2_key_result_t wpa2_install_gtk(void)
 {
     uint32_t slot = (uint32_t)s_gtk_keyidx % WPA2_GTK_KEY_SLOTS;
-    if ((s_installed_gtk_mask & (1U << slot)) != 0U &&
-        memcmp(s_installed_gtk[slot], s_gtk, WPA2_GTK_LEN) == 0)
+    if (wpa2_gtk_present())
     {
         s_wpa2_telem.has_gtk = true;
         s_wpa2_telem.gtk_keyidx = s_gtk_keyidx;
@@ -966,7 +977,7 @@ static wpa2_key_result_t wpa2_install_gtk(void)
 static wpa2_key_result_t wpa2_install_ptk(void)
 {
     static const uint8_t zero_seq[WPA2_KEY_RSC_LEN] = {0};
-    if (s_installed_tk_valid && memcmp(s_installed_tk, s_ptk.tk, WPA2_TK_LEN) == 0)
+    if (wpa2_ptk_present())
     {
         s_wpa2_telem.has_ptk = true;
         return WPA2_KEY_PRESENT;
@@ -1089,21 +1100,24 @@ static wpa2_status_t wpa2_process_m3(const eapol_key_header_t *key, uint16_t key
         }
     }
 
-    /* Keys already in the MAC are skipped at install time: a retransmitted M3 only gets a new M4 */
+    /* Keys already in the MAC are never installed again: a retransmitted M3 only gets a new M4 */
     wpa2_store_gtk(&kde, key);
-    s_install_pending = true;
+    bool pending = !wpa2_ptk_present() || !wpa2_gtk_present();
+    if (pending && (from_tptk || !s_install_pending))
+    {
+        s_install_deadline_us = systimer_get_us() + WPA2_REKEY_CONFIRM_TIMEOUT_US;
+    }
+    s_install_pending = pending;
     if (s_wpa2_state != WPA2_STATE_AUTHENTICATED)
     {
         wpa2_set_state(WPA2_STATE_4WAY_M3_RECEIVED);
     }
 
-    s_m4_pending = true;
     wpa2_status_t st = wpa2_send_key_frame(WPA2_MSG4_KEY_INFO_NOMINAL, key->replay_counter,
                                            NULL, NULL, 0U, s_ptk.kck);
     if (st != WPA2_OK)
     {
-        s_m4_pending = false;
-        return st;
+        return st;      /* an earlier M4 of this handshake may still be in flight */
     }
     s_wpa2_telem.m4_tx_count++;
     if (s_wpa2_state != WPA2_STATE_AUTHENTICATED)
@@ -1233,11 +1247,13 @@ wpa2_status_t wpa2_client_rx_eapol(const uint8_t *src_mac, const uint8_t *frame,
 
 /*
  * EAPOL TX done (esp_wifi_register_eapol_txdonecb_internal). Keys are installed
- * only once the AP can have received M4, as ESP-IDF eapol_txcb() does.
+ * only once the AP can have received M4, as ESP-IDF eapol_txcb() does. Several M4s can be in
+ * flight (one per M3 retransmit): the first one that went out installs the keys.
  */
 void wpa2_client_eapol_txdone(uint8_t *eapol, size_t len, bool tx_failure)
 {
-    if (eapol == NULL || len < WPA2_EAPOL_KEY_FRAME_MIN_LEN || !s_m4_pending)
+    if (eapol == NULL || len < WPA2_EAPOL_KEY_FRAME_MIN_LEN || !s_install_pending ||
+        s_wpa2_state == WPA2_STATE_DISCONNECTED || s_wpa2_state == WPA2_STATE_FAILED)
     {
         return;
     }
@@ -1249,16 +1265,16 @@ void wpa2_client_eapol_txdone(uint8_t *eapol, size_t len, bool tx_failure)
     {
         return;     /* M2 or group 2/2 */
     }
-    s_m4_pending = false;
+    /* Only an M4 of the current handshake carries a MIC made with the current PTK */
+    if (!wpa2_verify_mic(&s_ptk, eapol, WPA2_EAPOL_KEY_FRAME_MIN_LEN, key))
+    {
+        return;
+    }
 
     if (tx_failure)
     {
         /* The AP retransmits M3; a new M4 follows */
         s_wpa2_telem.last_fail = WPA2_FAIL_M4_TX;
-        return;
-    }
-    if (!s_install_pending)
-    {
         return;
     }
     s_install_pending = false;
@@ -1289,6 +1305,15 @@ void wpa2_client_eapol_txdone(uint8_t *eapol, size_t len, bool tx_failure)
 
 void wpa2_client_tick(void)
 {
+    /* Rekey without a confirmed M4: the AP may already use the new key, so the old link is dead */
+    if (s_install_pending && s_wpa2_state == WPA2_STATE_AUTHENTICATED &&
+        systimer_get_us() >= s_install_deadline_us)
+    {
+        s_install_pending = false;
+        wpa2_fail(WPA2_FAIL_M4_TX);
+        wpa2_set_state(WPA2_STATE_FAILED);
+        s_leave_pending = true;
+    }
     if (s_leave_pending)
     {
         s_leave_pending = false;
@@ -1355,7 +1380,6 @@ static void wpa2_reset_session(void)
     s_snonce_valid = false;
     s_tptk_valid = false;
     s_ptk_valid = false;
-    s_m4_pending = false;
     s_install_pending = false;
     s_leave_pending = false;
     s_wpa2_telem.has_ptk = false;
@@ -1654,8 +1678,6 @@ wpa2_status_t wpa2_client_init(void)
     s_tptk_valid = false;
     s_snonce_valid = false;
     s_replay_set = false;
-    s_m4_pending = false;
-    s_install_pending = false;
     wpa2_reset_session();
 
     uint8_t mac[WPA2_MAC_ADDR_LEN];

@@ -171,6 +171,11 @@ uint64_t systimer_get_us(void)
     return s_host_now_us;
 }
 
+void host_clock_advance_us(uint64_t us)     /* also for tests/regress/ */
+{
+    s_host_now_us += us;
+}
+
 void systimer_get_telemetry(systimer_telemetry_t *t)
 {
     if (t != NULL)

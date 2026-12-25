@@ -2175,7 +2175,7 @@ void wpa_drv_deauthenticate(uint8_t reason) { g_wpa_drv_host.deauth_calls++; g_w
 int wpa_drv_tx_eapol(const uint8_t *eth_frame, uint16_t len)
 {
     g_wpa_drv_host.tx_calls++;
-    if (len > sizeof(g_wpa_drv_host.last_tx)) return -1;
+    if (g_wpa_drv_host.fail_tx || len > sizeof(g_wpa_drv_host.last_tx)) return -1;
     memcpy(g_wpa_drv_host.last_tx, eth_frame, len);
     g_wpa_drv_host.last_tx_len = len;
     return 0;

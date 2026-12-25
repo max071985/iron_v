@@ -12,6 +12,8 @@
 #include "provisioning.h"
 #include "wifi_os_adapter.h"
 
+void host_clock_advance_us(uint64_t us);     /* tests/test_freestanding.c */
+
 /* ------------------------------------------------------------------------- */
 /* A WPA2 access point for the supplicant                                     */
 /* ------------------------------------------------------------------------- */
@@ -181,6 +183,133 @@ static void test_m4_tx_failure_recovers(void)
                    "the retransmitted M3 completes the join");
     wpa2_client_get_telemetry(&t);
     REGRESS_ASSERT(t.last_fail == WPA2_FAIL_NONE, "failure cleared");
+}
+
+/* M3 without the TX done of its M4; returns the M4 the station sent (or tried to) */
+#define M4_LEN  WPA2_EAPOL_KEY_FRAME_MIN_LEN
+static wpa2_status_t ap_m3_only(const uint8_t *anonce, const wpa2_ptk_t *ptk, uint8_t gtk_byte, uint8_t *m4)
+{
+    uint8_t f[256];
+    uint8_t kd[128];
+    uint16_t k = ap_kd(kd, ptk->kek, true, gtk_byte, 1U);
+    uint16_t n = ap_frame(f, WPA2_MSG3_KEY_INFO_NOMINAL, anonce, kd, k, ptk->kck);
+    wpa2_status_t st = wpa2_client_rx_eapol(s_ap, f, n);
+    memcpy(m4, g_wpa_drv_host.last_tx + sizeof(eapol_eth_hdr_t), M4_LEN);
+    return st;
+}
+
+/* Several M4s in flight: any one that went out completes the handshake, exactly once */
+static void test_m4_several_in_flight(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t an2[WPA2_NONCE_LEN];
+    uint8_t m4a[M4_LEN];
+    uint8_t m4b[M4_LEN];
+    uint8_t late[M4_LEN];
+    wpa2_ptk_t p;
+    wpa2_ptk_t p2;
+    memset(an, 0x33, sizeof(an));
+    memset(an2, 0x44, sizeof(an2));
+
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m3_only(an, &p, 0x11U, m4a);
+    ap_m3_only(an, &p, 0x11U, m4b);
+    wpa2_client_eapol_txdone(m4a, M4_LEN, true);
+    REGRESS_ASSERT(!wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 0U, "first M4 lost: no keys");
+    wpa2_client_eapol_txdone(m4b, M4_LEN, false);
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 2U &&
+                   g_wpa_drv_host.auth_done_calls == 1U, "the second M4 completes the join");
+    wpa2_client_eapol_txdone(m4a, M4_LEN, false);
+    REGRESS_ASSERT(g_wpa_drv_host.set_key_calls == 2U && g_wpa_drv_host.auth_done_calls == 1U,
+                   "a further M4 installs nothing");
+
+    /* The driver refuses the second M4, the first one goes out */
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m3_only(an, &p, 0x11U, m4a);
+    g_wpa_drv_host.fail_tx = true;
+    REGRESS_ASSERT(ap_m3_only(an, &p, 0x11U, m4b) == WPA2_ERR_TX_FAIL, "second M4 refused");
+    g_wpa_drv_host.fail_tx = false;
+    wpa2_client_eapol_txdone(m4a, M4_LEN, false);
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 2U,
+                   "the first M4 completes the join");
+
+    /* PTK rekey: the M4 of the join is stale, the second M4 of the rekey counts */
+    memcpy(late, m4a, sizeof(late));
+    g_wpa_drv_host.random_fill = 0x7CU;
+    ap_m1(an2);
+    ap_ptk(an2, &p2);
+    ap_m3_only(an2, &p2, 0x11U, m4a);
+    ap_m3_only(an2, &p2, 0x11U, m4b);
+    wpa2_client_eapol_txdone(late, M4_LEN, false);
+    REGRESS_ASSERT(g_wpa_drv_host.set_key_calls == 2U, "M4 of the earlier handshake installs nothing");
+    wpa2_client_eapol_txdone(m4a, M4_LEN, true);
+    wpa2_client_eapol_txdone(m4b, M4_LEN, false);
+    REGRESS_ASSERT(g_wpa_drv_host.set_key_calls == 3U && wpa2_client_is_authenticated() &&
+                   memcmp(g_wpa_drv_host.last_key, p2.tk, WPA2_TK_LEN) == 0, "rekey: the new TK is installed");
+    host_clock_advance_us(2ULL * WPA2_REKEY_CONFIRM_TIMEOUT_US);
+    wpa2_client_tick();
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.disconnect_calls == 0U,
+                   "a finished rekey keeps the connection");
+
+    /* New association, same replay counters: the M4 of the old one is stale */
+    wpa2_client_on_disconnected(3U);
+    s_replay = 0U;
+    g_wpa_drv_host.random_fill = 0x21U;
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m3_only(an, &p, 0x11U, m4a);
+    wpa2_client_eapol_txdone(late, M4_LEN, false);
+    REGRESS_ASSERT(!wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 3U,
+                   "M4 of an earlier association installs nothing");
+    wpa2_client_eapol_txdone(m4a, M4_LEN, false);
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 5U, "its own M4 does");
+    wpa2_client_on_disconnected(3U);
+}
+
+/* PTK rekey whose M4 is never confirmed: the AP may use the new key, so the connection is left */
+static void test_rekey_unconfirmed_leaves(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t an2[WPA2_NONCE_LEN];
+    uint8_t m4[M4_LEN];
+    wpa2_ptk_t p;
+    wpa2_ptk_t p2;
+    wpa2_telemetry_t t;
+    memset(an, 0x33, sizeof(an));
+    memset(an2, 0x44, sizeof(an2));
+
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m3(an, &p, 0x11U, 1U);
+    g_wpa_drv_host.random_fill = 0x7CU;
+    ap_m1(an2);
+    ap_ptk(an2, &p2);
+    ap_m3_only(an2, &p2, 0x11U, m4);
+    wpa2_client_eapol_txdone(m4, M4_LEN, true);
+    host_clock_advance_us(WPA2_REKEY_CONFIRM_TIMEOUT_US - 1U);
+    wpa2_client_tick();
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.disconnect_calls == 0U,
+                   "time for the AP's M3 retransmits");
+    ap_m3_only(an2, &p2, 0x11U, m4);        /* does not extend the time */
+    host_clock_advance_us(1U);
+    wpa2_client_tick();
+    wpa2_client_tick();
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(!wpa2_client_is_authenticated() && g_wpa_drv_host.disconnect_calls == 1U &&
+                   t.last_fail == WPA2_FAIL_M4_TX, "then the connection is left, once");
+    wpa2_client_eapol_txdone(m4, M4_LEN, false);
+    REGRESS_ASSERT(!wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 2U,
+                   "a late TX done does not revive it");
+    wpa2_client_on_disconnected(8U);
 }
 
 static void test_key_reinstallation(void)
@@ -512,6 +641,8 @@ void regress_wifi(void)
     printf("  [TEST] regressions: wifi...\n");
     test_key_reinstallation();
     test_m4_tx_failure_recovers();
+    test_m4_several_in_flight();
+    test_rekey_unconfirmed_leaves();
     test_key_install_failure_on_join(1U);
     test_key_install_failure_on_join(2U);
     test_group_rekey_install_failure();

@@ -558,6 +558,68 @@ static void rn_dhcp_client(void)
     (void)dhcp_client_init();
 }
 
+/* DISCOVER or REQUEST from client n to the SoftAP server; returns true if it answered */
+static bool rn_dhcp_ask(uint8_t n, uint8_t type)
+{
+    dhcp_packet_t p;
+    memset(&p, 0, sizeof(p));
+    p.op = DHCP_OP_BOOTREQUEST;
+    p.htype = DHCP_HTYPE_ETHERNET;
+    p.hlen = DHCP_HLEN_ETHERNET;
+    p.magic_cookie = NET_HTONL(DHCP_MAGIC_COOKIE);
+    p.chaddr[0] = 2U;
+    p.chaddr[5] = n;
+    p.options[0] = DHCP_OPT_MSG_TYPE; p.options[1] = 1U; p.options[2] = type;
+    p.options[3] = DHCP_OPT_END;
+    s_rn_sent = 0U;
+    (void)dhcp_process_packet(s_rn_frame, (const uint8_t *)&p, (uint16_t)sizeof(p));
+    return s_rn_sent != 0U;
+}
+
+/* Time passes: every lease gets that much older */
+static void rn_dhcp_wait(uint32_t sec)
+{
+    for (uint32_t i = 0U; i < DHCP_MAX_LEASES; i++)
+    {
+        ((dhcp_lease_t *)dhcp_get_lease(i))->lease_start_sec -= sec;
+    }
+}
+
+static void rn_dhcp_server(void)
+{
+    dhcp_telemetry_t dt;
+    wifi_host_set_tx_hook(rn_count_hook);
+    (void)dhcp_init();
+    for (uint8_t n = 1U; n <= DHCP_MAX_LEASES; n++)
+    {
+        (void)rn_dhcp_ask(n, DHCP_MSG_DISCOVER);
+        (void)rn_dhcp_ask(n, DHCP_MSG_REQUEST);
+        rn_dhcp_wait(10U);
+    }
+    REGRESS_ASSERT(!rn_dhcp_ask(9U, DHCP_MSG_DISCOVER) && !rn_dhcp_ask(9U, DHCP_MSG_REQUEST),
+                   "pool full of running leases: a fifth client gets no answer");
+    REGRESS_ASSERT(dhcp_get_lease(0)->mac[5] == 1U, "the first client keeps its address");
+
+    rn_dhcp_wait(DHCP_DEFAULT_LEASE_TIME_SEC - 35U);   /* only the first lease has run out */
+    REGRESS_ASSERT(rn_dhcp_ask(9U, DHCP_MSG_DISCOVER) && dhcp_get_lease(0)->mac[5] == 9U &&
+                   dhcp_get_lease(1)->mac[5] == 2U, "the oldest expired lease is recycled");
+    (void)dhcp_get_telemetry(&dt);
+    REGRESS_ASSERT(dt.active_leases == DHCP_MAX_LEASES, "lease count unchanged");
+
+    /* An offer nobody requests does not hold its slot for long */
+    (void)dhcp_init();
+    for (uint8_t n = 1U; n <= DHCP_MAX_LEASES; n++)
+    {
+        (void)rn_dhcp_ask(n, DHCP_MSG_DISCOVER);
+    }
+    REGRESS_ASSERT(!rn_dhcp_ask(9U, DHCP_MSG_DISCOVER), "offered addresses are held");
+    rn_dhcp_wait(DHCP_OFFER_HOLD_SEC);
+    REGRESS_ASSERT(rn_dhcp_ask(9U, DHCP_MSG_DISCOVER), "and freed when never requested");
+
+    (void)dhcp_init();
+    wifi_host_set_tx_hook(NULL);
+}
+
 void regress_net(void)
 {
     printf("  [TEST] regressions: net...\n");
@@ -576,5 +638,6 @@ void regress_net(void)
     (void)net_get_config(&saved);
     rn_destination();
     rn_dhcp_client();
+    rn_dhcp_server();
     (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);
 }

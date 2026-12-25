@@ -89,7 +89,9 @@
 /* Configuration & Geometry Constants                                        */
 /* ========================================================================= */
 #define DHCP_MAX_LEASES                 4U
-#define DHCP_DEFAULT_LEASE_TIME_SEC     86400U /* 24 hours */
+/* Short: a lease whose station left unnoticed blocks a pool slot until it expires */
+#define DHCP_DEFAULT_LEASE_TIME_SEC     3600U  /* 1 hour */
+#define DHCP_OFFER_HOLD_SEC             60U    /* offered, not yet requested */
 #define DHCP_CHADDR_LEN                 16U
 #define DHCP_SNAME_LEN                  64U
 #define DHCP_FILE_LEN                   128U
@@ -145,6 +147,7 @@ typedef struct {
     uint8_t  mac[6];
     uint32_t ip;
     uint32_t lease_start_sec;
+    uint32_t lease_len_sec;    /* from lease_start_sec; then the slot may go to another client */
     bool     active;
 } dhcp_lease_t;
 

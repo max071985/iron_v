@@ -2358,7 +2358,7 @@ static void test_dhcp_dns_subsystem(void)
     TEST_ASSERT(DHCP_CLIENT_PORT == 68U, "DHCP client port is 68");
     TEST_ASSERT(DNS_SERVER_PORT == 53U, "DNS server port is 53");
     TEST_ASSERT(DHCP_MAGIC_COOKIE == 0x63825363U, "DHCP magic cookie matches RFC 2131");
-    TEST_ASSERT(DHCP_DEFAULT_LEASE_TIME_SEC == 86400U, "Default lease time is 86400s (24h)");
+    TEST_ASSERT(DHCP_DEFAULT_LEASE_TIME_SEC == 3600U, "Default lease time is 3600s (1h)");
     TEST_ASSERT(DHCP_MAX_LEASES == 4U, "DHCP pool capacity is 4");
 
     /* 2. Subsystem Lifecycle & Reset */

@@ -40,6 +40,8 @@
 #include "wpa_ie.h"
 #include "mdns.h"
 
+#define TEST_MAC_GROUP_BIT   0x01U   /* first octet: set in multicast and broadcast addresses */
+
 /* Route all test output to unified dual-console multiplexer */
 #define uart_puts console_puts
 #define uart_putc console_putc
@@ -108,6 +110,27 @@ static void test_sw_isr(void *arg)
 static void print_banner_line(void)
 {
     uart_puts("======================================================================\r\n");
+}
+
+/* Every byte 0x00 or every byte 0xFF: an eFuse field that was never programmed */
+static bool test_bytes_blank(const uint8_t *p, size_t len)
+{
+    uint8_t any = 0x00U;
+    uint8_t all = 0xFFU;
+    for (size_t i = 0U; i < len; i++)
+    {
+        any |= p[i];
+        all &= p[i];
+    }
+    return (any == 0x00U) || (all == 0xFFU);
+}
+
+/* mac is this board's factory MAC (eFuse): a programmed unicast address */
+static bool test_is_factory_mac(const uint8_t *mac)
+{
+    uint8_t factory[EFUSE_MAC_LEN];
+    return (efuse_get_mac(factory) == EFUSE_OK) && !test_bytes_blank(factory, sizeof(factory)) &&
+           ((factory[0] & TEST_MAC_GROUP_BIT) == 0U) && (memcmp(mac, factory, sizeof(factory)) == 0);
 }
 
 /* Tests are numbered in run order; run_validation_suite_ex() resets the counter */
@@ -2016,9 +2039,7 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
 
     /* 2. Retrieve authentic silicon Station MAC from eFuse */
     uint8_t sta_mac[WIFI_MAC_ADDR_LEN] = {0};
-    int wifi_mac_ok = (wifi_get_mac_addr(sta_mac) == WIFI_OK) &&
-                      (sta_mac[0] == 0x40U && sta_mac[1] == 0x4CU && sta_mac[2] == 0xCAU &&
-                       sta_mac[3] == 0x45U && sta_mac[4] == 0x1EU && sta_mac[5] == 0x14U);
+    int wifi_mac_ok = (wifi_get_mac_addr(sta_mac) == WIFI_OK) && test_is_factory_mac(sta_mac);
 
     /* 3. Circular RX Packet Ring Traversal & Boundary Verification */
     uint32_t ring_visited = 0U;
@@ -2230,9 +2251,7 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     int net_init_ok = (net_init() == NET_OK) && (tcp_init() == TCP_OK);
     net_config_t t_cfg;
     net_get_config(&t_cfg);
-    int cfg_ok = (t_cfg.ip != 0U) && (t_cfg.netmask != 0U) &&
-                 (t_cfg.mac[0] == 0x40U && t_cfg.mac[1] == 0x4CU && t_cfg.mac[2] == 0xCAU &&
-                  t_cfg.mac[3] == 0x45U && t_cfg.mac[4] == 0x1EU && t_cfg.mac[5] == 0x14U);
+    int cfg_ok = (t_cfg.ip != 0U) && (t_cfg.netmask != 0U) && test_is_factory_mac(t_cfg.mac);
 
     /* Dynamically derive peer IP within the active local subnet */
     uint32_t peer_ip;
@@ -2283,9 +2302,7 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
                        (reply_frame->arp.hw_type == NET_HTONS(ARP_HW_TYPE_ETHERNET)) &&
                        (reply_frame->arp.proto_type == NET_HTONS(ARP_PROTO_IPV4)) &&
                        (reply_frame->arp.opcode == NET_HTONS(ARP_OPCODE_REPLY)) &&
-                       (reply_frame->eth.src_mac[0] == 0x40U && reply_frame->eth.src_mac[1] == 0x4CU &&
-                        reply_frame->eth.src_mac[2] == 0xCAU && reply_frame->eth.src_mac[3] == 0x45U &&
-                        reply_frame->eth.src_mac[4] == 0x1EU && reply_frame->eth.src_mac[5] == 0x14U) &&
+                       test_is_factory_mac(reply_frame->eth.src_mac) &&
                        (reply_frame->arp.sender_ip == NET_HTONL(t_cfg.ip)) &&
                        (reply_frame->arp.target_ip == NET_HTONL(peer_ip));
 
@@ -2725,15 +2742,12 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     uint16_t mac_ext = 0U;
     int mac_ext_ok = (efuse_get_mac_ext(&mac_ext) == EFUSE_OK) && (mac_ext == 0xFFFEU);
 
-    /* Expected bench MAC: 40:4c:ca:45:1e:14 */
-    int mac_match = (mac[0] == 0x40U && mac[1] == 0x4CU && mac[2] == 0xCAU &&
-                     mac[3] == 0x45U && mac[4] == 0x1EU && mac[5] == 0x14U);
+    int mac_match = test_is_factory_mac(mac);
 
     /* 3. 128-bit Hardware Unique ID Query */
     uint8_t uid[EFUSE_UNIQUE_ID_LEN];
     int uid_ok = (efuse_get_unique_id(uid) == EFUSE_OK);
-    /* Bench UID starts with 0xE6 0x2B 0x14 0x68 ... */
-    int uid_match = (uid[0] == 0xE6U && uid[1] == 0x2BU && uid[2] == 0x14U && uid[3] == 0x68U);
+    int uid_match = !test_bytes_blank(uid, sizeof(uid));
 
     /* 4. Silicon Wafer & Package Versioning */
     uint32_t wafer_maj = 0xFFU, wafer_min = 0xFFU;
@@ -2762,7 +2776,7 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
                    sec_boot_ok && flash_crypt_ok && jtag_ok && dl_mode_ok &&
                    efuse_telem_ok && param_guard_ok;
 
-    uart_puts("  Expected:    Refresh=1, MAC=40:4c:ca:45:1e:14, Ext=0xFFFE, UID0=0xE62B1468, Wafer=v0.0, SecBoot=0, FlashCrypt=0\r\n");
+    uart_puts("  Expected:    Refresh=1, MAC=factory unicast, Ext=0xFFFE, UID=programmed, Wafer=v0.0, SecBoot=0, FlashCrypt=0\r\n");
     uart_puts("  Actual:      Refresh=");
     put_dec(refresh_ok);
     uart_puts(", MAC=");

@@ -51,6 +51,7 @@
 #define HTTP_STATUS_LINE_302             "HTTP/1.1 302 Found\r\n"
 #define HTTP_STATUS_LINE_400             "HTTP/1.1 400 Bad Request\r\n"
 #define HTTP_STATUS_LINE_403             "HTTP/1.1 403 Forbidden\r\n"
+#define HTTP_STATUS_LINE_413             "HTTP/1.1 413 Payload Too Large\r\n"
 #define HTTP_STATUS_LINE_404             "HTTP/1.1 404 Not Found\r\n"
 #define HTTP_STATUS_LINE_500             "HTTP/1.1 500 Internal Server Error\r\n"
 #define HTTP_CAPTIVE_PORTAL_PATH         "/setup"
@@ -76,6 +77,7 @@ typedef enum {
     HTTP_STATUS_403_FORBIDDEN        = 403,
     HTTP_STATUS_404_NOT_FOUND        = 404,
     HTTP_STATUS_405_METHOD_NOT_ALLOWED = 405,
+    HTTP_STATUS_413_PAYLOAD_TOO_LARGE = 413,
     HTTP_STATUS_500_INTERNAL_ERROR   = 500
 } http_status_code_t;
 

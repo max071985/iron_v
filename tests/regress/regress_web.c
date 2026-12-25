@@ -335,6 +335,38 @@ static void regress_web_stalled(void)
     rw_net_down();
 }
 
+static void regress_web_body(void)
+{
+    static char body[HTTP_MAX_QUERY_LEN + 1U];
+    static char req[HTTP_MAX_QUERY_LEN + 128U];
+    static char out[HTTP_RESPONSE_BUF_SIZE];
+    rw_fresh();
+    (void)wifi_start_ap("IronV-AP", NULL, 1U);
+
+    /* The buffer ends in a quoted key: the parser must stop at the NUL. What follows the NUL is what an
+     * over-reading parser would find */
+    memset(body, 'x', sizeof(body));
+    memcpy(&body[0], "{\"a\":\"", 6U);
+    memcpy(&body[20], "\"ssid\"", 7U);
+    memcpy(&body[27], "\"ssid\":\"overread\"}", sizeof("\"ssid\":\"overread\"}"));
+    provisioning_http_handler_configure(body, out, sizeof(out));
+    REGRESS_ASSERT(!provisioning_has_credentials(), "parser stops at the end of the body");
+
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid\":\"unterminated"), "400") && !provisioning_has_credentials(),
+                   "unterminated string is an error");
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid\":\"123456789012345678901234567890123\"}"), "400") &&
+                   !provisioning_has_credentials(), "33 character SSID is refused, not cut");
+
+    memset(req, 0, sizeof(req));
+    strcpy(req, RW_CONFIGURE("{\"ssid\":\"big\",\"x\":\""));
+    size_t n = strlen(req);
+    memset(req + n, 'y', HTTP_MAX_QUERY_LEN);
+    strcpy(req + n + HTTP_MAX_QUERY_LEN, "\"}");
+    REGRESS_ASSERT(rw_status(req, "413") && !provisioning_has_credentials(), "long body: 413, nothing applied");
+
+    rw_fresh();
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
@@ -344,4 +376,5 @@ void regress_web(void)
     regress_web_takeover();
     regress_web_mqtt();
     regress_web_stalled();
+    regress_web_body();
 }

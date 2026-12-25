@@ -560,6 +560,7 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
     query_buf[query_len] = '\0';
 
     /* For POST requests without query string in URL, extract payload body */
+    bool body_too_large = false;
     if (method == HTTP_METHOD_POST && query_len == 0U)
     {
         const char *body_marker = strstr(raw_request, "\r\n\r\n");
@@ -581,6 +582,7 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
             size_t blen = strlen(body_marker);
             if (blen >= sizeof(query_buf))
             {
+                body_too_large = true;   /* never hand a handler a cut body */
                 blen = sizeof(query_buf) - 1U;
             }
             memcpy(query_buf, body_marker, blen);
@@ -633,6 +635,13 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
         http_str_append(body_buf, sizeof(body_buf), "\"}\r\n");
         s_http_telemetry.responses_err++;
         ret_status = HTTP_ERR_FORBIDDEN;
+    }
+    else if (route != NULL && body_too_large)
+    {
+        status_line = HTTP_STATUS_LINE_413;
+        http_str_append(body_buf, sizeof(body_buf), "{\"status\":\"error\",\"error\":\"payload_too_large\"}\r\n");
+        s_http_telemetry.responses_err++;
+        ret_status = HTTP_ERR_BUFFER_TOO_SMALL;
     }
     else if (route != NULL)
     {
@@ -1158,6 +1167,7 @@ const char *http_status_to_str(http_status_code_t code)
         case HTTP_STATUS_403_FORBIDDEN:          return "403 Forbidden";
         case HTTP_STATUS_404_NOT_FOUND:          return "404 Not Found";
         case HTTP_STATUS_405_METHOD_NOT_ALLOWED: return "405 Method Not Allowed";
+        case HTTP_STATUS_413_PAYLOAD_TOO_LARGE:  return "413 Payload Too Large";
         case HTTP_STATUS_500_INTERNAL_ERROR:     return "500 Internal Server Error";
         default:                                 return "UNKNOWN";
     }

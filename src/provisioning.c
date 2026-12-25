@@ -154,11 +154,17 @@ static inline void prov_safe_copy(char *dest, size_t dest_size, const char *src)
 /* ========================================================================= */
 /* Payload Parameter Extraction (JSON & URL-Encoded Form Parser)             */
 /* ========================================================================= */
-static bool prov_extract_param(const char *input, const char *key, char *out_val, size_t max_len)
+typedef enum {
+    PROV_PARAM_ABSENT = 0,
+    PROV_PARAM_OK,
+    PROV_PARAM_BAD          /* unterminated string, or longer than the field */
+} prov_param_t;
+
+static prov_param_t prov_extract_param(const char *input, const char *key, char *out_val, size_t max_len)
 {
     if (input == NULL || key == NULL || out_val == NULL || max_len == 0U)
     {
-        return false;
+        return PROV_PARAM_ABSENT;
     }
     out_val[0] = '\0';
     size_t klen = strlen(key);
@@ -212,7 +218,11 @@ static bool prov_extract_param(const char *input, const char *key, char *out_val
                     }
                 }
                 out_val[idx] = '\0';
-                return (idx > 0U);
+                if (*p != '\0' && *p != '&' && *p != ' ' && *p != '\r' && *p != '\n')
+                {
+                    return PROV_PARAM_BAD;
+                }
+                return (idx > 0U) ? PROV_PARAM_OK : PROV_PARAM_ABSENT;
             }
         }
 
@@ -230,13 +240,17 @@ static bool prov_extract_param(const char *input, const char *key, char *out_val
                     out_val[idx++] = *p++;
                 }
                 out_val[idx] = '\0';
-                return true;
+                return (*p == '"') ? PROV_PARAM_OK : PROV_PARAM_BAD;
             }
+        }
+        if (*p == '\0')
+        {
+            break;   /* the input ends at the key: never step past the NUL */
         }
         p++;
     }
 
-    return false;
+    return PROV_PARAM_ABSENT;
 }
 
 /* Appends src as JSON string content: escapes quote and backslash, drops control characters */
@@ -1448,15 +1462,23 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
         return;
     }
 
-    bool found_ssid = prov_extract_param(query_params, "ssid", ssid, sizeof(ssid));
-    bool found_pass = prov_extract_param(query_params, "password", pass, sizeof(pass));
-    if (!found_pass)
+    prov_param_t found_ssid = prov_extract_param(query_params, "ssid", ssid, sizeof(ssid));
+    prov_param_t found_pass = prov_extract_param(query_params, "password", pass, sizeof(pass));
+    if (found_pass == PROV_PARAM_ABSENT)
     {
         /* Try alt key: pass */
         found_pass = prov_extract_param(query_params, "pass", pass, sizeof(pass));
     }
 
-    if (!found_ssid || ssid[0] == '\0')
+    if (found_ssid == PROV_PARAM_BAD || found_pass == PROV_PARAM_BAD)
+    {
+        http_response_set_status(HTTP_STATUS_400_BAD_REQUEST);
+        response_body[0] = '\0';
+        prov_str_append(response_body, max_len,
+            "{\"status\":\"error\",\"provisioned\":false,\"error\":\"Unfinished or too long SSID or passphrase\"}\r\n");
+        return;
+    }
+    if (found_ssid == PROV_PARAM_ABSENT || ssid[0] == '\0')
     {
         response_body[0] = '\0';
         prov_str_append(response_body, max_len,
@@ -1469,7 +1491,7 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
     {
         s_prov_prev = s_prov_creds;
     }
-    provisioning_status_t status = provisioning_set_credentials(ssid, found_pass ? pass : "");
+    provisioning_status_t status = provisioning_set_credentials(ssid, (found_pass == PROV_PARAM_OK) ? pass : "");
     if (status == PROV_OK)
     {
         /* Join on the next tick, after this reply went out; from the portal the SoftAP stays up */

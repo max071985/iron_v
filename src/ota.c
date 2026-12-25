@@ -19,6 +19,7 @@
 /* Static Subsystem State */
 static ota_select_t        s_ota_records[2];
 static bool                s_record_valid[2];
+static bool                s_read_failed = false;   /* a record could not be read: no writes */
 static ota_slot_t          s_active_slot = OTA_SLOT_0;
 static ota_slot_t          s_fallback_slot = OTA_SLOT_0;
 static ota_state_t         s_active_state = OTA_STATE_VALID;
@@ -284,6 +285,11 @@ static ota_status_t write_select_record(uint32_t sector_idx, const ota_select_t 
         return OTA_ERR_INVALID_PARAM;
     }
 
+    if (s_read_failed)
+    {
+        return OTA_ERR_FLASH_IO;   /* either sector may hold the newest record */
+    }
+
     uint32_t offset = (sector_idx == 0U) ? OTA_DATA_SECTOR_0_OFFSET : OTA_DATA_SECTOR_1_OFFSET;
 
     ota_select_t back;
@@ -421,6 +427,7 @@ ota_status_t ota_init(void)
     memset(s_ota_records, 0, sizeof(s_ota_records));
     s_record_valid[0] = false;
     s_record_valid[1] = false;
+    s_read_failed = false;
 
     /* Read both OTA Selection Sectors. After a read error nothing is written: a failed read must not
      * pass for blank flash. */
@@ -432,6 +439,7 @@ ota_status_t ota_init(void)
         s_active_state = OTA_STATE_VALID;
         s_active_seq = 1U;
         s_active_sector_idx = 0U;
+        s_read_failed = true;
         return OTA_ERR_FLASH_IO;
     }
 

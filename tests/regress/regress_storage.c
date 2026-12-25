@@ -506,6 +506,34 @@ static void regress_light_save_interval(void)
     REGRESS_ASSERT(nvs_get_u32(LIGHT_NVS_KEY, &word) == NVS_OK && word == first, "after a quiet time: 10 s as before");
 }
 
+static void regress_ota_unreadable_record(void)
+{
+    static uint8_t before[2][OTA_FLASH_SECTOR_SIZE];
+    ota_mock_reset();
+    (void)ota_switch_slot(OTA_SLOT_1);
+    (void)ota_mark_valid();                          /* the newest record is in sector 0 */
+    memcpy(before[0], ota_mock_get_flash_ptr(OTA_DATA_SECTOR_0_OFFSET), OTA_FLASH_SECTOR_SIZE);
+    memcpy(before[1], ota_mock_get_flash_ptr(OTA_DATA_SECTOR_1_OFFSET), OTA_FLASH_SECTOR_SIZE);
+    ota_mock_fail(true, false, false);
+    (void)ota_init();
+    ota_mock_fail(false, false, false);
+    REGRESS_ASSERT(ota_switch_slot(OTA_SLOT_1) == OTA_ERR_FLASH_IO && ota_rollback() == OTA_ERR_FLASH_IO,
+                   "no switch or rollback after a failed record read");
+    REGRESS_ASSERT(memcmp(before[0], ota_mock_get_flash_ptr(OTA_DATA_SECTOR_0_OFFSET), OTA_FLASH_SECTOR_SIZE) == 0 &&
+                   memcmp(before[1], ota_mock_get_flash_ptr(OTA_DATA_SECTOR_1_OFFSET), OTA_FLASH_SECTOR_SIZE) == 0,
+                   "both record sectors untouched");
+}
+
+static void regress_ota_record_crc(void)
+{
+    ota_mock_reset();
+    (void)ota_switch_slot(OTA_SLOT_1);               /* sector 1, newer than the factory record */
+    ota_mock_get_flash_ptr(OTA_DATA_SECTOR_1_OFFSET)[offsetof(ota_select_t, crc32)] ^= 1U;
+    ota_mock_reboot();
+    REGRESS_ASSERT(ota_get_active_slot() == OTA_SLOT_0 && ota_get_slot_state(OTA_SLOT_0) == OTA_STATE_VALID,
+                   "a record with a wrong CRC is ignored");
+}
+
 static void regress_ota_write_errors(void)
 {
     for (uint32_t i = 0U; i < 2U; i++)
@@ -627,6 +655,8 @@ void regress_storage(void)
     regress_light_save_interval();
     regress_ota_write_errors();
     regress_ota_rollback();
+    regress_ota_unreadable_record();
+    regress_ota_record_crc();
 
     /* The suite shares the mocks: leave them blank */
     nvs_mock_reset();

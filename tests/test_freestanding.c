@@ -15,6 +15,7 @@
 #include "string.h"
 #include "dpc.h"
 #include "console.h"
+#include "line_edit.h"
 #include "arena.h"
 #include "systimer.h"
 #include "task.h"
@@ -6752,234 +6753,86 @@ static void test_apm_dynamic_reconfiguration(void)
     TEST_ASSERT(apm_clear_exception(3U) == APM_OK, "apm_clear_exception for Master 3 succeeds");
 }
 
-#ifndef ASCII_BS
-#define ASCII_BS               0x08
-#endif
-#ifndef ASCII_DEL
-#define ASCII_DEL              0x7F
-#endif
-#ifndef ASCII_PRINTABLE_MIN
-#define ASCII_PRINTABLE_MIN    ' '
-#endif
-#ifndef ASCII_PRINTABLE_MAX
-#define ASCII_PRINTABLE_MAX    '~'
-#endif
-
-#define TEST_CONSOLE_MAX_LINE_LEN           128U
-#define TEST_CONSOLE_SMALL_BUF_SIZE         8U
-#define TEST_CONSOLE_OVERFLOW_FEED_COUNT    150U
-
-typedef struct {
-    const char *data;
-    size_t len;
-    size_t pos;
-} test_console_stream_t;
-
-static int mock_console_stream_getc(test_console_stream_t *stream, char *out_c)
+/* Feeds in up to the end of a line, as console_read_line_nonblocking() does; returns the last event */
+static line_edit_event_t test_line_feed(line_edit_t *ed, const char **in, char *out, size_t max_len)
 {
-    if (!stream || !out_c || stream->pos >= stream->len)
+    while (**in != '\0')
     {
-        return 0;
-    }
-    *out_c = stream->data[stream->pos++];
-    return 1;
-}
-
-typedef struct {
-    char line_buf[TEST_CONSOLE_MAX_LINE_LEN];
-    size_t line_idx;
-    uint8_t prev_was_cr;
-} test_console_reader_t;
-
-static void test_console_reader_init(test_console_reader_t *r)
-{
-    if (!r) return;
-    r->line_idx = 0U;
-    r->prev_was_cr = 0U;
-    r->line_buf[0] = '\0';
-}
-
-/*
- * Line reader state machine matching src/console.c:225-290
- */
-static int test_console_read_line(test_console_reader_t *r,
-                                  test_console_stream_t *stream,
-                                  char *out_buffer,
-                                  size_t max_len)
-{
-    if (!r || !stream || !out_buffer || max_len == 0U) return 0;
-
-    char c = '\0';
-    while (mock_console_stream_getc(stream, &c))
-    {
-        /* Drop isolated '\n' immediately following '\r' to prevent duplicate blank prompts on CRLF */
-        if (r->prev_was_cr && c == '\n')
+        line_edit_event_t ev = line_edit_feed(ed, *(*in)++, out, max_len);
+        if (ev == LINE_EDIT_DONE || ev == LINE_EDIT_TOO_LONG)
         {
-            r->prev_was_cr = 0U;
-            continue;
-        }
-        r->prev_was_cr = 0U;
-
-        if (c == '\r' || c == '\n')
-        {
-            if (c == '\r')
-            {
-                r->prev_was_cr = 1U;
-            }
-
-            r->line_buf[r->line_idx] = '\0';
-
-            size_t copy_len = (r->line_idx < max_len - 1U) ? r->line_idx : (max_len - 1U);
-            for (size_t i = 0; i < copy_len; i++)
-            {
-                out_buffer[i] = r->line_buf[i];
-            }
-            out_buffer[copy_len] = '\0';
-
-            r->line_idx = 0U;
-            return 1;
-        }
-        else if (c == ASCII_BS || c == ASCII_DEL)
-        {
-            if (r->line_idx > 0U)
-            {
-                r->line_idx--;
-            }
-        }
-        else if (c >= ASCII_PRINTABLE_MIN && c <= ASCII_PRINTABLE_MAX)
-        {
-            if (r->line_idx < TEST_CONSOLE_MAX_LINE_LEN - 1U)
-            {
-                r->line_buf[r->line_idx++] = c;
-            }
+            return ev;
         }
     }
-
-    return 0;
+    return LINE_EDIT_IGNORED;
 }
 
-/*
- * Test 19: Console Line Reader Edge Cases
- * Tests non-blocking line reading with CRLF (\r\n), standalone \n, standalone \r,
- * backspace (\b) and delete (\x7f) character erasure, and buffer overflow limit truncation.
- */
-static void test_console_line_reader_edge_cases(void)
+/* The console's line editor (src/line_edit.c): line ends, erasing, lines that do not fit */
+static void test_console_line_edit(void)
 {
-    printf("  [TEST] console line reader edge cases (crlf, backspace, overflow)...\n");
+    printf("  [TEST] console line editor (crlf, erase, too long)...\n");
 
-    test_console_reader_t reader;
-    char out[TEST_CONSOLE_MAX_LINE_LEN];
-
-    /* --- Part 1: Standalone \n --- */
-    test_console_reader_init(&reader);
-    const char input_nl[] = "status\n";
-    test_console_stream_t stream_nl = { .data = input_nl, .len = s_strlen(input_nl), .pos = 0U };
-    int res = test_console_read_line(&reader, &stream_nl, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Standalone newline completes line reading");
-    TEST_ASSERT(s_strcmp(out, "status") == 0, "Line content is 'status'");
-
-    /* --- Part 2: CRLF (\r\n) Line Terminator & Consecutive Command Parsing --- */
-    test_console_reader_init(&reader);
-    const char input_crlf[] = "uptime\r\nhelp\r\n";
-    test_console_stream_t stream_crlf = { .data = input_crlf, .len = s_strlen(input_crlf), .pos = 0U };
-
-    /* First command: uptime\r\n */
-    res = test_console_read_line(&reader, &stream_crlf, out, sizeof(out));
-    TEST_ASSERT(res == 1, "First CRLF command line read succeeds");
-    TEST_ASSERT(s_strcmp(out, "uptime") == 0, "First line content is 'uptime'");
-
-    /* Second command: help\r\n (verify \n was dropped and did not produce phantom empty line) */
-    res = test_console_read_line(&reader, &stream_crlf, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Second CRLF command line read succeeds without phantom blank line");
-    TEST_ASSERT(s_strcmp(out, "help") == 0, "Second line content is 'help'");
-
-    /* Subsequent read with depleted stream returns 0 */
-    res = test_console_read_line(&reader, &stream_crlf, out, sizeof(out));
-    TEST_ASSERT(res == 0, "Depleted stream returns 0");
-
-    /* --- Part 3: Standalone \r Terminator --- */
-    test_console_reader_init(&reader);
-    const char input_cr[] = "tasks\r";
-    test_console_stream_t stream_cr = { .data = input_cr, .len = s_strlen(input_cr), .pos = 0U };
-    res = test_console_read_line(&reader, &stream_cr, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Standalone carriage return completes line reading");
-    TEST_ASSERT(s_strcmp(out, "tasks") == 0, "Line content is 'tasks'");
-
-    /* --- Part 4: Backspace (\b = 0x08) Character Erasure --- */
-    test_console_reader_init(&reader);
-    const char input_bs[] = "helpp\b\bo\n";
-    test_console_stream_t stream_bs = { .data = input_bs, .len = s_strlen(input_bs), .pos = 0U };
-    res = test_console_read_line(&reader, &stream_bs, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Line with backspaces completed");
-    TEST_ASSERT(s_strcmp(out, "helo") == 0, "Backspace erased two characters ('helpp' -> 'helo')");
-
-    /* Backspace underflow guard (more backspaces than characters) */
-    test_console_reader_init(&reader);
-    const char input_bs_under[] = "\b\b\b\babc\n";
-    test_console_stream_t stream_bs_under = { .data = input_bs_under, .len = s_strlen(input_bs_under), .pos = 0U };
-    res = test_console_read_line(&reader, &stream_bs_under, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Line with excess leading backspaces completed");
-    TEST_ASSERT(s_strcmp(out, "abc") == 0, "Excess backspaces safely clamped to 0");
-
-    /* --- Part 5: Delete (\x7f = 0x7F) Character Erasure --- */
-    test_console_reader_init(&reader);
-    const char input_del[] = "iron\x7f\x7f_v\n";
-    test_console_stream_t stream_del = { .data = input_del, .len = s_strlen(input_del), .pos = 0U };
-    res = test_console_read_line(&reader, &stream_del, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Line with DEL characters completed");
-    TEST_ASSERT(s_strcmp(out, "ir_v") == 0, "DEL erased characters ('iron' -> 'ir' + '_v' -> 'ir_v')");
-
-    /* Combined backspace and delete */
-    test_console_reader_init(&reader);
-    const char input_mixed[] = "abcde\b\x7f" "f\n";
-    test_console_stream_t stream_mixed = { .data = input_mixed, .len = s_strlen(input_mixed), .pos = 0U };
-    res = test_console_read_line(&reader, &stream_mixed, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Line with mixed BS and DEL completed");
-    TEST_ASSERT(s_strcmp(out, "abcf") == 0, "Mixed BS and DEL erased 2 characters ('abcde' -> 'abc' + 'f' -> 'abcf')");
-
-    /* --- Part 6: Buffer Overflow Limit Truncation (128 bytes max) --- */
-    test_console_reader_init(&reader);
-    char overflow_input[TEST_CONSOLE_OVERFLOW_FEED_COUNT + 2U];
-    for (size_t i = 0U; i < TEST_CONSOLE_OVERFLOW_FEED_COUNT; i++)
-    {
-        overflow_input[i] = 'X';
-    }
-    overflow_input[TEST_CONSOLE_OVERFLOW_FEED_COUNT] = '\n';
-    overflow_input[TEST_CONSOLE_OVERFLOW_FEED_COUNT + 1U] = '\0';
-
-    test_console_stream_t stream_overflow = {
-        .data = overflow_input,
-        .len = TEST_CONSOLE_OVERFLOW_FEED_COUNT + 1U,
-        .pos = 0U
+    static const struct { const char *in; const char *line; const char *what; } cases[] = {
+        { "status\n",             "status", "\\n ends a line" },
+        { "tasks\r",              "tasks",  "\\r ends a line" },
+        { "helpp\b\bo\n",         "helo",   "backspace erases" },
+        { "\b\b\b\babc\n",        "abc",    "backspace on an empty line" },
+        { "iron\x7f\x7f_v\n",     "ir_v",   "DEL erases" },
+        { "abcde\b\x7f" "f\n",    "abcf",   "backspace and DEL" },
+        { "a\x01\x1b\tb\xc3\n",   "ab",     "control and non-ASCII characters are dropped" },
+        { "\n",                   "",       "empty line" },
     };
-    res = test_console_read_line(&reader, &stream_overflow, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Overflow line read completes on newline");
-    TEST_ASSERT(s_strlen(out) == (TEST_CONSOLE_MAX_LINE_LEN - 1U), "Line length capped at CONSOLE_MAX_LINE_LEN - 1 (127 bytes)");
-    TEST_ASSERT(out[0] == 'X' && out[126] == 'X' && out[127] == '\0', "Buffer content verified and null-terminated");
+    char out[LINE_EDIT_MAX_LEN];
+    line_edit_t ed;
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        memset(&ed, 0, sizeof(ed));
+        const char *in = cases[i].in;
+        TEST_ASSERT(test_line_feed(&ed, &in, out, sizeof(out)) == LINE_EDIT_DONE, cases[i].what);
+        TEST_ASSERT(s_strcmp(out, cases[i].line) == 0, cases[i].what);
+    }
 
-    /* --- Part 7: Destination Buffer Truncation (small max_len) --- */
-    test_console_reader_init(&reader);
-    const char input_dest_trunc[] = "command123456\n";
-    test_console_stream_t stream_dest = { .data = input_dest_trunc, .len = s_strlen(input_dest_trunc), .pos = 0U };
-    char small_out[TEST_CONSOLE_SMALL_BUF_SIZE]; /* 8 bytes max */
-    res = test_console_read_line(&reader, &stream_dest, small_out, sizeof(small_out));
-    TEST_ASSERT(res == 1, "Destination truncation read completes");
-    TEST_ASSERT(s_strlen(small_out) == (TEST_CONSOLE_SMALL_BUF_SIZE - 1U), "Output truncated to max_len - 1 (7 bytes)");
-    TEST_ASSERT(s_strncmp(small_out, "command", 7) == 0, "Output contains first 7 characters ('command')");
+    /* CRLF: two commands, no blank line between them */
+    memset(&ed, 0, sizeof(ed));
+    const char *in = "uptime\r\nhelp\r\n";
+    TEST_ASSERT(test_line_feed(&ed, &in, out, sizeof(out)) == LINE_EDIT_DONE && s_strcmp(out, "uptime") == 0, "first CRLF line");
+    TEST_ASSERT(test_line_feed(&ed, &in, out, sizeof(out)) == LINE_EDIT_DONE && s_strcmp(out, "help") == 0, "second CRLF line");
+    TEST_ASSERT(test_line_feed(&ed, &in, out, sizeof(out)) == LINE_EDIT_IGNORED, "the last \\n is no line");
 
-    /* --- Part 8: Null and Boundary Input Validation --- */
-    TEST_ASSERT(test_console_read_line(NULL, &stream_dest, out, sizeof(out)) == 0, "NULL reader returns 0");
-    TEST_ASSERT(test_console_read_line(&reader, NULL, out, sizeof(out)) == 0, "NULL stream returns 0");
-    TEST_ASSERT(test_console_read_line(&reader, &stream_dest, NULL, sizeof(out)) == 0, "NULL out_buffer returns 0");
-    TEST_ASSERT(test_console_read_line(&reader, &stream_dest, out, 0U) == 0, "max_len == 0 returns 0");
+    /* Events the console echoes from */
+    TEST_ASSERT(line_edit_feed(&ed, 'x', out, sizeof(out)) == LINE_EDIT_ADDED, "stored character");
+    TEST_ASSERT(line_edit_feed(&ed, '\b', out, sizeof(out)) == LINE_EDIT_ERASED, "erased character");
+    TEST_ASSERT(line_edit_feed(&ed, '\b', out, sizeof(out)) == LINE_EDIT_IGNORED, "nothing left to erase");
 
-    /* Empty line "\n" returns 1 with empty string */
-    test_console_reader_init(&reader);
-    const char input_empty[] = "\n";
-    test_console_stream_t stream_empty = { .data = input_empty, .len = 1U, .pos = 0U };
-    res = test_console_read_line(&reader, &stream_empty, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Empty line completes");
-    TEST_ASSERT(out[0] == '\0', "Empty line output is empty string");
+    /* The longest line runs; one more character and nothing runs, also after erasing some of it */
+    static const uint32_t lengths[] = { LINE_EDIT_MAX_LEN - 1U, LINE_EDIT_MAX_LEN, LINE_EDIT_MAX_LEN + 50U };
+    for (size_t i = 0U; i < sizeof(lengths) / sizeof(lengths[0]); i++)
+    {
+        bool fits = lengths[i] < LINE_EDIT_MAX_LEN;
+        for (uint32_t erase = 0U; erase < 2U; erase++)
+        {
+            memset(&ed, 0, sizeof(ed));
+            for (uint32_t n = 0U; n < lengths[i]; n++)
+            {
+                (void)line_edit_feed(&ed, 'X', out, sizeof(out));
+            }
+            if (erase != 0U)
+            {
+                (void)line_edit_feed(&ed, '\b', out, sizeof(out));
+            }
+            line_edit_event_t ev = line_edit_feed(&ed, '\n', out, sizeof(out));
+            TEST_ASSERT(ev == (fits ? LINE_EDIT_DONE : LINE_EDIT_TOO_LONG), "line length limit");
+            TEST_ASSERT(s_strlen(out) == (fits ? lengths[i] - erase : 0U), "a line that does not fit is not handed over");
+        }
+    }
+    in = "help\n";
+    TEST_ASSERT(test_line_feed(&ed, &in, out, sizeof(out)) == LINE_EDIT_DONE && s_strcmp(out, "help") == 0, "the next line runs");
+
+    /* Smaller destination: 7 characters fit in 8 bytes, 8 do not */
+    char small[8];
+    in = "command\ncommand1\n";
+    TEST_ASSERT(test_line_feed(&ed, &in, small, sizeof(small)) == LINE_EDIT_DONE && s_strcmp(small, "command") == 0, "fits the destination");
+    TEST_ASSERT(test_line_feed(&ed, &in, small, sizeof(small)) == LINE_EDIT_TOO_LONG && small[0] == '\0', "does not fit the destination");
 }
 
 static void test_multi_protocol_coex_and_soak_subsystem(void)
@@ -8143,7 +7996,7 @@ int main(void)
     test_arena_concurrency_exhaustion();
     test_pmp_chained_tor_and_locked_regions();
     test_apm_dynamic_reconfiguration();
-    test_console_line_reader_edge_cases();
+    test_console_line_edit();
     test_multi_protocol_coex_and_soak_subsystem();
 
     /* Fixed defects (tests/regress/) */

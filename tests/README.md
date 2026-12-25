@@ -41,7 +41,7 @@ These sources are not in the host build at all (the Makefile's `TARGET_ONLY_SRCS
 | `clock.c`, `wdt.c`, `timer.c`, `systimer.c` | clock tree, watchdogs, hardware timer, system timer |
 | `trap.c`, `trap_entry.S`, `interrupt.c` | software trap and interrupt routing |
 | `task.c`, `task_switch.S` | task creation, context switches, termination |
-| `usb_serial.c`, `uart.c`, `console.c` | console backends and their state (no line-editing input) |
+| `usb_serial.c`, `uart.c`, `console.c` | console backends and their state (the line editor, `line_edit.c`, is host-tested) |
 | `flash_rom.c` | through the OTA and NVS tests |
 | `sha1_hw.c` | through the PBKDF2 known answer |
 | `lp_core/main.c` | LP core boot and mailbox command |

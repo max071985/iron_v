@@ -16,9 +16,6 @@
 #define CONSOLE_MASK_USB                 (1U << 1)
 #define CONSOLE_MASK_ALL                 (CONSOLE_MASK_UART0 | CONSOLE_MASK_USB)
 
-/* Maximum Shell Command Line Buffer Length */
-#define CONSOLE_MAX_LINE_LEN             128U
-
 /* Backend Interface Function Pointers (per Roadmap Task 2.5) */
 typedef struct {
     void (*putc)(char c);

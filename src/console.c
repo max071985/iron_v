@@ -11,7 +11,7 @@
 #include "usb_serial.h"
 #include "wdt.h"
 #include "dpc.h"
-#include "utils.h"
+#include "line_edit.h"
 
 static void uart_backend_putc(char c)
 {
@@ -78,9 +78,7 @@ static console_manager_t g_console_manager = {
     .active_mask = CONSOLE_MASK_UART0 | CONSOLE_MASK_USB
 };
 
-static char s_line_buf[CONSOLE_MAX_LINE_LEN];
-static size_t s_line_idx = 0U;
-static uint8_t s_line_overflow = 0U;   /* characters were dropped: the line must not run */
+static line_edit_t s_line;
 
 void console_init(void)
 {
@@ -226,8 +224,6 @@ void console_get_manager(console_manager_t *out_mgr)
     *out_mgr = g_console_manager;
 }
 
-static uint8_t s_prev_was_cr = 0U;
-
 int console_read_line_nonblocking(char *out_buffer, size_t max_len)
 {
     if (!out_buffer || max_len == 0U) return 0;
@@ -235,71 +231,30 @@ int console_read_line_nonblocking(char *out_buffer, size_t max_len)
     char c = '\0';
     while (console_getc_nonblocking(&c))
     {
-        /* Drop isolated '\n' immediately following '\r' to prevent duplicate blank prompts on CRLF */
-        if (s_prev_was_cr && c == '\n')
-        {
-            s_prev_was_cr = 0U;
-            continue;
-        }
-        s_prev_was_cr = 0U;
+        bool echo = g_console_manager.echo_enabled != 0U;
+        line_edit_event_t ev = line_edit_feed(&s_line, c, out_buffer, max_len);
 
-        if (c == '\r' || c == '\n')
+        if (ev == LINE_EDIT_DONE || ev == LINE_EDIT_TOO_LONG)
         {
-            if (c == '\r')
-            {
-                s_prev_was_cr = 1U;
-            }
-
-            s_line_buf[s_line_idx] = '\0';
-            if (g_console_manager.echo_enabled)
+            if (echo)
             {
                 console_puts("\r\n");
             }
-
-            /* A cut-off command could do something else than what was typed: run nothing */
-            size_t copy_len = s_line_idx;
-            if (s_line_overflow != 0U || copy_len > max_len - 1U)
+            if (ev == LINE_EDIT_TOO_LONG)
             {
                 console_puts("Input line too long: not executed\r\n");
-                copy_len = 0U;
             }
-            for (size_t i = 0; i < copy_len; i++)
-            {
-                out_buffer[i] = s_line_buf[i];
-            }
-            out_buffer[copy_len] = '\0';
-
-            s_line_idx = 0U;
-            s_line_overflow = 0U;
             return 1;
         }
-        else if (c == ASCII_BS || c == ASCII_DEL)
+        if (echo && ev == LINE_EDIT_ADDED)
         {
-            if (s_line_idx > 0U)
-            {
-                s_line_idx--;
-                if (g_console_manager.echo_enabled)
-                {
-                    console_puts("\b \b");
-                    console_flush();
-                }
-            }
+            console_putc(c);
+            console_flush();
         }
-        else if (c >= ASCII_PRINTABLE_MIN && c <= ASCII_PRINTABLE_MAX)
+        else if (echo && ev == LINE_EDIT_ERASED)
         {
-            if (s_line_idx < CONSOLE_MAX_LINE_LEN - 1U)
-            {
-                s_line_buf[s_line_idx++] = c;
-                if (g_console_manager.echo_enabled)
-                {
-                    console_putc(c);
-                    console_flush();
-                }
-            }
-            else
-            {
-                s_line_overflow = 1U;
-            }
+            console_puts("\b \b");
+            console_flush();
         }
     }
 
@@ -314,9 +269,9 @@ void console_reprint_prompt_and_buffer(void)
     }
 
     console_puts(CONFIG_CONSOLE_PROMPT);
-    for (size_t i = 0; i < s_line_idx; i++)
+    for (size_t i = 0; i < s_line.len; i++)
     {
-        console_putc(s_line_buf[i]);
+        console_putc(s_line.buf[i]);
     }
     console_flush();
 }

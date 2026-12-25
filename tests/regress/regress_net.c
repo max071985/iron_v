@@ -479,6 +479,32 @@ static void rn_idle(void)
     REGRESS_ASSERT(c->in_use && c->remote_port == 2260U, "not that of the slow reader");
 }
 
+/* Empty segments outside the window are answered, at most once per TCP_CHALLENGE_ACK_INTERVAL_MS */
+static void rn_reack(void)
+{
+    uint32_t s1;
+    const uint32_t rcv = RN_PEER_ISN + 1U;
+    (void)rn_open(2280U, &s1);
+    rn_advance(200U);
+    s_rn.frames = 0U;
+    rn_ack(2280U, s1);
+    REGRESS_ASSERT(s_rn.frames == 0U, "a plain ACK is not answered");
+    rn_seg(2280U, RN_PORT, rcv - 1U, s1, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.flags == TCP_FLAG_ACK && s_rn.ack == rcv, "keepalive probe answered");
+    rn_seg(2280U, RN_PORT, rcv - 1U, s1, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(s_rn.frames == 1U, "rate limited");
+
+    /* Our ACK of the SYN-ACK was lost: the peer repeats it */
+    tcp_pcb_t *o = tcp_new();
+    (void)tcp_connect(o, RN_PEER_IP, 1883U);
+    rn_seg(1883U, o->local_port, RN_PEER_ISN, o->snd_max, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    rn_advance(200U);
+    s_rn.frames = 0U;
+    rn_seg(1883U, o->local_port, RN_PEER_ISN, o->snd_max, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.ack == rcv && o->state == TCP_STATE_ESTABLISHED,
+                   "repeated SYN-ACK acknowledged again");
+}
+
 /* A segment the driver refuses is retried after 20 ms, whatever timer or window update comes in between */
 static void rn_tx_refused(void)
 {
@@ -1113,6 +1139,7 @@ void regress_net(void)
     rn_slow_reader();
     rn_pool_reserve();
     rn_idle();
+    rn_reack();
     rn_tx_refused();
     rn_mss();
     rn_data_needs_ack();

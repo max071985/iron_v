@@ -1031,6 +1031,19 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
     return pcb->fin_queued && pcb->fin_sent && pcb->snd_una == pcb->snd_max;
 }
 
+/* RFC 5961: answer a doubtful segment with our current state; a peer that really lost the connection
+ * replies with a RST carrying the exact sequence number */
+static void tcp_challenge_ack(tcp_pcb_t *pcb, uint32_t now)
+{
+    if (s_challenge_sent && (now - s_challenge_ms) < TCP_CHALLENGE_ACK_INTERVAL_MS)
+    {
+        return;
+    }
+    s_challenge_sent = true;
+    s_challenge_ms = now;
+    tcp_send_ctl(pcb, TCP_FLAG_ACK);
+}
+
 /* In-order data and FIN. Anything not starting at rcv_nxt (after trimming an overlap) is re-ACKed and
  * dropped, so a retransmitted segment is never delivered twice. Returns true if a FIN was consumed. */
 static bool tcp_receive(tcp_pcb_t *pcb, uint32_t seq, const uint8_t *payload, uint16_t payload_len,
@@ -1039,6 +1052,10 @@ static bool tcp_receive(tcp_pcb_t *pcb, uint32_t seq, const uint8_t *payload, ui
     bool fin = (flags & TCP_FLAG_FIN) != 0U;
     if (payload_len == 0U && !fin)
     {
+        if (TCP_SEQ_LT(seq, pcb->rcv_nxt) || TCP_SEQ_GEQ(seq, pcb->rcv_nxt + pcb->rcv_wnd))
+        {
+            tcp_challenge_ack(pcb, now);   /* keepalive probe, or a SYN-ACK whose ACK was lost */
+        }
         return false;
     }
 
@@ -1128,19 +1145,6 @@ static uint16_t tcp_parse_mss(const uint8_t *opt, uint32_t len)
         mss = TCP_PEER_MSS_MIN;
     }
     return (uint16_t)TCP_MIN(mss, (uint32_t)TCP_DEFAULT_SEGMENT_MSS);
-}
-
-/* RFC 5961: answer a doubtful segment with our current state; a peer that really lost the connection
- * replies with a RST carrying the exact sequence number */
-static void tcp_challenge_ack(tcp_pcb_t *pcb, uint32_t now)
-{
-    if (s_challenge_sent && (now - s_challenge_ms) < TCP_CHALLENGE_ACK_INTERVAL_MS)
-    {
-        return;
-    }
-    s_challenge_sent = true;
-    s_challenge_ms = now;
-    tcp_send_ctl(pcb, TCP_FLAG_ACK);
 }
 
 tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)

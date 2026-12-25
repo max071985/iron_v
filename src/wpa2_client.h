@@ -124,7 +124,8 @@ typedef enum {
     WPA2_ERR_TX_FAIL                = -9,
     WPA2_ERR_UNSUPPORTED            = -10,
     WPA2_ERR_PROTOCOL               = -11,
-    WPA2_ERR_CRYPTO                 = -12   /* SHA accelerator did not finish (REV-16) */
+    WPA2_ERR_CRYPTO                 = -12,  /* SHA accelerator did not finish (REV-16) */
+    WPA2_ERR_KEY_INSTALL            = -13
 } wpa2_status_t;
 
 /* Why the last join attempt stopped; shown by `sta status` */
@@ -136,7 +137,8 @@ typedef enum {
     WPA2_FAIL_ANONCE_MISMATCH,
     WPA2_FAIL_IE_MISMATCH,          /* RSN IE in M3 differs from the beacon */
     WPA2_FAIL_BAD_KEY_DATA,         /* key data not decryptable or no CCMP GTK */
-    WPA2_FAIL_M4_TX                 /* blob reported M4 TX failure */
+    WPA2_FAIL_M4_TX,                /* blob reported M4 TX failure */
+    WPA2_FAIL_KEY_INSTALL           /* the driver refused the PTK or GTK */
 } wpa2_fail_t;
 
 /* ========================================================================= */
@@ -225,6 +227,8 @@ void          wpa2_client_on_associated(const uint8_t *bssid);
 void          wpa2_client_on_disconnected(uint8_t reason);
 wpa2_status_t wpa2_client_rx_eapol(const uint8_t *src_mac, const uint8_t *frame, uint16_t len);
 void          wpa2_client_eapol_txdone(uint8_t *eapol, size_t len, bool tx_failure);
+/* Main loop: leaves the connection after a failure seen in the TX-done callback */
+void          wpa2_client_tick(void);
 
 /* Handover & Home LAN Join Orchestrator */
 wpa2_status_t wpa2_client_handover(const char *ssid, const char *passphrase);

@@ -3,6 +3,8 @@
 #include <string.h>
 #include "nvs.h"
 #include "ota.h"
+#include "shell.h"
+#include "console.h"
 
 #define SECTORS         2U
 #define HDR_BYTES       20U
@@ -372,6 +374,40 @@ static void regress_ota_rollback(void)
                    "a torn count write keeps the previous record");
 }
 
+static char s_console[2048];
+
+static void capture_console(const char *s)
+{
+    size_t n = strlen(s_console);
+    snprintf(s_console + n, sizeof(s_console) - n, "%s", s);
+}
+
+/* `nvs list` and `nvs get` do not show passwords */
+static void regress_nvs_secret_masked(void)
+{
+    nvs_mock_reset();
+    (void)nvs_init();
+    (void)nvs_set_str("wifi_pass", "hunter2hunter2");
+    (void)nvs_set_str("mqtt_pass", "topsecretmqtt");
+    (void)nvs_set_str("wifi_ssid", "homenet");
+
+    s_console[0] = '\0';
+    g_host_console_hook = capture_console;
+    char list[] = "nvs list";
+    shell_execute(list);
+    char get[] = "nvs get wifi_pass";
+    shell_execute(get);
+    char get_ssid[] = "nvs get wifi_ssid";
+    shell_execute(get_ssid);
+    g_host_console_hook = NULL;
+
+    REGRESS_ASSERT(strstr(s_console, "hunter2hunter2") == NULL && strstr(s_console, "topsecretmqtt") == NULL,
+                   "no password on the console");
+    REGRESS_ASSERT(strstr(s_console, "NVS [wifi_pass] = ********") != NULL, "get shows the mask");
+    REGRESS_ASSERT(strstr(s_console, "homenet") != NULL, "other values as before");
+    (void)nvs_erase_all();
+}
+
 void regress_storage(void)
 {
     printf("  [TEST] regressions: storage...\n");
@@ -381,6 +417,7 @@ void regress_storage(void)
     regress_nvs_damaged_copy();
     regress_nvs_io_errors();
     regress_nvs_erase_key_scrubs();
+    regress_nvs_secret_masked();
     regress_ota_write_errors();
     regress_ota_rollback();
 

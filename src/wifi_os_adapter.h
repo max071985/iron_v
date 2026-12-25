@@ -30,6 +30,8 @@ void wifi_os_adapter_print_timers(void);
 /* OSAL Static Arena telemetry query */
 void wifi_os_adapter_get_heap_stats(size_t *used_bytes, size_t *free_bytes, size_t *peak_bytes);
 void wifi_os_adapter_heap_peak_reset(void);
+/* Failed heap allocations, peak blob timer slots in use, timer requests refused for lack of a slot */
+void wifi_os_adapter_get_fault_stats(uint32_t *alloc_failures, uint32_t *timer_peak, uint32_t *timer_full);
 
 /* WPA Supplicant callbacks registration */
 void wifi_os_adapter_register_wpa_stubs(void);

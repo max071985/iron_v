@@ -111,7 +111,10 @@ void main(void)
     hw_rng_init();
 
     /* Initialize 802.11ax Wi-Fi 6 MAC Driver & Zero-Copy Packet Ring */
-    wifi_init();
+    if (wifi_init() != WIFI_OK)
+    {
+        console_puts("[BOOT] Wi-Fi unavailable: the serial console stays usable\r\n");
+    }
 
     /* Initialize Bare-Metal Zero-Copy IPv4, ARP & ICMP Network Stack */
     net_init();
@@ -167,6 +170,7 @@ void main(void)
         http_server_tick(now_us);
         looptime_mark(LOOP_CLIENT_TCP, systimer_get_us());
         dhcp_client_tick();
+        wpa2_client_tick();
         looptime_mark(LOOP_CLIENT_DHCP, systimer_get_us());
         button_event_t button_ev = button_setup_poll(now_us);
         if (button_ev == BUTTON_EVENT_LONG_PRESS)

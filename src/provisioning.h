@@ -70,7 +70,8 @@ typedef enum {
     PROV_ERR_SSID_EMPTY          = -4,
     PROV_ERR_PASS_TOO_SHORT      = -5,
     PROV_ERR_NOT_FOUND           = -6,
-    PROV_ERR_BUFFER_TOO_SMALL    = -7
+    PROV_ERR_BUFFER_TOO_SMALL    = -7,
+    PROV_ERR_WIFI                = -8
 } provisioning_status_t;
 
 /* Station join driven by provisioning (portal save, boot with saved credentials) */

@@ -57,4 +57,9 @@ int console_read_line_nonblocking(char *out_buffer, size_t max_len);
 void console_reprint_prompt_and_buffer(void);
 void console_print_async_notice(const char *msg);
 
+#if !defined(__riscv)
+/* Host tests: receives every console_puts() string when set */
+extern void (*g_host_console_hook)(const char *s);
+#endif
+
 #endif /* CONSOLE_H */

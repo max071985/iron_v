@@ -665,6 +665,12 @@ static void mqtt_start_attempt(void)
     uint8_t mac[ETH_ADDR_LEN];
     if (arp_lookup(s_hop_ip, mac) == NET_OK)
     {
+        /* Only ARP refreshes an entry: after a failure ask again, the hop may have a new MAC */
+        if (s_st.last_error != MQTT_ERR_NONE)
+        {
+            s_st.arp_requests++;
+            (void)net_arp_request(s_hop_ip);
+        }
         mqtt_start_tcp();
         return;
     }

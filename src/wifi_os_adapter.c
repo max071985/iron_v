@@ -51,6 +51,10 @@ static uint8_t s_wifi_heap[WIFI_HEAP_SIZE] __attribute__((aligned(16)));
 static wifi_block_t *s_heap_head = NULL;
 static size_t s_allocated_bytes = 0U;
 static size_t s_peak_bytes = 0U;
+static uint32_t s_alloc_failures = 0U;
+/* Blob timer slots: most in use at once, and requests that found none free (the timer never fires) */
+static uint32_t s_timer_peak = 0U;
+static uint32_t s_timer_full = 0U;
 static void wifi_timer_invalidate_handle(void *ptr);
 
 static void wifi_heap_init(void)
@@ -62,6 +66,7 @@ static void wifi_heap_init(void)
     s_heap_head->magic = WIFI_BLOCK_MAGIC;
     s_allocated_bytes = 0U;
     s_peak_bytes = 0U;
+    s_alloc_failures = 0U;
 }
 
 static void wifi_heap_coalesce(void)
@@ -149,6 +154,7 @@ void *wifi_osi_malloc(size_t size)
         console_puts(" / ");
         put_dec(WIFI_HEAP_SIZE);
         console_puts("\r\n");
+        s_alloc_failures++;
         interrupt_global_restore(prev_mstatus);
         return NULL; /* Out of memory in Wi-Fi arena */
     }
@@ -264,6 +270,13 @@ void wifi_os_adapter_get_heap_stats(size_t *used_bytes, size_t *free_bytes, size
     if (used_bytes != NULL) *used_bytes = s_allocated_bytes;
     if (free_bytes != NULL) *free_bytes = (WIFI_HEAP_SIZE > s_allocated_bytes) ? (WIFI_HEAP_SIZE - s_allocated_bytes) : 0U;
     if (peak_bytes != NULL) *peak_bytes = s_peak_bytes;
+}
+
+void wifi_os_adapter_get_fault_stats(uint32_t *alloc_failures, uint32_t *timer_peak, uint32_t *timer_full)
+{
+    if (alloc_failures != NULL) *alloc_failures = s_alloc_failures;
+    if (timer_peak != NULL) *timer_peak = s_timer_peak;
+    if (timer_full != NULL) *timer_full = s_timer_full;
 }
 
 #if defined(__riscv)
@@ -898,6 +911,24 @@ static uint32_t s_poll_rx_max_us = 0U;
 
 static wifi_timer_tracker_t s_timer_trackers[WIFI_MAX_ACTIVE_TIMERS];
 
+/* After a slot request: updates the peak; a full table is counted and logged the first time */
+static void timer_slot_account(bool full)
+{
+    uint32_t used = 0U;
+    for (uint32_t i = 0U; i < WIFI_MAX_ACTIVE_TIMERS; i++)
+    {
+        used += (s_timer_trackers[i].timer_handle != NULL) ? 1U : 0U;
+    }
+    if (used > s_timer_peak)
+    {
+        s_timer_peak = used;
+    }
+    if (full && s_timer_full++ == 0U)
+    {
+        console_puts("[wifi_os] ERROR: all timer slots in use; a blob timer will not fire\r\n");
+    }
+}
+
 static void timer_setfn_wrapper(void *ptimer, void *pfunction, void *parg)
 {
     if (ptimer == NULL) return;
@@ -945,6 +976,7 @@ static void timer_setfn_wrapper(void *ptimer, void *pfunction, void *parg)
         slot->expire_us = 0ULL;
     }
     interrupt_global_restore(prev);
+    timer_slot_account(slot == NULL);
 }
 
 static void timer_arm_us_wrapper(void *ptimer, uint32_t us, bool repeat)
@@ -953,6 +985,7 @@ static void timer_arm_us_wrapper(void *ptimer, uint32_t us, bool repeat)
 
     uint32_t prev = interrupt_global_save_and_disable();
     wifi_timer_tracker_t *slot = NULL;
+    bool full = false;
 
     for (uint32_t i = 0U; i < WIFI_MAX_ACTIVE_TIMERS; i++)
     {
@@ -979,6 +1012,7 @@ static void timer_arm_us_wrapper(void *ptimer, uint32_t us, bool repeat)
                     break;
                 }
             }
+            full = (slot == NULL);
         }
     }
 
@@ -1003,6 +1037,7 @@ static void timer_arm_us_wrapper(void *ptimer, uint32_t us, bool repeat)
         }
     }
     interrupt_global_restore(prev);
+    timer_slot_account(full);
 }
 
 static void timer_arm_wrapper(void *timer, uint32_t tmout_ms, bool repeat)
@@ -1071,6 +1106,13 @@ void wifi_os_adapter_print_timers(void)
     console_puts("RX drain max (adapter poll): ");
     put_dec(s_poll_rx_max_us);
     console_puts(" us\r\n");
+    console_puts("Timer slots: peak ");
+    put_dec(s_timer_peak);
+    console_puts("/");
+    put_dec(WIFI_MAX_ACTIVE_TIMERS);
+    console_puts(", refused ");
+    put_dec(s_timer_full);
+    console_puts("\r\n");
     console_puts("slot fn         period_us  rep act fires max_us\r\n");
     for (uint32_t i = 0U; i < WIFI_MAX_ACTIVE_TIMERS; i++)
     {
@@ -1306,14 +1348,11 @@ static void phy_enable_wrapper(void)
     if (!s_phy_registered)
     {
         wifi_get_mac_addr(s_phy_cal_data.mac);
-        lp_wdt_feed();
-        lp_wdt_disable();
-        wdt_disable();
         console_puts("[wifi_os] calling register_chipv7_phy(FULL)...\r\n");
+        /* TIMG0 stays armed (5 s; calibration takes well under 1 s): a hang in the blob resets */
+        wdt_feed();
         int ret = register_chipv7_phy(&phy_init_data, &s_phy_cal_data, PHY_RF_CAL_FULL);
-        wdt_enable();
-        lp_wdt_enable();
-        lp_wdt_feed();
+        wdt_feed();
         console_puts("[wifi_os] register_chipv7_phy returned ");
         put_dec((uint32_t)ret);
         console_puts("\r\n");
@@ -1904,6 +1943,11 @@ void wpa_drv_deauthenticate(uint8_t reason)
     esp_wifi_deauthenticate_internal(reason);
 }
 
+void wpa_drv_disconnect(void)
+{
+    (void)esp_wifi_disconnect();
+}
+
 int wpa_drv_tx_eapol(const uint8_t *eth_frame, uint16_t len)
 {
     return (wifi_tx_packet(WIFI_TX_IF_STA, eth_frame, len) == WIFI_OK) ? 0 : -1;
@@ -2078,7 +2122,8 @@ void wifi_os_adapter_register_wpa_stubs(void)
 /* Host Test Emulation Stubs */
 uint32_t interrupt_global_save_and_disable(void) { return 0; }
 void interrupt_global_restore(uint32_t prev_mstatus) { (void)prev_mstatus; }
-void console_puts(const char *s) { (void)s; }
+void (*g_host_console_hook)(const char *s) = NULL;   /* tests read what the console would show */
+void console_puts(const char *s) { if (g_host_console_hook != NULL) g_host_console_hook(s); }
 void put_hex(uint32_t val) { (void)val; }
 void put_dec(uint32_t val) { (void)val; }
 void wifi_os_adapter_poll(void) {}
@@ -2122,9 +2167,10 @@ int wpa_drv_set_sta_key(int alg, const uint8_t *addr, int key_idx, int set_tx,
     memcpy(g_wpa_drv_host.last_key, key, key_len < sizeof(g_wpa_drv_host.last_key) ? key_len : sizeof(g_wpa_drv_host.last_key));
     memset(g_wpa_drv_host.last_seq, 0, sizeof(g_wpa_drv_host.last_seq));
     memcpy(g_wpa_drv_host.last_seq, seq, seq_len < sizeof(g_wpa_drv_host.last_seq) ? seq_len : sizeof(g_wpa_drv_host.last_seq));
-    return 0;
+    return (g_wpa_drv_host.set_key_calls == g_wpa_drv_host.fail_set_key_call) ? -1 : 0;
 }
 void wpa_drv_auth_done(void) { g_wpa_drv_host.auth_done_calls++; }
+void wpa_drv_disconnect(void) { g_wpa_drv_host.disconnect_calls++; }
 void wpa_drv_deauthenticate(uint8_t reason) { g_wpa_drv_host.deauth_calls++; g_wpa_drv_host.last_deauth_reason = reason; }
 int wpa_drv_tx_eapol(const uint8_t *eth_frame, uint16_t len)
 {
@@ -2163,6 +2209,8 @@ void wifi_os_adapter_init(void)
 
 #if defined(__riscv)
     /* 2. Clear timer tracker slots */
+    s_timer_peak = 0U;
+    s_timer_full = 0U;
     for (uint32_t i = 0U; i < WIFI_MAX_ACTIVE_TIMERS; i++)
     {
         s_timer_trackers[i].timer_handle = NULL;

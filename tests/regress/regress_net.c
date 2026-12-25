@@ -546,6 +546,96 @@ static void rn_speedtest_sources(void)
     wifi_host_set_tx_hook(NULL);
 }
 
+/* ---------------------------------------------------------------- ARP ---- */
+/* An echo request to dest from src with source MAC 02:..:tag */
+static void rn_ip_from(uint32_t src, uint8_t tag, uint32_t dest, net_if_t rx_if)
+{
+    uint8_t f[ETH_HDR_LEN + IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN];
+    memset(f, 0, sizeof(f));
+    ethernet_header_t *eth = (ethernet_header_t *)f;
+    ipv4_header_t *ip = (ipv4_header_t *)(f + ETH_HDR_LEN);
+    eth->src_mac[0] = 2U;
+    eth->src_mac[5] = tag;
+    eth->ethertype = NET_HTONS(ETHERTYPE_IPV4);
+    ip->ver_ihl = IPV4_VER_IHL_DEFAULT;
+    ip->total_len = NET_HTONS(IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN);
+    ip->protocol = IPV4_PROTO_ICMP;
+    ip->src_ip = NET_HTONL(src);
+    ip->dest_ip = NET_HTONL(dest);
+    ip->checksum = NET_HTONS(net_ipv4_checksum(ip));
+    f[ETH_HDR_LEN + IPV4_MIN_HDR_LEN] = ICMP_TYPE_ECHO_REQUEST;
+    (void)net_input(f, (uint16_t)sizeof(f), rx_if);
+}
+
+/* MAC tag of the entry for ip, 0: none */
+static uint8_t rn_mac_of(uint32_t ip)
+{
+    uint8_t mac[ETH_ADDR_LEN];
+    return (arp_lookup(ip, mac) == NET_OK) ? mac[5] : 0U;
+}
+
+static uint32_t s_rn_whohas;
+
+static bool rn_whohas_hook(const uint8_t *frame, uint16_t len)
+{
+    (void)len;
+    if (NET_NTOHS(((const ethernet_header_t *)frame)->ethertype) == ETHERTYPE_ARP)
+    {
+        s_rn_whohas++;
+    }
+    return true;
+}
+
+static void rn_arp_learning(void)
+{
+    const uint32_t gw = NET_IP4_ADDR(10, 1, 0, 1);
+    const uint32_t us = NET_IP4_ADDR(10, 1, 0, 2);
+    const uint32_t host = NET_IP4_ADDR(10, 1, 0, 9);
+    (void)net_init();
+    (void)net_set_ip(us, 0xFFFFFF00U, gw);
+    wifi_host_set_tx_hook(rn_whohas_hook);
+    s_rn_whohas = 0U;
+
+    /* Off-link source, gateway unknown: asked for, not guessed from the frame */
+    rn_ip_from(NET_IP4_ADDR(8, 8, 8, 8), 7U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(NET_IP4_ADDR(8, 8, 8, 8)) == 0U && rn_mac_of(gw) == 0U,
+                   "off-subnet source adds no entry");
+    REGRESS_ASSERT(s_rn_whohas == 1U, "the gateway is asked for by ARP");
+
+    (void)arp_insert(gw, (const uint8_t *)"\x02\x00\x00\x00\x00\x01");
+    rn_ip_from(gw, 0x66U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(gw) == 1U, "a spoofed IPv4 source does not move the gateway");
+    rn_ip_from(host, 3U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(host) == 3U, "a new on-link neighbour is added");
+    rn_ip_from(host, 4U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(host) == 3U, "and not changed by IPv4 afterwards");
+
+    /* The gateway's new MAC arrives by ARP */
+    arp_frame_t a;
+    memset(&a, 0, sizeof(a));
+    a.eth.ethertype = NET_HTONS(ETHERTYPE_ARP);
+    a.arp.hw_type = NET_HTONS(ARP_HW_TYPE_ETHERNET);
+    a.arp.proto_type = NET_HTONS(ARP_PROTO_IPV4);
+    a.arp.hw_size = ETH_ADDR_LEN;
+    a.arp.proto_size = IPV4_ADDR_LEN;
+    a.arp.opcode = NET_HTONS(ARP_OPCODE_REPLY);
+    a.arp.sender_mac[0] = 2U;
+    a.arp.sender_mac[5] = 0x22U;
+    a.arp.sender_ip = NET_HTONL(gw);
+    a.arp.target_ip = NET_HTONL(us);
+    (void)net_input((const uint8_t *)&a, (uint16_t)sizeof(a), NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(gw) == 0x22U, "ARP still refreshes");
+
+    /* SoftAP clients while the station address is another subnet */
+    rn_ip_from(NET_IP4_ADDR(192, 168, 1, 77), 5U, NET_IP4_ADDR(192, 168, 1, 1), NET_IF_AP);
+    REGRESS_ASSERT(rn_mac_of(NET_IP4_ADDR(192, 168, 1, 77)) == 5U, "SoftAP client learned");
+    rn_ip_from(NET_IP4_ADDR(192, 168, 1, 78), 6U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(NET_IP4_ADDR(192, 168, 1, 78)) == 0U, "not the SoftAP range on the station");
+
+    wifi_host_set_tx_hook(NULL);
+    (void)net_init();
+}
+
 /* --------------------------------------------------------------- DHCP ---- */
 /* Server reply with the client's current xid through net_input() */
 static void rn_dhcp_reply(uint8_t type, uint32_t yiaddr, uint32_t mask, uint32_t lease, net_if_t rx_if)
@@ -682,6 +772,7 @@ void regress_net(void)
     (void)net_get_config(&saved);
     rn_destination();
     rn_speedtest_sources();
+    rn_arp_learning();
     rn_dhcp_client();
     rn_dhcp_server();
     (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);

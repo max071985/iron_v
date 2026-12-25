@@ -80,6 +80,7 @@ static console_manager_t g_console_manager = {
 
 static char s_line_buf[CONSOLE_MAX_LINE_LEN];
 static size_t s_line_idx = 0U;
+static uint8_t s_line_overflow = 0U;   /* characters were dropped: the line must not run */
 
 void console_init(void)
 {
@@ -255,7 +256,13 @@ int console_read_line_nonblocking(char *out_buffer, size_t max_len)
                 console_puts("\r\n");
             }
 
-            size_t copy_len = (s_line_idx < max_len - 1U) ? s_line_idx : (max_len - 1U);
+            /* A cut-off command could do something else than what was typed: run nothing */
+            size_t copy_len = s_line_idx;
+            if (s_line_overflow != 0U || copy_len > max_len - 1U)
+            {
+                console_puts("Input line too long: not executed\r\n");
+                copy_len = 0U;
+            }
             for (size_t i = 0; i < copy_len; i++)
             {
                 out_buffer[i] = s_line_buf[i];
@@ -263,6 +270,7 @@ int console_read_line_nonblocking(char *out_buffer, size_t max_len)
             out_buffer[copy_len] = '\0';
 
             s_line_idx = 0U;
+            s_line_overflow = 0U;
             return 1;
         }
         else if (c == ASCII_BS || c == ASCII_DEL)
@@ -287,6 +295,10 @@ int console_read_line_nonblocking(char *out_buffer, size_t max_len)
                     console_putc(c);
                     console_flush();
                 }
+            }
+            else
+            {
+                s_line_overflow = 1U;
             }
         }
     }

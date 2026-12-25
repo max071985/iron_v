@@ -129,6 +129,49 @@ void shell_get_health_telemetry(system_health_telemetry_t *out_telem)
     wifi_get_telemetry(&wtel);
     out_telem->wifi_packets_rx = wtel.rx_packets;
     out_telem->wifi_packets_tx = wtel.tx_packets;
+
+    out_telem->reset_cause = (uint32_t)wdt_get_reset_cause();
+    size_t heap_used = 0U;
+    size_t heap_peak = 0U;
+    wifi_os_adapter_get_heap_stats(&heap_used, NULL, &heap_peak);
+    out_telem->wifi_heap_used = (uint32_t)heap_used;
+    out_telem->wifi_heap_peak = (uint32_t)heap_peak;
+    wifi_os_adapter_get_fault_stats(&out_telem->wifi_alloc_failures, &out_telem->wifi_timers_peak,
+                                    &out_telem->wifi_timers_refused);
+}
+
+uint32_t shell_health_problems(const system_health_telemetry_t *h)
+{
+    uint32_t problems = 0U;
+    switch ((soc_reset_cause_t)h->reset_cause)
+    {
+        case RESET_CAUSE_MWDT0_CORE:
+        case RESET_CAUSE_MWDT1_CORE:
+        case RESET_CAUSE_RWDT_CORE:
+        case RESET_CAUSE_MWDT0_CPU:
+        case RESET_CAUSE_RWDT_CPU:
+        case RESET_CAUSE_RWDT_SYSTEM:
+        case RESET_CAUSE_MWDT1_CPU:
+        case RESET_CAUSE_SUPER_WATCHDOG:
+        case RESET_CAUSE_BROWNOUT:
+            problems |= SHELL_HEALTH_WDT_RESET;
+            break;
+        default:
+            break;
+    }
+    if (h->dpc_queue_drops != 0U)
+    {
+        problems |= SHELL_HEALTH_DPC_DROPS;
+    }
+    if (h->wifi_alloc_failures != 0U)
+    {
+        problems |= SHELL_HEALTH_HEAP_FAILURES;
+    }
+    if (h->wifi_timers_refused != 0U)
+    {
+        problems |= SHELL_HEALTH_TIMERS_REFUSED;
+    }
+    return problems;
 }
 
 void shell_print_health(void)
@@ -153,13 +196,31 @@ void shell_print_health(void)
 
     console_puts("  Watchdog Status:    ");
     put_dec(h.wdt_feeds_total);
-    console_puts(" feeds delivered (0 watchdog resets)\r\n");
+    console_puts(" feeds delivered (last reset: ");
+    console_puts(wdt_get_reset_cause_desc((soc_reset_cause_t)h.reset_cause));
+    console_puts(")\r\n");
 
     console_puts("  Memory Invariant:   Used: ");
     put_dec(h.arena_bytes_used);
     console_puts(" B | Free: ");
     put_dec(h.arena_bytes_free);
-    console_puts(" B (Zero dynamic heap leaks)\r\n");
+    console_puts(" B (static arenas)\r\n");
+
+    console_puts("  Wi-Fi Heap:         Used: ");
+    put_dec(h.wifi_heap_used);
+    console_puts(" B | Peak: ");
+    put_dec(h.wifi_heap_peak);
+    console_puts(" B | Failed: ");
+    put_dec(h.wifi_alloc_failures);
+    console_puts("\r\n");
+
+    console_puts("  Wi-Fi Timer Slots:  Peak: ");
+    put_dec(h.wifi_timers_peak);
+    console_puts("/");
+    put_dec(WIFI_MAX_ACTIVE_TIMERS);
+    console_puts(" | Refused: ");
+    put_dec(h.wifi_timers_refused);
+    console_puts("\r\n");
 
     console_puts("  DPC Queue Drops:    ");
     put_dec(h.dpc_queue_drops);
@@ -190,7 +251,21 @@ void shell_print_health(void)
     put_dec(s_shell_telemetry.unknown_commands);
     console_puts(")\r\n");
 
-    console_puts("  Stability Verdict:  [ PASS - 100% HEALTHY ]\r\n");
+    uint32_t problems = shell_health_problems(&h);
+    console_puts("  Stability Verdict:  ");
+    if (problems == 0U)
+    {
+        console_puts("[ PASS ] no fault recorded since boot\r\n");
+    }
+    else
+    {
+        console_puts("[ FAIL ]");
+        if (problems & SHELL_HEALTH_WDT_RESET) console_puts(" watchdog/brownout reset;");
+        if (problems & SHELL_HEALTH_DPC_DROPS) console_puts(" DPC drops;");
+        if (problems & SHELL_HEALTH_HEAP_FAILURES) console_puts(" Wi-Fi heap exhausted;");
+        if (problems & SHELL_HEALTH_TIMERS_REFUSED) console_puts(" timer slots exhausted;");
+        console_puts("\r\n");
+    }
     console_puts("=====================================================\r\n");
 }
 
@@ -699,6 +774,23 @@ int shell_parse_uint(char **str, uint32_t *out)
     return 0;
 }
 
+/* True if a `gpio set|get|dir|pull` argument names a pin the shell must not touch */
+static bool shell_gpio_refused(char *subcmd)
+{
+    static const char *const words[] = { "set", "get", "dir", "pull" };
+    for (uint32_t i = 0U; i < sizeof(words) / sizeof(words[0]); i++)
+    {
+        size_t len = strlen(words[i]);
+        if (strncmp(subcmd, words[i], len) == 0)
+        {
+            char *args = subcmd + len;
+            uint32_t pin = 0U;
+            return shell_parse_uint(&args, &pin) && !gpio_pin_usable(pin);
+        }
+    }
+    return false;
+}
+
 #define SHELL_U32_HEX_MAX_DIGITS 8U
 
 /* True when the whole token is one number that fits in 32 bits: decimal, or 0x with at most 8 hex digits */
@@ -895,7 +987,15 @@ void shell_execute(char *input_buffer)
 
             char val_str[NVS_VAL_MAX_LEN];
             nvs_status_t rc = nvs_get_str(key, val_str, sizeof(val_str));
-            if (rc == NVS_OK)
+            if (nvs_key_is_secret(key))
+            {
+                uint32_t val_u32 = 0U;
+                bool found = (rc == NVS_OK) || (nvs_get_u32(key, &val_u32) == NVS_OK);
+                console_puts(found ? "NVS [" : "Key '");
+                console_puts(key);
+                console_puts(found ? "] = " NVS_SECRET_MASK "\r\n" : "' not found in NVS.\r\n");
+            }
+            else if (rc == NVS_OK)
             {
                 console_puts("NVS [");
                 console_puts(key);
@@ -1673,7 +1773,11 @@ void shell_execute(char *input_buffer)
         char *subcmd = input_buffer + 4;
         while (*subcmd == ' ') subcmd++;
 
-        if (strncmp(subcmd, "set", 3) == 0)
+        if (shell_gpio_refused(subcmd))
+        {
+            console_puts("GPIO pin refused: 24-30 are the SPI flash, pins above 30 do not exist\r\n");
+        }
+        else if (strncmp(subcmd, "set", 3) == 0)
         {
             char *args = subcmd + 3;
             while (*args == ' ') args++;
@@ -2168,7 +2272,7 @@ void shell_execute(char *input_buffer)
 
                 const char *use_ssid = (ssid_buf[0] != '\0') ? ssid_buf : WIFI_DEFAULT_AP_SSID;
                 console_puts("Starting SoftAP (SSID: '");
-                console_puts(use_ssid);
+                wifi_print_ssid(use_ssid);
                 console_puts("', Channel: ");
                 put_dec((uint32_t)chan);
                 console_puts(")...\r\n");
@@ -2237,7 +2341,7 @@ void shell_execute(char *input_buffer)
                 console_puts("SoftAP Status: ");
                 console_puts(active ? "ACTIVE\r\n" : "INACTIVE\r\n");
                 console_puts("  SSID:        ");
-                console_puts(wifi_get_ap_ssid());
+                wifi_print_ssid(wifi_get_ap_ssid());
                 console_puts("\r\n  Channel:     ");
                 put_dec((uint32_t)wifi_get_ap_channel());
 #if defined(__riscv)
@@ -2907,7 +3011,7 @@ void shell_execute(char *input_buffer)
                         console_puts("Warning: flash write failed, not saved yet (will retry).\r\n");
                     }
                     console_puts("Provisioning credentials saved to NVS for SSID: '");
-                    console_puts(ssid);
+                    wifi_print_ssid(ssid);
                     console_puts("'\r\n");
                 }
                 else
@@ -2929,7 +3033,7 @@ void shell_execute(char *input_buffer)
             {
                 console_puts("Configured Wi-Fi Credentials:\r\n");
                 console_puts("  SSID:        '");
-                console_puts(creds.ssid);
+                wifi_print_ssid(creds.ssid);
                 console_puts("'\r\n");
                 console_puts("  Provisioned: YES\r\n");
             }
@@ -3025,7 +3129,7 @@ void shell_execute(char *input_buffer)
                 else
                 {
                     console_puts("Initiating WPA2-PSK connection to '");
-                    console_puts(ssid);
+                    wifi_print_ssid(ssid);
                     if (chan > 0U)
                     {
                         console_puts("' (channel ");

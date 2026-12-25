@@ -141,6 +141,48 @@ static void regress_web_takeover(void)
     rw_fresh();
 }
 
+/* IPv4 frames no longer overwrite ARP entries: a reconnect asks for the hop again */
+static void regress_web_mqtt_rearp(void)
+{
+    const uint32_t broker = 0xC0A8010AU;
+    mqtt_config_t saved;
+    mqtt_status_t st;
+    net_config_t net;
+    uint8_t mac[ETH_ADDR_LEN];
+    mqtt_get_config(&saved);
+    (void)net_get_config(&net);
+    (void)net_init();
+    (void)net_set_ip(0xC0A80102U, 0xFFFFFF00U, 0xC0A80101U);
+    mqtt_config_t c = {.enabled = true, .host = broker, .port = 1883U};
+    (void)mqtt_set_config(&c, 0U);
+
+    uint64_t t = 1000000ULL;
+    mqtt_get_status(&st);
+    uint32_t before = st.arp_requests;
+    for (uint32_t i = 0U; i < 20U; i++)
+    {
+        mqtt_tick(t, true);
+        t += MQTT_ARP_RETRY_US;
+        mqtt_get_status(&st);
+        if (st.state == MQTT_ST_BACKOFF) break;
+    }
+    REGRESS_ASSERT(st.state == MQTT_ST_BACKOFF && arp_lookup(broker, mac) != NET_OK, "first attempt: no answer");
+    (void)arp_insert(broker, (const uint8_t *)"\x02\x00\x00\x00\x00\x01");
+    before = st.arp_requests;
+    mqtt_tick(st.next_retry_us, true);
+    mqtt_get_status(&st);
+    REGRESS_ASSERT(st.state == MQTT_ST_TCP && st.arp_requests == before + 1U,
+                   "after a failure the known hop is asked for again");
+
+    c.enabled = false;
+    (void)mqtt_set_config(&c, 0U);
+    mqtt_tick(st.next_retry_us + MQTT_ARP_RETRY_US, false);
+    (void)mqtt_set_config(&saved, 0U);
+    (void)net_init();
+    (void)net_set_ip(net.ip, net.netmask, net.gateway);
+    (void)tcp_init();
+}
+
 #define RW_MQTT(body) "POST /api/v1/mqtt HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n" body
 
 static void regress_web_mqtt(void)
@@ -470,6 +512,88 @@ static void regress_web_m4(void)
     rw_fresh();
 }
 
+/* The four messages of the queued join to "IEEE", M4 transmitted */
+static void rw_handshake(void)
+{
+    static const uint8_t ap[6] = {0x10, 2, 3, 4, 5, 6};
+    static uint8_t anonce[32], snonce[32], pmk[32], ie[64], kd[128], f[256], gtk[16];
+    wpa2_telemetry_t w;
+    wpa2_ptk_t ptk;
+    memset(anonce, 0x33, sizeof(anonce));
+    memset(snonce, 0x5A, sizeof(snonce));
+    memset(gtk, 0x11, sizeof(gtk));
+    (void)wpa2_crypto_pbkdf2_sha1("password", "IEEE", 4096U, pmk);
+    (void)wpa2_client_get_telemetry(&w);
+    (void)wpa2_crypto_prf512(pmk, ap, w.local_mac, anonce, snonce, &ptk);
+    size_t il = wpa_ie_build_rsn(ie, sizeof(ie), WPA_CIPHER_CCMP, WPA_CIPHER_CCMP, WPA_KEY_MGMT_PSK, 0U);
+    g_wpa_drv_host.ap_rsn_ie = ie;
+    (void)wpa2_client_sta_connect(ap);
+    uint16_t n = ap_key_frame(f, WPA2_MSG1_KEY_INFO_NOMINAL, 1U, anonce, NULL, 0U, NULL);
+    (void)wpa2_client_rx_eapol(ap, f, n);
+    uint16_t k = ap_key_data(kd, ptk.kek, ie, il, gtk, 1U);
+    n = ap_key_frame(f, WPA2_MSG3_KEY_INFO_NOMINAL, 2U, anonce, kd, k, ptk.kck);
+    (void)wpa2_client_rx_eapol(ap, f, n);
+    rw_txdone(false);
+}
+
+static void rw_driver_fresh(void)
+{
+    wpa_drv_host_reset();
+    g_wpa_drv_host.random_fill = 0x5AU;
+    strcpy(g_wpa_drv_host.profile.ssid, "IEEE");
+    (void)wpa2_client_init();
+}
+
+/* A refused key ends the join attempt at once: retried for saved credentials, reported on the portal */
+static void regress_web_key_install(void)
+{
+    prov_join_info_t j;
+    uint64_t t = 95000ULL * RW_US_PER_S;
+
+    rw_fresh();
+    rw_driver_fresh();
+    (void)provisioning_set_credentials("IEEE", "password");
+    (void)provisioning_request_join(false);
+    provisioning_tick(t);
+    g_wpa_drv_host.fail_set_key_call = 1U;
+    rw_handshake();
+    wpa2_client_tick();
+    provisioning_tick(t + RW_US_PER_S);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_RETRY_WAIT && rw_saved("IEEE", "password"),
+                   "saved network: refused key is retried, credentials kept");
+    REGRESS_ASSERT(j.wpa2_fail == WPA2_FAIL_KEY_INSTALL, "with the reason");
+    g_wpa_drv_host.fail_set_key_call = 0U;
+    t = j.next_event_us;
+    provisioning_tick(t);
+    provisioning_tick(t + 1U);
+    rw_handshake();
+    wifi_host_set_sta_connected(true);
+    provisioning_tick(t + RW_US_PER_S);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_ONLINE && wpa2_client_is_authenticated(), "the retry joins");
+
+    t += 100ULL * RW_US_PER_S;
+    rw_fresh();
+    rw_driver_fresh();
+    (void)provisioning_set_credentials("homenet", "homepass1");
+    (void)wifi_start_ap("IronV-AP", NULL, 1U);
+    (void)rw_status(RW_CONFIGURE("{\"ssid\":\"IEEE\",\"password\":\"password\"}"), "200");
+    provisioning_tick(t);
+    provisioning_tick(t + 2U * RW_US_PER_S);
+    g_wpa_drv_host.fail_set_key_call = 2U;
+    rw_handshake();
+    provisioning_tick(t + 3U * RW_US_PER_S);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_FAILED && j.wpa2_fail == WPA2_FAIL_KEY_INSTALL,
+                   "portal join: failure reported");
+    REGRESS_ASSERT(rw_saved("homenet", "homepass1"), "the proven credentials come back");
+
+    wpa_drv_host_reset();
+    (void)wpa2_client_init();
+    rw_fresh();
+}
+
 static http_status_t s_rw_nested_direct;
 static uint32_t s_rw_nested_rx;
 static rw_peer_t s_rw_outer, s_rw_inner;
@@ -512,9 +636,11 @@ void regress_web(void)
     regress_web_origin();
     regress_web_takeover();
     regress_web_mqtt();
+    regress_web_mqtt_rearp();
     regress_web_stalled();
     regress_web_body();
     regress_web_credentials();
     regress_web_m4();
+    regress_web_key_install();
     regress_web_reentry();
 }

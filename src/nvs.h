@@ -9,7 +9,7 @@
  * Only the first two 4 KB sectors of the 448 KB partition at 0x00790000 are used; there is no wear
  * levelling across the partition. Commits alternate between the two sectors, so a power cut leaves
  * either the old or the new store. Boot erases nothing; a settings change erases one sector
- * (nvs_erase_all(): two, so no old copy remains).
+ * (a deletion or nvs_erase_all(): two, so no old copy of the deleted value remains).
  *
  * "boot_count" is counted in RAM at each nvs_init() and saved only along with a real change: it is
  * 1 + the value in the last saved copy, not the number of boots since the board was first used.

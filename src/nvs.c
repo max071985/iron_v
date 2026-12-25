@@ -877,6 +877,7 @@ nvs_status_t nvs_erase_key(const char *key)
 
     s_active_entries_count--;
     memset(&s_nvs_cache[s_active_entries_count], 0, sizeof(nvs_entry_t));
+    s_scrub_pending = true;   /* the previous copy still holds the deleted value */
 
     return nvs_mark_dirty();
 }

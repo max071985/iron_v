@@ -288,6 +288,20 @@ static void regress_nvs_io_errors(void)
     REGRESS_ASSERT(nvs_init() == NVS_OK && is_old_state(), "reading again recovers");
 }
 
+/* A deleted password must not stay readable in the other sector */
+static void regress_nvs_erase_key_scrubs(void)
+{
+    old_board(9U);
+    nvs_mock_reboot();
+    REGRESS_ASSERT(flash_contains("goodpass1"), "Password is stored before the deletion");
+    REGRESS_ASSERT(nvs_erase_key("wifi_pass") == NVS_OK && nvs_commit() == NVS_OK, "Key deleted");
+    REGRESS_ASSERT(!flash_contains("goodpass1"), "Deleted password is gone from both sectors");
+    nvs_mock_reboot();
+    char val[NVS_VAL_MAX_LEN];
+    REGRESS_ASSERT(nvs_get_str("wifi_ssid", val, sizeof(val)) == NVS_OK && strcmp(val, "HomeNet") == 0,
+                   "Other keys survive the deletion");
+}
+
 static void regress_ota_write_errors(void)
 {
     for (uint32_t i = 0U; i < 2U; i++)
@@ -366,6 +380,7 @@ void regress_storage(void)
     regress_nvs_power_cuts();
     regress_nvs_damaged_copy();
     regress_nvs_io_errors();
+    regress_nvs_erase_key_scrubs();
     regress_ota_write_errors();
     regress_ota_rollback();
 

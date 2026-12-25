@@ -15,9 +15,11 @@
 #include "string.h"
 #include "api_v1.h"
 #include "module.h"
+#include "mdns.h"
+#include "provisioning.h"
+#include "systimer.h"
 
 #if defined(__riscv)
-#include "systimer.h"
 #include "console.h"
 #include "utils.h"
 #endif
@@ -33,9 +35,19 @@ static bool s_http_initialized = false;
 static http_status_code_t s_http_handler_status = HTTP_STATUS_200_OK;   /* set by the running handler */
 static const uint8_t *s_http_gzip_body = NULL;                          /* set by the running handler */
 static size_t s_http_gzip_body_len = 0U;
+static uint32_t s_http_peer_ip = 0U;                                    /* connection of the running request */
+/* One request at a time: a handler or a TCP send can wait inside the Wi-Fi library, which polls RX, and
+ * that must not enter the server again (the response body and the connection state are static) */
+static bool s_http_body_busy = false;
+static bool s_http_recv_busy = false;
 
 /* A response (e.g. a module's gzip page plus headers) goes out from one TCP backlog per connection */
 _Static_assert(HTTP_RESPONSE_BUF_SIZE <= TCP_SNDBUF_PCB_MAX_BYTES, "a response must fit one TCP backlog");
+
+uint32_t http_request_peer_ip(void)
+{
+    return s_http_peer_ip;
+}
 
 void http_response_set_status(http_status_code_t code)
 {
@@ -163,17 +175,6 @@ static void http_append_portal_location(char *out, size_t max_len)
     http_str_append(out, max_len, HTTP_CAPTIVE_PORTAL_PATH "\r\n");
 }
 
-static const char s_cors_methods_hdr[] FLASH_RODATA_ATTR = "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-static const char s_cors_headers_hdr[] FLASH_RODATA_ATTR = "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
-static const char s_cors_preflight_resp[] FLASH_RODATA_ATTR =
-    "HTTP/1.1 204 No Content\r\n"
-    HTTP_SERVER_HEADER
-    HTTP_CONN_CLOSE_HEADER
-    "Access-Control-Allow-Origin: *\r\n"
-    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-    "Access-Control-Max-Age: 86400\r\n"
-    "Content-Length: 0\r\n\r\n";
 /* REV-25: header of the gzip page, and the answer when it does not fit the caller's buffer */
 static const char s_gzip_hdr[] FLASH_RODATA_ATTR = HTTP_GZIP_HEADER;
 static const char s_too_large_resp[] FLASH_RODATA_ATTR =
@@ -196,6 +197,160 @@ static __attribute__((noinline)) void http_register_default_routes(void)
     api_v1_register_routes();
     /* The page at /, REST v1 resources and diagnostics come from the modules in this image (REV-33) */
     modules_routes();
+}
+
+/* ========================================================================= */
+/* Request Origin (cross-site requests and DNS rebinding)                    */
+/* ========================================================================= */
+
+static char http_ascii_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static bool http_ascii_equal_nocase(const char *a, const char *b, size_t len)
+{
+    for (size_t i = 0U; i < len; i++)
+    {
+        if (http_ascii_lower(a[i]) != http_ascii_lower(b[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Looks name up in the header block only (after the request line, up to the blank line or req_len).
+ * Returns how often it occurs; the first value, without surrounding blanks, goes to value/value_len */
+static uint32_t http_header_find(const char *req, size_t req_len, const char *name,
+                                 const char **value, size_t *value_len)
+{
+    size_t name_len = strlen(name);
+    uint32_t found = 0U;
+    size_t pos = 0U;
+    while (pos < req_len && req[pos] != '\0' && req[pos] != '\n')
+    {
+        pos++;   /* request line */
+    }
+    while (pos < req_len && req[pos] == '\n')
+    {
+        size_t start = ++pos;
+        while (pos < req_len && req[pos] != '\0' && req[pos] != '\n')
+        {
+            pos++;
+        }
+        size_t end = (pos > start && req[pos - 1U] == '\r') ? pos - 1U : pos;
+        if (end == start)
+        {
+            break;   /* blank line: the body follows */
+        }
+        if (end - start <= name_len || req[start + name_len] != ':' ||
+            !http_ascii_equal_nocase(&req[start], name, name_len))
+        {
+            continue;
+        }
+        if (found++ == 0U)
+        {
+            size_t v = start + name_len + 1U;
+            while (v < end && (req[v] == ' ' || req[v] == '\t'))
+            {
+                v++;
+            }
+            while (end > v && (req[end - 1U] == ' ' || req[end - 1U] == '\t'))
+            {
+                end--;
+            }
+            *value = &req[v];
+            *value_len = end - v;
+        }
+    }
+    return found;
+}
+
+/* Length of host[:port] without a default port */
+static size_t http_authority_len(const char *s, size_t len)
+{
+    size_t port_len = strlen(HTTP_DEFAULT_PORT_SUFFIX);
+    if (len > port_len && memcmp(&s[len - port_len], HTTP_DEFAULT_PORT_SUFFIX, port_len) == 0)
+    {
+        return len - port_len;
+    }
+    return len;
+}
+
+static bool http_host_is(const char *host, size_t len, const char *name)
+{
+    return strlen(name) == len && http_ascii_equal_nocase(host, name, len);
+}
+
+/* <name> or <name>.local */
+static bool http_host_is_name(const char *host, size_t len, const char *name)
+{
+    size_t suffix = strlen(HTTP_MDNS_DOMAIN_SUFFIX);
+    if (http_host_is(host, len, name))
+    {
+        return true;
+    }
+    return len > suffix && http_host_is(host, len - suffix, name) &&
+           http_ascii_equal_nocase(&host[len - suffix], HTTP_MDNS_DOMAIN_SUFFIX, suffix);
+}
+
+/* The Host header names this board: its current or SoftAP address, or its host name */
+static bool http_host_is_own(const char *host, size_t len)
+{
+    len = http_authority_len(host, len);
+    if (http_host_is_name(host, len, CONFIG_DEVICE_HOSTNAME) || http_host_is_name(host, len, mdns_get_hostname()))
+    {
+        return true;
+    }
+    net_config_t ncfg;
+    net_get_config(&ncfg);
+    char ip[NET_IP_STR_BUF_LEN];
+    net_ip_to_str(NET_DEFAULT_IP, ip, sizeof(ip));
+    if (http_host_is(host, len, ip))
+    {
+        return true;
+    }
+    net_ip_to_str(ncfg.ip, ip, sizeof(ip));
+    return ncfg.ip != 0U && http_host_is(host, len, ip);
+}
+
+/* NULL when the request may be served, else the error code for the 403 reply.
+ * A request without Host (old non-browser clients) or without Origin is accepted. */
+static const char *http_origin_check(const char *req, size_t req_len, http_method_t method,
+                                     const char *path, const char *query)
+{
+    const char *host = NULL;
+    const char *origin = NULL;
+    size_t host_len = 0U;
+    size_t origin_len = 0U;
+    uint32_t hosts = http_header_find(req, req_len, HTTP_HOST_HEADER, &host, &host_len);
+    uint32_t origins = http_header_find(req, req_len, HTTP_ORIGIN_HEADER, &origin, &origin_len);
+
+    /* Portal probes and pages answer any host name; the API only answers for this board */
+    if (strncmp(path, HTTP_API_PATH_PREFIX, strlen(HTTP_API_PATH_PREFIX)) == 0 &&
+        (hosts > 1U || (hosts == 1U && !http_host_is_own(host, host_len))))
+    {
+        return "forbidden_host";
+    }
+
+    bool changes_state = (method != HTTP_METHOD_GET && method != HTTP_METHOD_HEAD) ||
+                         (strcmp(path, "/api/wifi/scan") == 0 && strstr(query, PROV_SCAN_REFRESH_PARAM) != NULL);
+    if (!changes_state || origins == 0U)
+    {
+        return NULL;
+    }
+    size_t scheme_len = strlen(HTTP_ORIGIN_SCHEME);
+    if (origins == 1U && hosts == 1U && origin_len > scheme_len &&
+        http_ascii_equal_nocase(origin, HTTP_ORIGIN_SCHEME, scheme_len))
+    {
+        size_t olen = http_authority_len(origin + scheme_len, origin_len - scheme_len);
+        if (olen == http_authority_len(host, host_len) && http_ascii_equal_nocase(origin + scheme_len, host, olen))
+        {
+            return NULL;
+        }
+    }
+    return "forbidden_origin";
 }
 
 /* ========================================================================= */
@@ -285,9 +440,9 @@ const http_route_t *http_route_find(const char *path, http_method_t method, bool
 /* Request & Response Processing Engine                                      */
 /* ========================================================================= */
 
-http_status_t http_process_request(const char *raw_request, size_t req_len,
-                                   char *out_response, size_t max_resp_len,
-                                   size_t *out_resp_len)
+static http_status_t http_serve_request(const char *raw_request, size_t req_len,
+                                        char *out_response, size_t max_resp_len,
+                                        size_t *out_resp_len)
 {
     if (raw_request == NULL || req_len == 0U || out_response == NULL ||
         max_resp_len == 0U || out_resp_len == NULL)
@@ -409,6 +564,7 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
     query_buf[query_len] = '\0';
 
     /* For POST requests without query string in URL, extract payload body */
+    bool body_too_large = false;
     if (method == HTTP_METHOD_POST && query_len == 0U)
     {
         const char *body_marker = strstr(raw_request, "\r\n\r\n");
@@ -430,6 +586,7 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
             size_t blen = strlen(body_marker);
             if (blen >= sizeof(query_buf))
             {
+                body_too_large = true;   /* never hand a handler a cut body */
                 blen = sizeof(query_buf) - 1U;
             }
             memcpy(query_buf, body_marker, blen);
@@ -461,27 +618,11 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
         return HTTP_ERR_MALFORMED;
     }
 
-    /* 3. Handle OPTIONS CORS Preflight Requests */
-    if (method == HTTP_METHOD_OPTIONS)
-    {
-        s_http_telemetry.responses_200++;
-        size_t clen = strlen(s_cors_preflight_resp);
-        if (clen >= max_resp_len)
-        {
-            clen = max_resp_len - 1U;
-        }
-        memcpy(out_response, s_cors_preflight_resp, clen);
-        out_response[clen] = '\0';
-        *out_resp_len = clen;
-        s_http_telemetry.bytes_tx += (uint32_t)clen;
-        return HTTP_OK;
-    }
-
     /* 4. Match Route */
     bool path_matched = false;
     const http_route_t *route = http_route_find(path_buf, method, &path_matched);
 
-    char body_buf[HTTP_BODY_MAX_LEN];
+    static char body_buf[HTTP_BODY_MAX_LEN];   /* too large for the 8 KB Wi-Fi task stack */
     body_buf[0] = '\0';
     const char *status_line = "HTTP/1.1 200 OK\r\n";
     bool captive_redirect = false;
@@ -489,12 +630,35 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
     http_status_t ret_status = HTTP_OK;
     http_response_set_gzip_body(NULL, 0U);
 
-    if (route != NULL)
+    const char *forbidden = http_origin_check(raw_request, req_len, method, path_buf, query_buf);
+    if (forbidden != NULL)
+    {
+        status_line = HTTP_STATUS_LINE_403;
+        http_str_append(body_buf, sizeof(body_buf), "{\"status\":\"error\",\"error\":\"");
+        http_str_append(body_buf, sizeof(body_buf), forbidden);
+        http_str_append(body_buf, sizeof(body_buf), "\"}\r\n");
+        s_http_telemetry.responses_err++;
+        ret_status = HTTP_ERR_FORBIDDEN;
+    }
+    else if (route != NULL && body_too_large)
+    {
+        status_line = HTTP_STATUS_LINE_413;
+        http_str_append(body_buf, sizeof(body_buf), "{\"status\":\"error\",\"error\":\"payload_too_large\"}\r\n");
+        s_http_telemetry.responses_err++;
+        ret_status = HTTP_ERR_BUFFER_TOO_SMALL;
+    }
+    else if (route != NULL)
     {
         /* Matched route and method -> execute handler */
         s_http_handler_status = HTTP_STATUS_200_OK;
         route->handler(query_buf, body_buf, sizeof(body_buf));
-        if (s_http_handler_status == HTTP_STATUS_400_BAD_REQUEST)
+        if (s_http_handler_status == HTTP_STATUS_403_FORBIDDEN)
+        {
+            status_line = HTTP_STATUS_LINE_403;
+            s_http_telemetry.responses_err++;
+            ret_status = HTTP_ERR_FORBIDDEN;
+        }
+        else if (s_http_handler_status == HTTP_STATUS_400_BAD_REQUEST)
         {
             status_line = HTTP_STATUS_LINE_400;
             s_http_telemetry.responses_err++;
@@ -554,9 +718,6 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
     }
     http_str_append(out_response, max_resp_len, HTTP_SERVER_HEADER);
     http_str_append(out_response, max_resp_len, HTTP_CONN_CLOSE_HEADER);
-    http_str_append(out_response, max_resp_len, "Access-Control-Allow-Origin: *\r\n");
-    http_str_append(out_response, max_resp_len, s_cors_methods_hdr);
-    http_str_append(out_response, max_resp_len, s_cors_headers_hdr);
     if (gzip_body != NULL)
     {
         http_str_append(out_response, max_resp_len, s_gzip_hdr);
@@ -597,6 +758,24 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
     return ret_status;
 }
 
+http_status_t http_process_request(const char *raw_request, size_t req_len,
+                                   char *out_response, size_t max_resp_len,
+                                   size_t *out_resp_len)
+{
+    if (s_http_body_busy)
+    {
+        if (out_resp_len != NULL)
+        {
+            *out_resp_len = 0U;
+        }
+        return HTTP_ERR_BUSY;
+    }
+    s_http_body_busy = true;
+    http_status_t st = http_serve_request(raw_request, req_len, out_response, max_resp_len, out_resp_len);
+    s_http_body_busy = false;
+    return st;
+}
+
 /* ========================================================================= */
 /* TCP Socket Integration (RFC 793 Callbacks)                                */
 /* ========================================================================= */
@@ -604,6 +783,9 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
 /* A request being assembled from TCP segments; one per connection */
 typedef struct {
     tcp_pcb_t *pcb;            /* NULL: free */
+    uint32_t   remote_ip;      /* with remote_port: a reused PCB is another connection */
+    uint16_t   remote_port;
+    uint64_t   deadline_us;    /* set by the first byte */
     size_t     len;
     char       buf[HTTP_REQUEST_BUF_SIZE];
 } http_req_slot_t;
@@ -666,6 +848,16 @@ http_req_state_t http_request_state(const char *buf, size_t len)
     return (len >= body_start + content_len) ? HTTP_REQ_COMPLETE : HTTP_REQ_INCOMPLETE;
 }
 
+static net_status_t http_tcp_recv_cb(void *arg, tcp_pcb_t *pcb, const uint8_t *data, uint16_t len);
+
+/* The slot's connection still exists: not closed, and its PCB not taken by a new one */
+static bool http_req_slot_alive(const http_req_slot_t *slot)
+{
+    const tcp_pcb_t *pcb = slot->pcb;
+    return pcb->in_use && pcb->state == TCP_STATE_ESTABLISHED && pcb->recv_cb == http_tcp_recv_cb &&
+           pcb->remote_ip == slot->remote_ip && pcb->remote_port == slot->remote_port;
+}
+
 /* Slot of this connection, or a free one (slots of closed connections are reclaimed) */
 static http_req_slot_t *http_req_slot_get(tcp_pcb_t *pcb)
 {
@@ -673,13 +865,13 @@ static http_req_slot_t *http_req_slot_get(tcp_pcb_t *pcb)
     for (uint32_t i = 0U; i < HTTP_REQUEST_SLOTS; i++)
     {
         http_req_slot_t *slot = &s_http_req_slots[i];
+        if (slot->pcb != NULL && !http_req_slot_alive(slot))
+        {
+            slot->pcb = NULL;
+        }
         if (slot->pcb == pcb)
         {
             return slot;
-        }
-        if (slot->pcb != NULL && (!slot->pcb->in_use || slot->pcb->state != TCP_STATE_ESTABLISHED))
-        {
-            slot->pcb = NULL;
         }
         if (slot->pcb == NULL && free_slot == NULL)
         {
@@ -689,6 +881,9 @@ static http_req_slot_t *http_req_slot_get(tcp_pcb_t *pcb)
     if (free_slot != NULL)
     {
         free_slot->pcb = pcb;
+        free_slot->remote_ip = pcb->remote_ip;
+        free_slot->remote_port = pcb->remote_port;
+        free_slot->deadline_us = systimer_get_us() + HTTP_REQUEST_DEADLINE_US;
         free_slot->len = 0U;
         free_slot->buf[0] = '\0';
     }
@@ -707,9 +902,36 @@ static void http_req_slot_release(tcp_pcb_t *pcb)
     }
 }
 
-static net_status_t http_tcp_recv_cb(void *arg, tcp_pcb_t *pcb, const uint8_t *data, uint16_t len)
+void http_server_tick(uint64_t now_us)
 {
-    (void)arg;
+    if (s_http_recv_busy)
+    {
+        return;   /* a request is being answered; its slot is not waiting */
+    }
+    for (uint32_t i = 0U; i < HTTP_REQUEST_SLOTS; i++)
+    {
+        http_req_slot_t *slot = &s_http_req_slots[i];
+        tcp_pcb_t *pcb = slot->pcb;
+        if (pcb == NULL)
+        {
+            continue;
+        }
+        bool alive = http_req_slot_alive(slot);
+        if (alive && now_us < slot->deadline_us)
+        {
+            continue;
+        }
+        slot->pcb = NULL;
+        slot->len = 0U;
+        if (alive)
+        {
+            tcp_abort(pcb);
+        }
+    }
+}
+
+static net_status_t http_tcp_receive(tcp_pcb_t *pcb, const uint8_t *data, uint16_t len)
+{
     if (pcb == NULL || data == NULL || len == 0U)
     {
         return NET_ERR_INVALID_ARG;
@@ -759,7 +981,9 @@ static net_status_t http_tcp_recv_cb(void *arg, tcp_pcb_t *pcb, const uint8_t *d
     size_t out_len = 0U;
     if (rst == HTTP_REQ_COMPLETE)
     {
+        s_http_peer_ip = pcb->remote_ip;
         http_process_request(slot->buf, slot->len, tx_buf, HTTP_RESPONSE_BUF_SIZE, &out_len);
+        s_http_peer_ip = 0U;
     }
     else
     {
@@ -831,6 +1055,21 @@ static net_status_t http_tcp_recv_cb(void *arg, tcp_pcb_t *pcb, const uint8_t *d
     /* HTTP/1.1 Connection: close */
     tcp_close(pcb);
     return NET_OK;
+}
+
+static net_status_t http_tcp_recv_cb(void *arg, tcp_pcb_t *pcb, const uint8_t *data, uint16_t len)
+{
+    (void)arg;
+    if (s_http_recv_busy || s_http_body_busy)
+    {
+        /* Left unacknowledged: the client resends it */
+        s_http_telemetry.requests_deferred++;
+        return NET_ERR_BUSY;
+    }
+    s_http_recv_busy = true;
+    net_status_t st = http_tcp_receive(pcb, data, len);
+    s_http_recv_busy = false;
+    return st;
 }
 
 static net_status_t http_tcp_accept_cb(void *arg, tcp_pcb_t *newpcb)
@@ -965,8 +1204,10 @@ const char *http_status_to_str(http_status_code_t code)
         case HTTP_STATUS_200_OK:                 return "200 OK";
         case HTTP_STATUS_204_NO_CONTENT:         return "204 No Content";
         case HTTP_STATUS_400_BAD_REQUEST:        return "400 Bad Request";
+        case HTTP_STATUS_403_FORBIDDEN:          return "403 Forbidden";
         case HTTP_STATUS_404_NOT_FOUND:          return "404 Not Found";
         case HTTP_STATUS_405_METHOD_NOT_ALLOWED: return "405 Method Not Allowed";
+        case HTTP_STATUS_413_PAYLOAD_TOO_LARGE:  return "413 Payload Too Large";
         case HTTP_STATUS_500_INTERNAL_ERROR:     return "500 Internal Server Error";
         default:                                 return "UNKNOWN";
     }

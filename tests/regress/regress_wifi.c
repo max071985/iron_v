@@ -651,6 +651,14 @@ static void test_init_failure_resets(void)
                    "success clears it");
 }
 
+/* Leaving the network does not stop the STA interface: the state must still allow the next join to send */
+static void test_stop_sta_keeps_interface(void)
+{
+    wifi_host_set_sta_connected(true);
+    REGRESS_ASSERT(wifi_stop_sta() == WIFI_OK && !wifi_is_sta_connected() &&
+                   wifi_get_state() == WIFI_STATE_ACTIVE, "STA left, interface up");
+}
+
 static void test_world_safe_channels(void)
 {
     bool ap_was_active = wifi_is_ap_active();
@@ -833,6 +841,7 @@ void regress_wifi(void)
     test_gpio_flash_pins();
     test_driver_errors();
     test_init_failure_resets();
+    test_stop_sta_keeps_interface();
     test_world_safe_channels();
     test_wait_feed_decision();
     test_missing_beacon_ie();

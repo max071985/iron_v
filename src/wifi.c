@@ -2055,15 +2055,8 @@ wifi_status_t wifi_start_sta(const char *ssid, const char *password)
 FLASH_TEXT_ATTR
 wifi_status_t wifi_stop_sta(void)
 {
-#if defined(__riscv)
-    if (s_vendor_wifi_inited)
-    {
-        esp_wifi_disconnect();
-    }
-#endif
-    s_wifi_telemetry.state = WIFI_STATE_IDLE;
-    s_wifi_sta_connected = false;
-    return WIFI_OK;
+    /* The blob's STA stays started: IDLE here would block the next join's EAPOL frames (wifi_tx_packet) */
+    return wifi_sta_end_attempt();
 }
 
 FLASH_TEXT_ATTR

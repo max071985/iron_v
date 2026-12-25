@@ -659,6 +659,42 @@ static uint32_t rn_echo(uint32_t dest, uint16_t frag, net_if_t rx_if)
     return s_rn_sent;
 }
 
+/* Header checks of net_input(): each frame is an echo request or datagram with one thing wrong */
+static net_status_t rn_ip_bad(uint8_t ver_ihl, uint16_t total_len, uint16_t checksum_xor, uint16_t frame_len)
+{
+    static uint8_t exact[ETH_HDR_LEN + IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN];
+    memset(exact, 0, sizeof(exact));
+    ipv4_header_t *ip = (ipv4_header_t *)(exact + ETH_HDR_LEN);
+    exact[6] = 2U;
+    ((ethernet_header_t *)exact)->ethertype = NET_HTONS(ETHERTYPE_IPV4);
+    exact[ETH_HDR_LEN + IPV4_MIN_HDR_LEN] = ICMP_TYPE_ECHO_REQUEST;
+    ip->ver_ihl = ver_ihl;
+    ip->total_len = NET_HTONS(total_len);
+    ip->protocol = IPV4_PROTO_ICMP;
+    ip->src_ip = NET_HTONL(RN_PEER_IP);
+    ip->dest_ip = NET_HTONL(RN_OUR_IP);
+    ip->checksum = NET_HTONS(net_checksum(ip, IPV4_MIN_HDR_LEN) ^ checksum_xor);
+    s_rn_sent = 0U;
+    return net_input(exact, frame_len, NET_IF_STA);
+}
+
+static void rn_ip_header(void)
+{
+    const uint16_t total = IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN;
+    const uint16_t flen = ETH_HDR_LEN + total;
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, RN_GW_IP);
+    wifi_host_set_tx_hook(rn_count_hook);
+    REGRESS_ASSERT(rn_ip_bad(0x45U, total, 0U, flen) == NET_OK && s_rn_sent == 1U, "correct header");
+    REGRESS_ASSERT(rn_ip_bad(0x65U, total, 0U, flen) == NET_ERR_FRAME_CORRUPT && s_rn_sent == 0U, "version 6 refused");
+    REGRESS_ASSERT(rn_ip_bad(0x44U, total, 0U, flen) == NET_ERR_FRAME_CORRUPT && s_rn_sent == 0U, "IHL 4 refused");
+    REGRESS_ASSERT(rn_ip_bad(0x4FU, total, 0U, flen) == NET_ERR_FRAME_CORRUPT, "IHL 15 in a short frame: not summed");
+    REGRESS_ASSERT(rn_ip_bad(0x45U, total, 0x0100U, flen) == NET_ERR_CHECKSUM && s_rn_sent == 0U, "wrong header checksum");
+    REGRESS_ASSERT(rn_ip_bad(0x45U, total + 1U, 0U, flen) == NET_ERR_FRAME_CORRUPT && s_rn_sent == 0U,
+                   "datagram longer than its frame");
+    REGRESS_ASSERT(rn_ip_bad(0x45U, total, 0U, flen - 1U) == NET_ERR_FRAME_CORRUPT && s_rn_sent == 0U, "truncated frame");
+    wifi_host_set_tx_hook(NULL);
+}
+
 static uint32_t s_rn_udp;
 
 static void rn_udp_handler(const uint8_t *frame, const uint8_t *payload, uint16_t payload_len)
@@ -698,6 +734,14 @@ static void rn_destination(void)
                    "UDP to our address, broadcasts and mDNS group taken");
     REGRESS_ASSERT(rn_udp(NET_IP4_ADDR(192, 168, 1, 9)) == 0U && rn_udp(NET_IP4_ADDR(239, 1, 2, 3)) == 0U,
                    "UDP for others dropped");
+
+    /* Length field one byte beyond the datagram, or shorter than its own header */
+    uint8_t dgram[UDP_HDR_LEN] = { 0x9C, 0x40, 0x13, 0x89, 0, UDP_HDR_LEN + 1U, 0, 0 };
+    s_rn_udp = 0U;
+    rn_ip(RN_OUR_IP, IPV4_PROTO_UDP, 0U, dgram, sizeof(dgram), NET_IF_STA);
+    dgram[5] = UDP_HDR_LEN - 1U;
+    rn_ip(RN_OUR_IP, IPV4_PROTO_UDP, 0U, dgram, sizeof(dgram), NET_IF_STA);
+    REGRESS_ASSERT(s_rn_udp == 0U, "UDP length checked against the IP length");
     (void)net_udp_listen(5001U, NULL);
     wifi_host_set_tx_hook(NULL);
 }
@@ -1276,6 +1320,7 @@ void regress_net(void)
     (void)tcp_init();
 
     rn_destination();
+    rn_ip_header();
     rn_speedtest_sources();
     rn_arp_learning();
     rn_arp_table();

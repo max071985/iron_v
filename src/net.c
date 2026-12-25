@@ -774,6 +774,14 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
 
         const ipv4_header_t *ip = (const ipv4_header_t *)(frame + ETH_HDR_LEN);
 
+        /* The checksum reads as many bytes as the header claims to have */
+        uint8_t ihl = (ip->ver_ihl & 0x0FU) * 4U;
+        if ((ip->ver_ihl >> 4U) != IPV4_VERSION_4 || ihl < IPV4_MIN_HDR_LEN || len < (ETH_HDR_LEN + ihl))
+        {
+            s_net_telemetry.dropped_packets++;
+            return NET_ERR_FRAME_CORRUPT;
+        }
+
         /* Verify IPv4 checksum */
         if (net_ipv4_checksum(ip) != 0U)
         {
@@ -783,13 +791,6 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
         }
 
         s_net_telemetry.ipv4_rx++;
-
-        uint8_t ihl = (ip->ver_ihl & 0x0FU) * 4U;
-        if (len < (ETH_HDR_LEN + ihl))
-        {
-            s_net_telemetry.dropped_packets++;
-            return NET_ERR_FRAME_CORRUPT;
-        }
 
         uint16_t ip_total_len = NET_NTOHS(ip->total_len);
         if (ip_total_len < ihl || (len - ETH_HDR_LEN) < ip_total_len)

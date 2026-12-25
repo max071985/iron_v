@@ -28,6 +28,12 @@
 
 #define TCP_DEFAULT_WINDOW_BYTES         CONFIG_TCP_DEFAULT_WINDOW
 #define TCP_DEFAULT_SEGMENT_MSS          CONFIG_TCP_DEFAULT_MSS
+#define TCP_PEER_MSS_DEFAULT             536U          /* peer sent no MSS option (RFC 9293 3.7.1) */
+#define TCP_PEER_MSS_MIN                 64U           /* smaller offers are raised to this */
+#define TCP_OPT_END                      0U
+#define TCP_OPT_NOP                      1U
+#define TCP_OPT_MSS                      2U
+#define TCP_OPT_MSS_LEN                  4U            /* kind, length, 16-bit value */
 #define TCP_HDR_WORD_BYTES               4U            /* data offset / IHL unit */
 #define TCP_HDR_NIBBLE_MASK              0x0FU
 #define TCP_EPHEMERAL_PORT_MIN           49152U        /* RFC 6335 dynamic range */
@@ -58,7 +64,6 @@
 #define TCP_SYNACK_MAX_RETRIES           3U            /* server SYN-ACK: ~15 s, then the slot is freed */
 /* Congestion window: RFC 3390 initial window; after a timeout one segment, growing by one MSS per ACK */
 #define TCP_INITIAL_CWND_BYTES           4380U
-#define TCP_LOSS_CWND_BYTES              TCP_DEFAULT_SEGMENT_MSS
 #define TCP_CWND_MAX_BYTES               TCP_SNDBUF_PCB_MAX_BYTES  /* never more in flight than buffered */
 #define TCP_PERSIST_PROBE_BYTES          1U            /* zero window: one byte per timeout */
 #define TCP_TX_BLOCKED_RETRY_MS          20U           /* driver out of TX buffers: retry soon, no backoff */
@@ -142,6 +147,7 @@ typedef struct tcp_pcb {
 
     uint32_t snd_max;     /* Highest sequence number sent (snd_nxt rewinds on a timeout) */
     uint32_t cwnd;        /* Congestion window (bytes) */
+    uint16_t mss;         /* Largest payload sent: the peer's MSS option, at most ours */
 
     /* Send buffer: chunks of the shared pool holding [snd_una, snd_una + sndbuf_len) */
     uint8_t  sndbuf_chunk[TCP_SNDBUF_PCB_MAX_CHUNKS];

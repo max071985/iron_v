@@ -337,6 +337,72 @@ static void rn_zero_window(void)
     REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "a window closed beyond the overall limit drops the connection");
 }
 
+/* Accepts a SYN carrying opt, then sends 2000 bytes; returns the first segment's payload length */
+static uint16_t rn_first_segment(const uint8_t *opt, uint16_t opt_len)
+{
+    static const uint8_t data[2000];
+    (void)rn_listen();
+    rn_seg(2300U, RN_PORT, RN_PEER_ISN, 0U, TCP_FLAG_SYN, 65535U, opt, opt_len, NULL);
+    uint32_t s1 = s_rn.seq + 1U;
+    rn_seg(2300U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, 65535U, NULL, 0U, NULL);
+    tcp_pcb_t *c = rn_find(2300U);
+    if (c == NULL)
+    {
+        return 0U;
+    }
+    s_rn.len = 0U;
+    s_rn.frames = 0U;
+    c->cwnd = c->mss;   /* one segment only */
+    (void)tcp_write(c, data, sizeof(data));
+    return s_rn.len;
+}
+
+static uint8_t s_rn_syn_opt[4];
+static bool rn_syn_hook(const uint8_t *frame, uint16_t len)
+{
+    const tcp_header_t *t = (const tcp_header_t *)(frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN);
+    if (len >= ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + 4U && (t->flags & TCP_FLAG_SYN) != 0U &&
+        (t->data_offset_reserved >> TCP_DATA_OFFSET_SHIFT) == 6U)
+    {
+        memcpy(s_rn_syn_opt, frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN, 4U);
+    }
+    return rn_tx_hook(frame, len);
+}
+
+static void rn_mss(void)
+{
+    const uint8_t small[] = { TCP_OPT_MSS, 4, 1380U >> 8U, 1380U & 0xFFU };
+    const uint8_t noped[] = { TCP_OPT_NOP, TCP_OPT_NOP, 8, 2, TCP_OPT_MSS, 4, 0x02, 0x58 };
+    const uint8_t huge[] = { TCP_OPT_MSS, 4, 0xFF, 0xFF };
+    const uint8_t tiny[] = { TCP_OPT_MSS, 4, 0, 1 };
+    const uint8_t len0[] = { 3, 0, TCP_OPT_MSS, 4 };
+    const uint8_t cut[] = { TCP_OPT_NOP, TCP_OPT_NOP, TCP_OPT_MSS, 4 };
+
+    REGRESS_ASSERT(rn_first_segment(small, sizeof(small)) == 1380U, "peer MSS 1380 honoured");
+    REGRESS_ASSERT(rn_first_segment(noped, sizeof(noped)) == 600U, "MSS found behind other options");
+    REGRESS_ASSERT(rn_first_segment(huge, sizeof(huge)) == TCP_DEFAULT_SEGMENT_MSS, "never above our MSS");
+    REGRESS_ASSERT(rn_first_segment(tiny, sizeof(tiny)) == TCP_PEER_MSS_MIN, "lower bound");
+    REGRESS_ASSERT(rn_first_segment(NULL, 0U) == TCP_PEER_MSS_DEFAULT, "no option: 536");
+    REGRESS_ASSERT(rn_first_segment(len0, sizeof(len0)) == TCP_PEER_MSS_DEFAULT, "zero-length option ends the walk");
+    REGRESS_ASSERT(rn_first_segment(cut, sizeof(cut)) == TCP_PEER_MSS_DEFAULT, "truncated option ignored");
+
+    const uint8_t ours[4] = { TCP_OPT_MSS, 4, TCP_DEFAULT_SEGMENT_MSS >> 8U, TCP_DEFAULT_SEGMENT_MSS & 0xFFU };
+    wifi_host_set_tx_hook(rn_syn_hook);
+    (void)rn_listen();
+    memset(s_rn_syn_opt, 0, sizeof(s_rn_syn_opt));
+    (void)rn_syn(2301U);
+    REGRESS_ASSERT(memcmp(s_rn_syn_opt, ours, 4U) == 0, "SYN-ACK carries our MSS");
+    memset(s_rn_syn_opt, 0, sizeof(s_rn_syn_opt));
+    tcp_pcb_t *o = tcp_new();
+    (void)tcp_connect(o, RN_PEER_IP, 1883U);
+    REGRESS_ASSERT(memcmp(s_rn_syn_opt, ours, 4U) == 0, "SYN carries our MSS");
+    /* SYN-ACK with an option sets the client's segment size */
+    rn_seg(1883U, o->local_port, RN_PEER_ISN, o->snd_una + 1U, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, small,
+           sizeof(small), NULL);
+    REGRESS_ASSERT(o->state == TCP_STATE_ESTABLISHED && o->mss == 1380U, "peer MSS from the SYN-ACK");
+    wifi_host_set_tx_hook(rn_tx_hook);
+}
+
 void regress_net(void)
 {
     printf("  [TEST] regressions: net...\n");
@@ -346,6 +412,7 @@ void regress_net(void)
     rn_syn_flood();
     rn_rst();
     rn_zero_window();
+    rn_mss();
     wifi_host_set_tx_hook(NULL);
     (void)tcp_init();
 }

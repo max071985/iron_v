@@ -232,7 +232,9 @@ static tcp_status_t tcp_send_segment(tcp_pcb_t *pcb, uint8_t flags, uint32_t seq
         }
     }
 
-    uint16_t tcp_len = (uint16_t)(TCP_MIN_HDR_LEN + payload_len);
+    /* SYN and SYN-ACK carry our MSS option (no payload with them) */
+    uint16_t hdr_len = (uint16_t)(TCP_MIN_HDR_LEN + (((flags & TCP_FLAG_SYN) != 0U) ? TCP_OPT_MSS_LEN : 0U));
+    uint16_t tcp_len = (uint16_t)(hdr_len + payload_len);
     uint16_t total_frame_len = (uint16_t)(ETH_HDR_LEN + IPV4_MIN_HDR_LEN + tcp_len);
 
     if (total_frame_len > NET_MAX_FRAME_SIZE)
@@ -244,7 +246,7 @@ static tcp_status_t tcp_send_segment(tcp_pcb_t *pcb, uint8_t flags, uint32_t seq
     ethernet_header_t *eth = (ethernet_header_t *)frame;
     ipv4_header_t *ip = (ipv4_header_t *)(frame + ETH_HDR_LEN);
     tcp_header_t *tcp = (tcp_header_t *)(frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN);
-    uint8_t *data_dst = frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN;
+    uint8_t *data_dst = frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + hdr_len;
 
     /* Ethernet Header */
     memcpy(eth->dest_mac, dest_mac, ETH_ADDR_LEN);
@@ -269,18 +271,27 @@ static tcp_status_t tcp_send_segment(tcp_pcb_t *pcb, uint8_t flags, uint32_t seq
     tcp->dest_port             = NET_HTONS(pcb->remote_port);
     tcp->seq_num               = NET_HTONL(seq);
     tcp->ack_num               = NET_HTONL(pcb->rcv_nxt);
-    tcp->data_offset_reserved  = (uint8_t)((TCP_MIN_HDR_LEN / TCP_HDR_WORD_BYTES) << TCP_DATA_OFFSET_SHIFT);
+    tcp->data_offset_reserved  = (uint8_t)((hdr_len / TCP_HDR_WORD_BYTES) << TCP_DATA_OFFSET_SHIFT);
     tcp->flags                 = flags;
     tcp->window                = NET_HTONS(pcb->rcv_wnd);
     tcp->checksum              = 0U;
     tcp->urgent_ptr            = 0U;
+
+    if (hdr_len > TCP_MIN_HDR_LEN)
+    {
+        uint8_t *opt = frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN;
+        opt[0] = TCP_OPT_MSS;
+        opt[1] = TCP_OPT_MSS_LEN;
+        opt[2] = (uint8_t)(TCP_DEFAULT_SEGMENT_MSS >> 8U);
+        opt[3] = (uint8_t)(TCP_DEFAULT_SEGMENT_MSS & 0xFFU);
+    }
 
     if (payload_len > 0U)
     {
         tcp_sndbuf_copy_out(pcb, buf_off, data_dst, payload_len);
     }
 
-    tcp->checksum = NET_HTONS(net_tcp_checksum(net_cfg.ip, pcb->remote_ip, tcp, TCP_MIN_HDR_LEN,
+    tcp->checksum = NET_HTONS(net_tcp_checksum(net_cfg.ip, pcb->remote_ip, tcp, hdr_len,
                                                data_dst, payload_len));
 
     if ((flags & TCP_FLAG_ACK) != 0U)
@@ -404,7 +415,7 @@ static void tcp_output(tcp_pcb_t *pcb, bool probe)
             }
             return;
         }
-        uint32_t seg = TCP_MIN(pcb->sndbuf_len - sent, (uint32_t)TCP_DEFAULT_SEGMENT_MSS);
+        uint32_t seg = TCP_MIN(pcb->sndbuf_len - sent, (uint32_t)pcb->mss);
         seg = TCP_MIN(seg, limit - sent);
         bool last = (sent + seg == pcb->sndbuf_len);
         uint8_t flags = TCP_FLAG_ACK;
@@ -501,6 +512,7 @@ static tcp_pcb_t *tcp_pcb_claim(uint32_t i, uint32_t now)
     pcb->snd_una          = pcb->snd_nxt;
     pcb->snd_max          = pcb->snd_nxt;
     pcb->cwnd             = TCP_INITIAL_CWND_BYTES;
+    pcb->mss              = TCP_PEER_MSS_DEFAULT;
     pcb->rto_ms           = TCP_RTO_INITIAL_MS;
     pcb->idle_timeout_ms  = TCP_IDLE_TIMEOUT_DEFAULT_MS;
     pcb->last_activity_ms = now;
@@ -927,7 +939,7 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
             tcp_rtt_sample(pcb, now - pcb->rtt_start_ms);
         }
         pcb->retries = 0U;
-        pcb->cwnd = TCP_MIN(pcb->cwnd + TCP_DEFAULT_SEGMENT_MSS, (uint32_t)TCP_CWND_MAX_BYTES);
+        pcb->cwnd = TCP_MIN(pcb->cwnd + pcb->mss, (uint32_t)TCP_CWND_MAX_BYTES);
         if (pcb->tx_blocked)
         {
             /* keep the short local-TX retry timer */
@@ -1041,6 +1053,35 @@ static bool tcp_receive(tcp_pcb_t *pcb, uint32_t seq, const uint8_t *payload, ui
     return false;
 }
 
+/* Segment size for this peer from the options of its SYN or SYN-ACK. A malformed option ends the walk. */
+static uint16_t tcp_parse_mss(const uint8_t *opt, uint32_t len)
+{
+    uint32_t mss = TCP_PEER_MSS_DEFAULT;
+    uint32_t i = 0U;
+    while (i < len && opt[i] != TCP_OPT_END)
+    {
+        if (opt[i] == TCP_OPT_NOP)
+        {
+            i++;
+            continue;
+        }
+        if ((i + 1U) >= len || opt[i + 1U] < 2U || (i + opt[i + 1U]) > len)
+        {
+            break;
+        }
+        if (opt[i] == TCP_OPT_MSS && opt[i + 1U] == TCP_OPT_MSS_LEN)
+        {
+            mss = ((uint32_t)opt[i + 2U] << 8U) | (uint32_t)opt[i + 3U];
+        }
+        i += opt[i + 1U];
+    }
+    if (mss < TCP_PEER_MSS_MIN)
+    {
+        mss = TCP_PEER_MSS_MIN;
+    }
+    return (uint16_t)TCP_MIN(mss, (uint32_t)TCP_DEFAULT_SEGMENT_MSS);
+}
+
 /* RFC 5961: answer a doubtful segment with our current state; a peer that really lost the connection
  * replies with a RST carrying the exact sequence number */
 static void tcp_challenge_ack(tcp_pcb_t *pcb, uint32_t now)
@@ -1095,6 +1136,8 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
     uint16_t tcp_seg_len = (uint16_t)(ip_len - ihl);
     uint16_t payload_len = (uint16_t)(tcp_seg_len - data_offset);
     const uint8_t *payload = ip_packet + ihl + data_offset;
+    const uint8_t *options = (const uint8_t *)tcp + TCP_MIN_HDR_LEN;
+    uint32_t options_len = (uint32_t)data_offset - TCP_MIN_HDR_LEN;
 
     /* Verify TCP Checksum */
     uint16_t chk = net_tcp_checksum(src_ip, dest_ip, tcp, data_offset, payload, payload_len);
@@ -1193,6 +1236,7 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
         conn->remote_port      = src_port;
         conn->rcv_nxt          = seq_num + 1U;
         conn->snd_wnd          = window;
+        conn->mss              = tcp_parse_mss(options, options_len);
         conn->state            = TCP_STATE_SYN_RECEIVED;
         conn->accept_cb        = listener->accept_cb;
         conn->recv_cb          = listener->recv_cb;
@@ -1228,6 +1272,7 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
         if ((flags & TCP_FLAG_SYN) != 0U && has_ack && ack_num == match->snd_max)
         {
             match->rcv_nxt = seq_num + 1U;
+            match->mss = tcp_parse_mss(options, options_len);
             if (match->rtt_active)
             {
                 match->rtt_active = false;
@@ -1294,6 +1339,7 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
         conn->idle_timeout_ms = saved.idle_timeout_ms;
         conn->rcv_nxt         = seq_num + 1U;
         conn->snd_wnd         = window;
+        conn->mss             = tcp_parse_mss(options, options_len);
         conn->state           = TCP_STATE_SYN_RECEIVED;
         s_tcp_telemetry.syn_received_count++;
         conn->rtt_start_ms = now;
@@ -1398,7 +1444,7 @@ static void tcp_on_rto(tcp_pcb_t *pcb, uint32_t now)
     pcb->retries++;
     pcb->rto_ms = TCP_MIN(pcb->rto_ms * TCP_RTO_BACKOFF_FACTOR, (uint32_t)TCP_RTO_MAX_MS);
     pcb->rtt_active = false;
-    pcb->cwnd = TCP_LOSS_CWND_BYTES;
+    pcb->cwnd = pcb->mss;
 
     if (pcb->state == TCP_STATE_SYN_SENT)
     {

@@ -362,6 +362,14 @@ void mqtt_rx_feed(mqtt_rx_t *rx, const uint8_t *data, size_t len, mqtt_packet_fn
         size_t total = (size_t)hdr + rem;
         if (total > MQTT_RX_BUF_LEN)
         {
+            if (rx->len < MQTT_RX_BUF_LEN)
+            {
+                continue;   /* keep the head: it holds the packet ID */
+            }
+            if (rx->truncated != NULL)
+            {
+                rx->truncated(arg, rx->buf[0], rx->buf + hdr, rx->len - (size_t)hdr);
+            }
             rx->skip = (uint32_t)(total - rx->len);
             rx->len = 0U;
             rx->oversized++;
@@ -399,6 +407,8 @@ static mqtt_error_t  s_pending_error;       /* set inside TCP callbacks, acted o
 static bool          s_cfg_pending;         /* new settings wait for mqtt_tick (see mqtt_set_config) */
 static mqtt_config_t s_cfg_next;
 static uint8_t       s_tx[MQTT_TX_BUF_LEN];
+static uint16_t      s_acks[MQTT_PUBACK_QUEUE];   /* packet IDs still to acknowledge, oldest first */
+static uint32_t      s_ack_count;
 
 static char s_topic_avail[MQTT_TOPIC_MAX];
 static char s_topic_state[MQTT_TOPIC_MAX];
@@ -436,6 +446,41 @@ static bool mqtt_send(const uint8_t *data, size_t len)
     }
     s_last_tx_us = s_now_us;
     return true;
+}
+
+static void mqtt_flush_pubacks(void)
+{
+    uint32_t sent = 0U;
+    while (sent < s_ack_count)
+    {
+        size_t n = mqtt_encode_puback(s_tx, sizeof(s_tx), s_acks[sent]);
+        if (!mqtt_pcb_owned() || tcp_sndbuf_space(s_pcb) < n || !mqtt_send(s_tx, n))
+        {
+            break;
+        }
+        sent++;
+    }
+    s_ack_count -= sent;
+    for (uint32_t i = 0U; i < s_ack_count; i++)
+    {
+        s_acks[i] = s_acks[i + sent];
+    }
+}
+
+/* An unacknowledged PUBLISH occupies one of the broker's in-flight slots for good */
+static void mqtt_puback(uint16_t packet_id)
+{
+    if (s_ack_count >= MQTT_PUBACK_QUEUE)
+    {
+        s_pending_error = MQTT_ERR_TX_FULL;   /* a new session frees the broker's slots */
+        return;
+    }
+    s_acks[s_ack_count++] = packet_id;
+    mqtt_flush_pubacks();
+    if (s_ack_count > 0U)
+    {
+        s_st.tx_full++;
+    }
 }
 
 /* Header from s_tx, payload straight from the caller: both land in the TCP send buffer together */
@@ -548,8 +593,7 @@ static void mqtt_on_publish(const mqtt_publish_t *pub)
 {
     if (pub->qos == MQTT_QOS1)
     {
-        size_t n = mqtt_encode_puback(s_tx, sizeof(s_tx), pub->packet_id);
-        (void)mqtt_send(s_tx, n);
+        mqtt_puback(pub->packet_id);
     }
     size_t set_len = strlen(s_topic_set);
     if (pub->topic_len != set_len || memcmp(pub->topic, s_topic_set, set_len) != 0)
@@ -608,6 +652,17 @@ static void mqtt_on_packet(void *arg, uint8_t first, const uint8_t *body, size_t
     /* SUBACK: a failure code leaves the session up but deaf; counted via commands staying 0 */
 }
 
+/* A command too long to buffer is dropped, but acknowledged */
+static void mqtt_on_truncated(void *arg, uint8_t first, const uint8_t *body, size_t body_len)
+{
+    (void)arg;
+    mqtt_publish_t pub;
+    if (s_st.state == MQTT_ST_ONLINE && mqtt_parse_publish(first, body, body_len, &pub) && pub.qos == MQTT_QOS1)
+    {
+        mqtt_puback(pub.packet_id);
+    }
+}
+
 static net_status_t mqtt_tcp_recv(void *arg, tcp_pcb_t *pcb, const uint8_t *data, uint16_t len)
 {
     (void)arg;
@@ -637,6 +692,7 @@ static void mqtt_start_tcp(void)
         return;
     }
     s_pcb_failed = false;
+    s_ack_count = 0U;
     mqtt_rx_reset(&s_rx);
     tcp_set_idle_timeout(s_pcb, TCP_IDLE_TIMEOUT_NEVER);   /* keepalive is MQTT's job */
     tcp_set_recv_cb(s_pcb, mqtt_tcp_recv);
@@ -833,6 +889,7 @@ void mqtt_tick(uint64_t now_us, bool link_up)
                 mqtt_fail(MQTT_ERR_PING_TIMEOUT);
                 break;
             }
+            mqtt_flush_pubacks();
             /* State report (coalesced); only taken when it fits, so a full buffer just delays it */
             if (tcp_sndbuf_space(s_pcb) >= MQTT_TX_BUF_LEN + LIGHT_STATE_JSON_MAX && light_take_report(now_us))
             {
@@ -911,6 +968,7 @@ void mqtt_init(void)
     memset(&s_st, 0, sizeof(s_st));
     mqtt_rx_reset(&s_rx);
     s_rx.oversized = 0U;
+    s_rx.truncated = mqtt_on_truncated;
     s_pcb = NULL;
     s_pcb_failed = false;
     s_ping_outstanding = false;

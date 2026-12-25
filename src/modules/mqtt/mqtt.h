@@ -72,6 +72,7 @@
 /* Buffers and names */
 #define MQTT_RX_BUF_LEN                  256U    /* largest inbound packet kept (a command) */
 #define MQTT_TX_BUF_LEN                  256U    /* CONNECT and PUBLISH headers; payloads go to TCP directly */
+#define MQTT_PUBACK_QUEUE                20U     /* waiting for send space; mosquitto has 20 in flight */
 #define MQTT_TOPIC_MAX                   48U     /* longest: homeassistant/light/<id>/config, 39 */
 #define MQTT_TOPIC_ROOT                  "ironv/"
 #define MQTT_TOPIC_AVAIL_SUFFIX          "/availability"
@@ -175,7 +176,8 @@ typedef struct {
 /* body = bytes after the fixed header */
 bool mqtt_parse_publish(uint8_t first_byte, const uint8_t *body, size_t body_len, mqtt_publish_t *out);
 
-/* Stream reassembly: packets are handed over whole; ones over MQTT_RX_BUF_LEN are skipped */
+/* Stream reassembly: packets are handed over whole; ones over MQTT_RX_BUF_LEN are skipped, after
+ * `truncated` (if set) has seen their first MQTT_RX_BUF_LEN bytes */
 typedef void (*mqtt_packet_fn)(void *arg, uint8_t first_byte, const uint8_t *body, size_t body_len);
 typedef struct {
     uint8_t  buf[MQTT_RX_BUF_LEN];
@@ -183,6 +185,7 @@ typedef struct {
     uint32_t skip;                       /* bytes of an oversized packet still to drop */
     uint32_t oversized;
     bool     malformed;                  /* remaining length over 4 bytes: stream unusable */
+    mqtt_packet_fn truncated;
 } mqtt_rx_t;
 void mqtt_rx_reset(mqtt_rx_t *rx);
 void mqtt_rx_feed(mqtt_rx_t *rx, const uint8_t *data, size_t len, mqtt_packet_fn fn, void *arg);

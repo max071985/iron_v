@@ -4,9 +4,15 @@
  * Non-Volatile Storage (NVS) & Golden Master Seal Subsystem
  * Espressif ESP32-C6 RISC-V SoC Bare-Metal Kernel Runtime
  *
- * Implements persistent, wear-leveled, CRC32-verified key-value storage in the
- * 448 KB NOR Flash partition at 0x00790000 (OTA_STORAGE_NVS_OFFSET) and provides
- * full-system production hardening and golden master integrity auditing.
+ * Implements persistent, CRC32-verified key-value storage and the golden master integrity audit.
+ *
+ * Only the first two 4 KB sectors of the 448 KB partition at 0x00790000 are used; there is no wear
+ * levelling across the partition. Commits alternate between the two sectors, so a power cut leaves
+ * either the old or the new store. Boot erases nothing; a settings change erases one sector
+ * (nvs_erase_all(): two, so no old copy remains).
+ *
+ * "boot_count" is counted in RAM at each nvs_init() and saved only along with a real change: it is
+ * 1 + the value in the last saved copy, not the number of boots since the board was first used.
  */
 
 #ifndef IRONV_NVS_H
@@ -51,6 +57,10 @@ typedef enum {
 #define NVS_FLAG_VALID          (0x01U)
 #define NVS_FLAG_DELETED        (0x00U)
 
+/* A failed commit is retried after this delay, doubling up to the maximum */
+#define NVS_RETRY_MIN_US        (5000000ULL)
+#define NVS_RETRY_MAX_US        (3600000000ULL)
+
 /* Golden Master Seal Constants */
 /* Deferred commits (REV-16): a sector rewrite erases with interrupts off for ~25 ms; never while
  * the gate (provisioning: a Wi-Fi join in flight) is busy, unless a change has waited this long */
@@ -81,6 +91,7 @@ typedef struct {
     uint32_t commits_skipped;          /* pending changes that matched the sector (nothing written) */
     uint32_t commits_forced;           /* written while the gate was busy (NVS_COMMIT_MAX_HOLD_US) */
     uint32_t commit_max_hold_us;       /* longest time a change waited for its commit */
+    uint32_t commits_failed;           /* erase/write/verify errors; the change stays pending */
 } nvs_stats_t;
 
 /* Golden Master System Health & Sealing Audit Report */
@@ -107,7 +118,9 @@ nvs_status_t nvs_erase_key(const char *key);
 nvs_status_t nvs_erase_all(void);
 nvs_status_t nvs_get_stats(nvs_stats_t *out_stats);
 
-/* Setters and nvs_erase_key() change the RAM copy; the sector is rewritten by nvs_tick() when the
+/* nvs_init() returns NVS_ERR_FLASH_IO if a sector could not be read; nothing is written until a
+ * later nvs_init() reads both.
+ * Setters and nvs_erase_key() change the RAM copy; the sector is rewritten by nvs_tick() when the
  * commit gate is not busy, or by nvs_commit() now. nvs_erase_all() and snapshot restore commit at once. */
 typedef bool (*nvs_commit_gate_t)(void);   /* true: do not erase flash now */
 nvs_status_t nvs_commit(void);
@@ -138,7 +151,21 @@ void golden_master_print_report(void);
 
 /* Host Mock Interfaces */
 #if !defined(__riscv)
-void nvs_mock_reset(void);
+typedef enum {
+    NVS_MOCK_READ = 0,
+    NVS_MOCK_WRITE,
+    NVS_MOCK_ERASE,
+    NVS_MOCK_OP_COUNT
+} nvs_mock_op_t;
+
+void     nvs_mock_reset(void);                              /* blank flash */
+void     nvs_mock_reboot(void);                             /* keeps flash, clears faults */
+uint8_t *nvs_mock_sector(uint32_t index);                   /* index 0 or 1 */
+/* Power fails after `budget` units (one per sector erase, one per byte written) */
+void     nvs_mock_power_cut(uint32_t budget);
+/* Operations of this kind fail after `after` more successful ones, until cleared */
+void     nvs_mock_fail(nvs_mock_op_t op, uint32_t after);
+void     nvs_mock_clear_faults(void);
 #endif
 
 #ifdef __cplusplus

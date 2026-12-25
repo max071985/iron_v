@@ -2902,7 +2902,10 @@ void shell_execute(char *input_buffer)
                 provisioning_status_t rc = provisioning_set_credentials(ssid, pass);
                 if (rc == PROV_OK)
                 {
-                    (void)nvs_commit();   /* operator writes persist now (REV-16 defers the rest) */
+                    if (nvs_commit() != NVS_OK)   /* operator writes persist now (REV-16 defers the rest) */
+                    {
+                        console_puts("Warning: flash write failed, not saved yet (will retry).\r\n");
+                    }
                     console_puts("Provisioning credentials saved to NVS for SSID: '");
                     console_puts(ssid);
                     console_puts("'\r\n");
@@ -2938,7 +2941,10 @@ void shell_execute(char *input_buffer)
         else if (strncmp(subcmd, "clear", 5) == 0)
         {
             provisioning_clear_credentials();
-            (void)nvs_commit();
+            if (nvs_commit() != NVS_OK)
+            {
+                console_puts("Warning: flash write failed, not saved yet (will retry).\r\n");
+            }
             console_puts("Provisioning credentials cleared from NVS.\r\n");
         }
         else if (strncmp(subcmd, "join", 4) == 0)

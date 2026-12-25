@@ -184,6 +184,9 @@ void ota_print_partitions(void);
 /* Host Test Mock Interfaces */
 #if !defined(__riscv)
 void ota_mock_reset(void);
+void ota_mock_reboot(void);
+/* Makes flash operations of the given kinds fail until called again */
+void ota_mock_fail(bool read, bool write, bool erase);
 void ota_mock_set_active_slot(ota_slot_t slot, uint32_t seq, ota_state_t state);
 void ota_mock_corrupt_select(uint32_t sector_idx);
 uint8_t *ota_mock_get_flash_ptr(uint32_t offset);

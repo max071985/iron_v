@@ -25,6 +25,7 @@ static ota_state_t         s_active_state = OTA_STATE_VALID;
 static uint32_t            s_active_seq = 1U;
 static uint32_t            s_active_sector_idx = 0U;
 static ota_status_report_t s_telemetry;
+static bool                s_boot_counted = false;  /* this boot's test attempt is recorded */
 
 #if !defined(__riscv)
 /* In-Memory Mock Flash Simulation for Host Verification */
@@ -36,6 +37,9 @@ static ota_status_report_t s_telemetry;
 
 static uint8_t s_mock_flash[MOCK_FLASH_SECTOR_COUNT][OTA_FLASH_SECTOR_SIZE];
 static bool s_mock_initialized = false;
+static bool s_mock_fail_read = false;
+static bool s_mock_fail_write = false;
+static bool s_mock_fail_erase = false;
 
 static void mock_flash_ensure_init(void)
 {
@@ -105,6 +109,10 @@ static IRAM_ATTR ota_status_t flash_read(uint32_t offset, void *dest, size_t len
     return (flash_rom_read(offset, dest, len) == FLASH_ROM_OK) ? OTA_OK : OTA_ERR_FLASH_IO;
 #else
     mock_flash_ensure_init();
+    if (s_mock_fail_read)
+    {
+        return OTA_ERR_FLASH_IO;
+    }
     uint32_t sec_idx = 0U;
     uint32_t sec_offset = 0U;
 
@@ -190,6 +198,11 @@ static IRAM_ATTR ota_status_t flash_write(uint32_t offset, const void *src, size
         return OTA_ERR_FLASH_IO;
     }
 
+    if (s_mock_fail_write)
+    {
+        return OTA_ERR_FLASH_IO;
+    }
+
     const uint8_t *in = (const uint8_t *)src;
     for (size_t i = 0U; i < len; i++)
     {
@@ -230,6 +243,10 @@ static IRAM_ATTR ota_status_t flash_erase_sector(uint32_t offset)
         return OTA_OK;
     }
 
+    if (s_mock_fail_erase)
+    {
+        return OTA_ERR_FLASH_IO;
+    }
     memset(&s_mock_flash[sec_idx][0], 0xFF, OTA_FLASH_SECTOR_SIZE);
     return OTA_OK;
 #endif
@@ -258,7 +275,8 @@ static bool is_record_valid(const ota_select_t *rec)
     return (rec->crc32 == expected_crc);
 }
 
-/* Commit Selection Record to Flash Sector */
+/* Commit Selection Record to Flash Sector. The RAM copy is updated only once the record has been
+ * read back; after a failure the sector counts as empty. */
 static ota_status_t write_select_record(uint32_t sector_idx, const ota_select_t *rec)
 {
     if (sector_idx > 1U || rec == NULL)
@@ -266,17 +284,31 @@ static ota_status_t write_select_record(uint32_t sector_idx, const ota_select_t 
         return OTA_ERR_INVALID_PARAM;
     }
 
-    s_ota_records[sector_idx] = *rec;
-    s_record_valid[sector_idx] = true;
-
     uint32_t offset = (sector_idx == 0U) ? OTA_DATA_SECTOR_0_OFFSET : OTA_DATA_SECTOR_1_OFFSET;
 
+    ota_select_t back;
     ota_status_t res = flash_erase_sector(offset);
     if (res == OTA_OK)
     {
-        (void)flash_write(offset, rec, sizeof(ota_select_t));
+        res = flash_write(offset, rec, sizeof(ota_select_t));
+    }
+    if (res == OTA_OK)
+    {
+        res = flash_read(offset, &back, sizeof(back));
+    }
+    if (res == OTA_OK && memcmp(&back, rec, sizeof(back)) != 0)
+    {
+        res = OTA_ERR_FLASH_IO;
     }
 
+    s_record_valid[sector_idx] = false;
+    if (res != OTA_OK)
+    {
+        (void)flash_erase_sector(offset);   /* a record reported as failed must not take effect */
+        return res;
+    }
+    s_ota_records[sector_idx] = *rec;
+    s_record_valid[sector_idx] = true;
     return OTA_OK;
 }
 
@@ -298,7 +330,7 @@ static void ota_select_active_record(void)
         initial_rec.version_patch = 0U;
         initial_rec.crc32 = calc_crc32(&initial_rec, offsetof(ota_select_t, crc32));
 
-        write_select_record(0U, &initial_rec);
+        (void)write_select_record(0U, &initial_rec);   /* retried at the next boot */
 
         s_active_slot = OTA_SLOT_0;
         s_fallback_slot = OTA_SLOT_0;
@@ -344,6 +376,40 @@ static void ota_select_active_record(void)
     }
 }
 
+/* The attempt count lives in the TESTING record, so it survives resets: the boot after
+ * OTA_MAX_TEST_BOOTS unconfirmed ones rolls back. Written once per boot (ota_init() runs again in
+ * the self-test), to the other record sector so that a power cut keeps the previous record. */
+static ota_status_t ota_count_test_boot(void)
+{
+    ota_select_t rec = s_ota_records[s_active_sector_idx];
+    uint32_t attempts = rec.boot_count + (s_boot_counted ? 0U : 1U);
+    s_telemetry.boot_attempts = attempts;
+    if (attempts > OTA_MAX_TEST_BOOTS)
+    {
+        return ota_rollback();
+    }
+    if (s_boot_counted)
+    {
+        return OTA_OK;
+    }
+
+    uint32_t next_sector_idx = 1U - s_active_sector_idx;
+    rec.boot_count = attempts;
+    rec.seq = s_active_seq + 1U;
+    rec.crc32 = calc_crc32(&rec, offsetof(ota_select_t, crc32));
+
+    ota_status_t res = write_select_record(next_sector_idx, &rec);
+    if (res != OTA_OK)
+    {
+        return res;
+    }
+
+    s_boot_counted = true;
+    s_active_seq = rec.seq;
+    s_active_sector_idx = next_sector_idx;
+    return OTA_OK;
+}
+
 /* Public Subsystem Initialization */
 ota_status_t ota_init(void)
 {
@@ -356,9 +422,18 @@ ota_status_t ota_init(void)
     s_record_valid[0] = false;
     s_record_valid[1] = false;
 
-    /* Read both OTA Selection Sectors */
-    flash_read(OTA_DATA_SECTOR_0_OFFSET, &s_ota_records[0], sizeof(ota_select_t));
-    flash_read(OTA_DATA_SECTOR_1_OFFSET, &s_ota_records[1], sizeof(ota_select_t));
+    /* Read both OTA Selection Sectors. After a read error nothing is written: a failed read must not
+     * pass for blank flash. */
+    if (flash_read(OTA_DATA_SECTOR_0_OFFSET, &s_ota_records[0], sizeof(ota_select_t)) != OTA_OK ||
+        flash_read(OTA_DATA_SECTOR_1_OFFSET, &s_ota_records[1], sizeof(ota_select_t)) != OTA_OK)
+    {
+        s_active_slot = OTA_SLOT_0;
+        s_fallback_slot = OTA_SLOT_0;
+        s_active_state = OTA_STATE_VALID;
+        s_active_seq = 1U;
+        s_active_sector_idx = 0U;
+        return OTA_ERR_FLASH_IO;
+    }
 
     s_record_valid[0] = is_record_valid(&s_ota_records[0]);
     s_record_valid[1] = is_record_valid(&s_ota_records[1]);
@@ -368,11 +443,7 @@ ota_status_t ota_init(void)
     /* Auto-Rollback check if active state is TESTING */
     if (s_active_state == OTA_STATE_TESTING)
     {
-        s_telemetry.boot_attempts++;
-        if (s_telemetry.boot_attempts > OTA_MAX_TEST_BOOTS)
-        {
-            ota_rollback();
-        }
+        return ota_count_test_boot();
     }
 
     return OTA_OK;
@@ -419,6 +490,7 @@ ota_status_t ota_snapshot_restore(const ota_snapshot_t *snap, bool *out_rewritte
     }
 
     bool rewritten = false;
+    ota_status_t result = OTA_OK;
     for (uint32_t i = 0U; i < 2U; i++)
     {
         if (ota_record_matches(snap, i))
@@ -428,12 +500,21 @@ ota_status_t ota_snapshot_restore(const ota_snapshot_t *snap, bool *out_rewritte
         rewritten = true;
         if (snap->valid[i])
         {
-            write_select_record(i, &snap->records[i]);
+            ota_status_t res = write_select_record(i, &snap->records[i]);
+            if (res != OTA_OK)
+            {
+                result = res;
+            }
         }
         else
         {
             uint32_t offset = (i == 0U) ? OTA_DATA_SECTOR_0_OFFSET : OTA_DATA_SECTOR_1_OFFSET;
-            (void)flash_erase_sector(offset);
+            ota_status_t res = flash_erase_sector(offset);
+            if (res != OTA_OK)
+            {
+                result = res;
+                continue;
+            }
             s_ota_records[i] = snap->records[i];
             s_record_valid[i] = false;
         }
@@ -447,7 +528,7 @@ ota_status_t ota_snapshot_restore(const ota_snapshot_t *snap, bool *out_rewritte
     {
         *out_rewritten = rewritten;
     }
-    return OTA_OK;
+    return result;
 }
 
 ota_slot_t ota_get_active_slot(void)
@@ -591,6 +672,7 @@ ota_status_t ota_switch_slot(ota_slot_t slot)
     s_active_state = OTA_STATE_TESTING;
     s_active_seq = new_rec.seq;
     s_active_sector_idx = next_sector_idx;
+    s_boot_counted = true;   /* the new slot's first boot is the next one */
     s_telemetry.total_switches++;
 
     return OTA_OK;
@@ -798,7 +880,24 @@ void ota_print_partitions(void)
 void ota_mock_reset(void)
 {
     s_mock_initialized = false;
+    s_boot_counted = false;
+    ota_mock_fail(false, false, false);
     mock_flash_ensure_init();
+    ota_init();
+}
+
+void ota_mock_fail(bool read, bool write, bool erase)
+{
+    s_mock_fail_read = read;
+    s_mock_fail_write = write;
+    s_mock_fail_erase = erase;
+}
+
+/* Power cycle: faults cleared, flash kept */
+void ota_mock_reboot(void)
+{
+    s_boot_counted = false;
+    ota_mock_fail(false, false, false);
     ota_init();
 }
 

@@ -42,7 +42,9 @@ button_event_t button_update(button_t *b, bool pressed, uint64_t now_us)
             return BUTTON_EVENT_SHORT_PRESS;
         }
     }
-    if (b->pressed && !b->long_fired && (now_us - b->pressed_since_us) >= BUTTON_LONG_PRESS_US)
+    /* raw: a release seen but not yet debounced is no hold. After a blocked main loop the time since
+     * the press says nothing about how long the button was down */
+    if (b->pressed && b->raw && !b->long_fired && (now_us - b->pressed_since_us) >= BUTTON_LONG_PRESS_US)
     {
         b->long_fired = true;
         b->long_presses++;

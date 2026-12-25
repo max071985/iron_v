@@ -1,5 +1,6 @@
 /* Regression tests: web */
 #include "regress.h"
+#include "button.h"
 #include "http_server.h"
 #include "provisioning.h"
 #include "nvs.h"
@@ -741,6 +742,28 @@ static void regress_web_reentry(void)
     (void)http_server_init();
 }
 
+/* A main loop blocked for seconds (a scan) must not turn a tap into a long press */
+static void regress_web_button(void)
+{
+    button_t b;
+    button_reset(&b);
+    uint64_t t = RW_US_PER_S;
+    (void)button_update(&b, true, t);
+    (void)button_update(&b, true, t + BUTTON_DEBOUNCE_US);
+    t += BUTTON_LONG_PRESS_US + RW_US_PER_S;   /* released while the loop was blocked */
+    REGRESS_ASSERT(button_update(&b, false, t) == BUTTON_EVENT_NONE &&
+                   button_update(&b, false, t + 1000U) == BUTTON_EVENT_NONE &&
+                   button_update(&b, false, t + BUTTON_DEBOUNCE_US) == BUTTON_EVENT_NONE && b.long_presses == 0U,
+                   "tap with a blocked loop is no long press");
+
+    button_reset(&b);
+    t = RW_US_PER_S;
+    (void)button_update(&b, true, t);
+    (void)button_update(&b, true, t + BUTTON_DEBOUNCE_US);
+    REGRESS_ASSERT(button_update(&b, true, t + BUTTON_LONG_PRESS_US + RW_US_PER_S) == BUTTON_EVENT_LONG_PRESS,
+                   "held through a blocked loop: long press");
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
@@ -758,4 +781,5 @@ void regress_web(void)
     regress_web_m4();
     regress_web_key_install();
     regress_web_reentry();
+    regress_web_button();
 }

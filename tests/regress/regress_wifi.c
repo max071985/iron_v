@@ -722,6 +722,37 @@ static void test_wait_feed_decision(void)
     REGRESS_ASSERT(WDT_PROGRESS_LIMIT_US >= 60000000ULL, "limit leaves room for long operations");
 }
 
+/* The Wi-Fi task counts as blocked only after a minute of main-loop time without one idle pass */
+static void test_task_watch(void)
+{
+    const uint64_t step = 1000ULL;
+    wdt_task_watch_t w = {0};
+    uint64_t t = 3600000000ULL;
+    uint32_t marks = 0U;
+    bool blocked = false;
+    for (uint32_t i = 0U; i < 200000U; i++, t += step)
+    {
+        blocked |= wdt_task_blocked(&w, ++marks, t);
+    }
+    REGRESS_ASSERT(!blocked, "an idle task is healthy for ever");
+
+    /* Main loop stuck for ten minutes, then the task is busy with one message for a while */
+    t += 600000000ULL;
+    for (uint32_t i = 0U; i < 1000U; i++, t += step)
+    {
+        blocked |= wdt_task_blocked(&w, marks, t);
+    }
+    REGRESS_ASSERT(!blocked, "time the task could not run in does not count");
+
+    uint64_t from = t;
+    while (!wdt_task_blocked(&w, marks, t) && t < from + 2ULL * WDT_TASK_LIMIT_US)
+    {
+        t += step;
+    }
+    REGRESS_ASSERT(t - from > WDT_TASK_LIMIT_US - 2000000ULL && t - from <= WDT_TASK_LIMIT_US, "a blocked one is found");
+    REGRESS_ASSERT(!wdt_task_blocked(&w, marks + 1U, t), "one pass clears it");
+}
+
 /* A join without a beacon RSN IE still works and is counted */
 static void test_missing_beacon_ie(void)
 {
@@ -875,6 +906,7 @@ void regress_wifi(void)
     test_stop_sta_keeps_interface();
     test_world_safe_channels();
     test_wait_feed_decision();
+    test_task_watch();
     test_missing_beacon_ie();
     wpa2_client_init();
     wpa_drv_host_reset();

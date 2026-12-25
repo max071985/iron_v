@@ -570,6 +570,10 @@ static void *wifi_thread_semphr_get_wrapper(void)
 /* ========================================================================= */
 /* 5. Queues (Thread-Safe Single-Producer Single-Consumer Ring Buffers)       */
 /* ========================================================================= */
+/* The blob's one task (ppTask) waits for work only in queue_recv; it counts its passes there */
+static const task_control_block_t *s_wifi_task = NULL;
+static uint32_t s_wifi_task_passes = 0U;
+
 #define BAREMETAL_QUEUE_MAGIC 0x51554555U /* "QUEU" */
 
 typedef struct baremetal_queue {
@@ -720,6 +724,10 @@ static int32_t queue_recv_wrapper(void *queue, void *item, uint32_t block_time_t
     uint64_t start_ms = systimer_get_ms();
     while (1)
     {
+        if (task_get_current() == s_wifi_task)
+        {
+            s_wifi_task_passes++;
+        }
         wifi_os_adapter_poll();
 
         uint32_t prev = interrupt_global_save_and_disable();
@@ -1262,6 +1270,7 @@ static int32_t task_create_pinned_to_core_wrapper(void *task_func, const char *n
     int rc = task_create(name, (task_entry_t)task_func, param, prio, stack, stack_sz);
     if (rc >= 0)
     {
+        s_wifi_task = task_get_by_id((uint32_t)rc);
         if (task_handle != NULL)
         {
             *(void **)task_handle = (void *)task_get_by_id((uint32_t)rc);
@@ -1269,6 +1278,22 @@ static int32_t task_create_pinned_to_core_wrapper(void *task_func, const char *n
         return 1;
     }
     return 0;
+}
+
+void wifi_os_adapter_watch_task(void)
+{
+    static wdt_task_watch_t watch;
+    /* Not created, or ended by the blob after a failed init: nothing to watch */
+    if (s_wifi_task == NULL || s_wifi_task->state == TASK_STATE_TERMINATED || s_wifi_task->state == TASK_STATE_UNUSED)
+    {
+        return;
+    }
+    if (wdt_task_blocked(&watch, s_wifi_task_passes, systimer_get_us()))
+    {
+        console_puts("[wifi_os] ERROR: the Wi-Fi task is blocked; restarting\r\n");
+        console_flush();
+        wdt_restart_system();
+    }
 }
 
 static int32_t task_create_wrapper(void *task_func, const char *name, uint32_t stack_depth, void *param, uint32_t prio, void *task_handle)

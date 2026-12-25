@@ -197,6 +197,7 @@ void main(void)
         shell_tick();
         looptime_mark(LOOP_CLIENT_SHELL, systimer_get_us());
         task_yield();
+        wifi_os_adapter_watch_task();
         now_us = systimer_get_us();
         looptime_mark(LOOP_CLIENT_YIELD, now_us);
         looptime_iter_end(now_us);

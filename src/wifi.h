@@ -41,6 +41,13 @@
 #define WIFI_SNIFFER_MAX_BEACONS_LOGGED  32U
 #define WIFI_STA_START_TIMEOUT_US        5000000ULL
 #define WIFI_STA_LEAVE_TIMEOUT_US        5000000ULL   /* disconnect event before joining another AP */
+/* A failed driver init is retried by this many software resets, then the board stays up without
+ * Wi-Fi. The count is kept in LP_AON STORE2 (unused by the ROM and the blob): it survives software
+ * resets and is cleared by a power cycle and by a successful init */
+#define WIFI_INIT_MAX_RESETS             3U
+#define WIFI_INIT_RESET_STORE            2U
+#define WIFI_INIT_RESET_MAGIC            0x57494600U     /* "WIF", count in the low byte */
+#define WIFI_INIT_RESET_COUNT_MASK       0xFFU
 #define WIFI_SCAN_ALL_2G_CHANNELS_MASK   0x3FFEU    /* channels 1-13; the library applies the country's limits */
 #define WIFI_SCAN_BYPASS_5G_MASK         0x0001U
 #define WIFI_DEFAULT_SCAN_RSSI_THRESHOLD (-127)
@@ -215,8 +222,10 @@ const uint8_t *wifi_host_last_tx(uint16_t *out_len, wifi_tx_if_t *out_ifx);
  * with WIFI_ERR_TX_FAILED (driver out of TX buffers) */
 typedef bool (*wifi_host_tx_hook_t)(const uint8_t *frame, uint16_t len);
 /* Host tests: esp_err_t the next driver init / SoftAP start returns (0: success). Also forgets an
- * earlier failed init */
+ * earlier failed init, as a reset does */
 void wifi_host_set_driver_errors(int32_t init_err, int32_t ap_err);
+/* Host tests: software resets asked for after a failed driver init */
+uint32_t wifi_host_init_resets(void);
 void wifi_host_set_tx_hook(wifi_host_tx_hook_t hook);
 /* Host tests: a frame as the blob's RX callback hands it over; false if it was dropped */
 bool wifi_host_rx_push(wifi_tx_if_t rx_if, const void *frame, uint16_t len);

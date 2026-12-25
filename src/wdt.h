@@ -100,6 +100,9 @@ void lp_wdt_feed(void);
 void lp_wdt_disable(void);
 void lp_wdt_enable(void);
 
+/* Software system reset, as after a panic; flush the console first */
+void wdt_restart_system(void) __attribute__((noreturn));
+
 /* Query supervisor telemetry */
 void wdt_get_status(wdt_supervisor_t *status);
 

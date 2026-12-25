@@ -9,6 +9,7 @@
 #include "wpa_ie.h"
 #include "shell.h"
 #include "gpio.h"
+#include "power.h"
 #include "provisioning.h"
 #include "wifi_os_adapter.h"
 
@@ -621,6 +622,31 @@ static void test_driver_errors(void)
     wifi_stop_ap();
 }
 
+/* A failed driver init is retried by a few software resets, never in an endless loop */
+static void test_init_failure_resets(void)
+{
+    uint32_t before = wifi_host_init_resets();
+    (void)power_write_retained_store(WIFI_INIT_RESET_STORE, 0U);        /* power cycle */
+    for (uint32_t boot = 0U; boot < WIFI_INIT_MAX_RESETS + 3U; boot++)
+    {
+        wifi_host_set_driver_errors(0x101, 0);
+        REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER, "init fails on every boot");
+        REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER, "a second call in one boot asks for no reset");
+    }
+    REGRESS_ASSERT(wifi_host_init_resets() - before == WIFI_INIT_MAX_RESETS, "then the board stays up");
+
+    /* Unknown register contents count as no resets; a working init clears the count */
+    before = wifi_host_init_resets();
+    (void)power_write_retained_store(WIFI_INIT_RESET_STORE, 0xA5A5A5FFU);
+    wifi_host_set_driver_errors(0x101, 0);
+    (void)wifi_init();
+    REGRESS_ASSERT(wifi_host_init_resets() - before == 1U &&
+                   power_read_retained_store(WIFI_INIT_RESET_STORE) == (WIFI_INIT_RESET_MAGIC | 1U), "count starts at 1");
+    wifi_host_set_driver_errors(0, 0);
+    REGRESS_ASSERT(wifi_init() == WIFI_OK && power_read_retained_store(WIFI_INIT_RESET_STORE) == 0U,
+                   "success clears it");
+}
+
 static void test_world_safe_channels(void)
 {
     bool ap_was_active = wifi_is_ap_active();
@@ -802,6 +828,7 @@ void regress_wifi(void)
     test_health_verdict();
     test_gpio_flash_pins();
     test_driver_errors();
+    test_init_failure_resets();
     test_world_safe_channels();
     test_wait_feed_decision();
     test_missing_beacon_ie();

@@ -903,6 +903,7 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
         return false;   /* old, or acknowledges something never sent */
     }
     pcb->snd_wnd = wnd;
+    bool reopened = pcb->persisting && wnd != 0U;
 
     if (TCP_SEQ_GT(ack, pcb->snd_una))
     {
@@ -939,6 +940,33 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
         {
             tcp_rtx_arm(pcb, now);   /* RFC 6298 5.3 */
         }
+    }
+
+    if (wnd == 0U)
+    {
+        /* The peer answers: alive, only full */
+        if (!pcb->persisting)
+        {
+            pcb->persisting = true;
+            pcb->persist_start_ms = now;
+        }
+        pcb->retries = 0U;
+    }
+    else if (reopened)
+    {
+        /* The window opened: what the probes sent was refused, send it now instead of at the backed-off RTO */
+        pcb->persisting = false;
+        pcb->retries = 0U;
+        pcb->snd_nxt = pcb->snd_una;
+        if (pcb->fin_sent && pcb->snd_una != pcb->snd_max)
+        {
+            pcb->fin_sent = false;
+        }
+        pcb->rtx_armed = false;
+        pcb->rtt_active = false;
+        uint32_t rto = (pcb->srtt_ms != 0U) ? (pcb->srtt_ms + TCP_RTT_VAR_FACTOR * pcb->rttvar_ms)
+                                            : TCP_RTO_INITIAL_MS;
+        pcb->rto_ms = (rto < TCP_RTO_MIN_MS) ? TCP_RTO_MIN_MS : TCP_MIN(rto, (uint32_t)TCP_RTO_MAX_MS);
     }
 
     return pcb->fin_queued && pcb->fin_sent && pcb->snd_una == pcb->snd_max;
@@ -1360,7 +1388,8 @@ static void tcp_on_rto(tcp_pcb_t *pcb, uint32_t now)
         return;   /* nothing outstanding */
     }
 
-    if ((uint32_t)pcb->retries + 1U > tcp_retry_limit(pcb->state))
+    if ((uint32_t)pcb->retries + 1U > tcp_retry_limit(pcb->state) ||
+        (pcb->persisting && (now - pcb->persist_start_ms) >= TCP_PERSIST_MAX_MS))
     {
         s_tcp_telemetry.rto_giveups++;
         tcp_pcb_free(pcb, TCP_ERR_TIMEOUT);

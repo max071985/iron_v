@@ -66,6 +66,10 @@
 
 #define TCP_CHALLENGE_ACK_INTERVAL_MS    100U          /* RFC 5961: at most one challenge ACK per interval */
 
+/* Zero window: an answered probe does not count towards giving up (RFC 1122 4.2.2.17), but a window that
+ * stays closed this long drops the connection, so a peer cannot hold a PCB for ever */
+#define TCP_PERSIST_MAX_MS               600000U       /* 10 min */
+
 /* Timeouts of connections with nothing in flight */
 #define TCP_IDLE_TIMEOUT_DEFAULT_MS      30000U        /* ESTABLISHED without traffic (HTTP) */
 #define TCP_IDLE_TIMEOUT_NEVER           0U            /* persistent (MQTT keeps it alive itself) */
@@ -163,6 +167,8 @@ typedef struct tcp_pcb {
     uint32_t rtt_seq;             /* sample taken when this sequence number is acknowledged */
     uint32_t rtt_start_ms;
     uint8_t retries;              /* retransmissions of the oldest unacknowledged segment */
+    bool persisting;              /* the peer is advertising a zero window */
+    uint32_t persist_start_ms;    /* since when */
 
     /* Application callback hooks */
     void *callback_arg;

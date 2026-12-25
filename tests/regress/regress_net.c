@@ -291,6 +291,52 @@ static void rn_rst(void)
     REGRESS_ASSERT(!o->in_use, "SYN_SENT: refusal accepted");
 }
 
+/* Data blocked by the peer's zero window; the peer answers every probe while answering is true */
+static tcp_pcb_t *rn_stall(uint16_t port, uint32_t *s1)
+{
+    tcp_pcb_t *c = rn_open(port, s1);
+    tcp_set_idle_timeout(c, TCP_IDLE_TIMEOUT_NEVER);
+    rn_seg(port, RN_PORT, RN_PEER_ISN + 1U, *s1, TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+    (void)tcp_write(c, "PUBLISH", 7U);
+    return c;
+}
+
+static void rn_probe_for(tcp_pcb_t *c, uint16_t port, uint32_t s1, uint32_t ms, bool answering)
+{
+    for (uint32_t t = 0U; t < ms && c->in_use; t += 500U)
+    {
+        s_rn.frames = 0U;
+        rn_advance(500U);
+        if (answering && s_rn.frames > 0U && c->in_use)
+        {
+            rn_seg(port, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+        }
+    }
+}
+
+static void rn_zero_window(void)
+{
+    uint32_t s1;
+    tcp_pcb_t *c = rn_stall(2200U, &s1);
+    rn_probe_for(c, 2200U, s1, 300000U, true);
+    REGRESS_ASSERT(c->in_use && s_rn_errs == 0U, "peer answering with a zero window is kept");
+
+    s_rn.frames = 0U;
+    rn_seg(2200U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.seq == s1 && s_rn.len == 7U, "window reopens: the data goes out at once");
+    rn_seg(2200U, RN_PORT, RN_PEER_ISN + 1U, s1 + 7U, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(c->in_use && c->sndbuf_len == 0U, "data acknowledged");
+
+    c = rn_stall(2201U, &s1);
+    rn_probe_for(c, 2201U, s1, 30000U, true);
+    rn_probe_for(c, 2201U, s1, 600000U, false);
+    REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "a peer that stops answering still times out");
+
+    c = rn_stall(2202U, &s1);
+    rn_probe_for(c, 2202U, s1, TCP_PERSIST_MAX_MS + 2U * TCP_RTO_MAX_MS, true);
+    REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "a window closed beyond the overall limit drops the connection");
+}
+
 void regress_net(void)
 {
     printf("  [TEST] regressions: net...\n");
@@ -299,6 +345,7 @@ void regress_net(void)
     wifi_host_set_tx_hook(rn_tx_hook);
     rn_syn_flood();
     rn_rst();
+    rn_zero_window();
     wifi_host_set_tx_hook(NULL);
     (void)tcp_init();
 }

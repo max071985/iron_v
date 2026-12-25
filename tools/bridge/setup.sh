@@ -117,15 +117,39 @@ d = json.load(sys.stdin)
 print("HA: MQTT integration", d.get("type"), d.get("title", ""), d.get("errors") or "")'
 }
 
+# HTTP status of the GET in the last line, the body before it. $1 is the URL.
+http_get() { curl -sS --noproxy '*' --max-time "${2:-10}" -w '\n%{http_code}' "$1"; }
+
 cmd_board() {
     load_cred
-    local addr="${1:-iron-v.local}" board_ip host_ip
+    local addr="${1:-iron-v.local}" board_ip host_ip reply device mac answer
     board_ip="$(getent ahostsv4 "$addr" | awk 'NR == 1 { print $1 }')"
     [ -n "$board_ip" ] || die "cannot resolve $addr"
     host_ip="$(local_ip "$board_ip")"
+    # Nothing is sent until the address answers like a board. This is no authentication (README).
+    reply="$(http_get "http://$board_ip/api/v1/device")" || die "no answer from http://$board_ip/api/v1/device"
+    [ "${reply##*$'\n'}" = 200 ] || die "http://$board_ip/api/v1/device: HTTP ${reply##*$'\n'}; is this the board?"
+    # device_id comes from the network: checked before it reaches the terminal
+    device="$(printf '%s' "${reply%$'\n'*}" | python3 -I -c '
+import json, re, sys
+d = json.load(sys.stdin).get("device_id")
+if not isinstance(d, str) or not re.fullmatch("[A-Za-z0-9_-]{1,64}", d):
+    sys.exit(1)
+print(d)' 2>/dev/null)" || die "http://$board_ip/api/v1/device has no valid device_id; is this the board?"
     # The MQTT client is an optional firmware module (src/modules/mqtt/README.md): no module, no /api/v1/mqtt
-    if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://$board_ip/api/v1/mqtt")" = 404 ]; then
-        die "the board's image has no MQTT module; build it with MODULES_ADD=mqtt in .config (src/modules/mqtt/README.md)"
+    reply="$(http_get "http://$board_ip/api/v1/mqtt")" || die "no answer from http://$board_ip/api/v1/mqtt"
+    case "${reply##*$'\n'}" in
+        200) ;;
+        404) die "the board's image has no MQTT module; build it with MODULES_ADD=mqtt in .config (src/modules/mqtt/README.md)" ;;
+        *)   die "http://$board_ip/api/v1/mqtt: HTTP ${reply##*$'\n'}" ;;
+    esac
+    mac="$(ip -4 neigh show "$board_ip" 2>/dev/null | sed -n 's/.* lladdr \([0-9a-f:]*\).*/\1/p;q')" || mac=
+    echo "board: IP $board_ip, MAC ${mac:-unknown}, device_id $device"
+    # A name is answered by whoever claims it on the LAN: confirm before the password goes there
+    if [ -z "${1:-}" ]; then
+        [ -t 0 ] || die "no terminal to confirm on; check the device and pass its address: ./setup.sh board <ip>"
+        read -r -p "send the broker password to this device? [y/N] " answer || answer=
+        case "$answer" in y|Y) ;; *) die "nothing sent" ;; esac
     fi
     # Body built by the printf builtin and sent on stdin: the password never appears in a process list.
     # The board answers with its GET view, which has no password (has_password only).

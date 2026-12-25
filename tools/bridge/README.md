@@ -92,6 +92,15 @@ Flash an image with the MQTT module first (from the repository root: `MODULES_AD
 ./setup.sh check                # retained availability/discovery/state, HA light.iron_v state
 ```
 
+`board` sends the broker password over plain HTTP. Before that it requires `/api/v1/device` to answer with a
+`device_id`, and without an address it shows the IP, MAC and `device_id` found for `iron-v.local` and asks first
+(compare the MAC; `device_id` ends in its last three bytes). With an address it sends without asking.
+
+This catches a wrong or stale address, not an attacker: nothing here authenticates the board, a host on the LAN can
+answer as the board with any MAC and `device_id`, and MQTT itself later sends the same password in plain text on
+the LAN. To keep it off the network during setup, set it over the USB shell instead (`mqtt set host|user|pass`,
+`mqtt on`, see [src/modules/mqtt/README.md](../../src/modules/mqtt/README.md); the password is in `local/mqtt.env`).
+
 HA lists the device `iron-v` under Settings > Devices & services > MQTT. The board's `mqtt` shell command shows
 the session.
 

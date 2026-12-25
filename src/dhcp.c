@@ -136,6 +136,7 @@ dhcp_status_t dhcp_init(void)
         memset(s_dhcp_leases[i].mac, 0, sizeof(s_dhcp_leases[i].mac));
         s_dhcp_leases[i].ip = DHCP_DEFAULT_BASE_IP + i;
         s_dhcp_leases[i].lease_start_sec = 0U;
+        s_dhcp_leases[i].lease_len_sec = 0U;
         s_dhcp_leases[i].active = false;
     }
 
@@ -159,13 +160,32 @@ static dhcp_lease_t *dhcp_find_lease_by_mac(const uint8_t *mac)
     return NULL;
 }
 
+static uint32_t dhcp_now_sec(void)
+{
+    return (uint32_t)(systimer_get_us() / DHCP_US_PER_SEC);
+}
+
+static void dhcp_lease_restart(dhcp_lease_t *lease, uint32_t len_sec)
+{
+    lease->lease_start_sec = dhcp_now_sec();
+    lease->lease_len_sec = len_sec;
+}
+
+/* The client's lease, else a free slot, else the longest expired one; NULL while every lease is running.
+ * A new or expired assignment is held for DHCP_OFFER_HOLD_SEC until the client is acknowledged. */
 static dhcp_lease_t *dhcp_allocate_lease(const uint8_t *mac)
 {
+    uint32_t now = dhcp_now_sec();
+
     /* 1. Return existing match if previously allocated */
-    dhcp_lease_t *existing = dhcp_find_lease_by_mac(mac);
-    if (existing != NULL)
+    dhcp_lease_t *lease = dhcp_find_lease_by_mac(mac);
+    if (lease != NULL)
     {
-        return existing;
+        if ((now - lease->lease_start_sec) >= lease->lease_len_sec)
+        {
+            dhcp_lease_restart(lease, DHCP_OFFER_HOLD_SEC);
+        }
+        return lease;
     }
 
     /* 2. Find first inactive slot */
@@ -173,19 +193,36 @@ static dhcp_lease_t *dhcp_allocate_lease(const uint8_t *mac)
     {
         if (!s_dhcp_leases[i].active)
         {
-            memcpy(s_dhcp_leases[i].mac, mac, 6);
-            s_dhcp_leases[i].active = true;
-            s_dhcp_leases[i].lease_start_sec = 0U;
+            lease = &s_dhcp_leases[i];
             s_dhcp_telemetry.active_leases++;
-            return &s_dhcp_leases[i];
+            break;
         }
     }
 
-    /* 3. If full, deterministically recycle oldest slot */
-    memcpy(s_dhcp_leases[0].mac, mac, 6);
-    s_dhcp_leases[0].active = true;
-    s_dhcp_leases[0].lease_start_sec = 0U;
-    return &s_dhcp_leases[0];
+    /* 3. If full, recycle the slot that expired longest ago; a running lease is never taken */
+    if (lease == NULL)
+    {
+        uint32_t longest = 0U;
+        for (uint32_t i = 0U; i < DHCP_MAX_LEASES; i++)
+        {
+            uint32_t age = now - s_dhcp_leases[i].lease_start_sec;
+            if (age >= s_dhcp_leases[i].lease_len_sec &&
+                (lease == NULL || (age - s_dhcp_leases[i].lease_len_sec) > longest))
+            {
+                lease = &s_dhcp_leases[i];
+                longest = age - s_dhcp_leases[i].lease_len_sec;
+            }
+        }
+        if (lease == NULL)
+        {
+            return NULL;
+        }
+    }
+
+    memcpy(lease->mac, mac, 6);
+    lease->active = true;
+    dhcp_lease_restart(lease, DHCP_OFFER_HOLD_SEC);
+    return lease;
 }
 
 void dhcp_release_lease(const uint8_t *mac)
@@ -321,6 +358,10 @@ dhcp_status_t dhcp_process_packet(const uint8_t *eth_frame, const uint8_t *paylo
         s_dhcp_telemetry.discover_rx++;
 
         dhcp_lease_t *lease = dhcp_allocate_lease(req->chaddr);
+        if (lease == NULL)
+        {
+            return DHCP_ERR_NO_LEASE_AVAIL;   /* no answer: nothing to offer */
+        }
         arp_insert(lease->ip, req->chaddr);
         resp.yiaddr = NET_HTONL(lease->ip);
 
@@ -337,7 +378,7 @@ dhcp_status_t dhcp_process_packet(const uint8_t *eth_frame, const uint8_t *paylo
         out_opt[opt_offset++] = (uint8_t)(DHCP_DEFAULT_GATEWAY >> 8U);
         out_opt[opt_offset++] = (uint8_t)(DHCP_DEFAULT_GATEWAY & 0xFFU);
 
-        /* Option 51: IP Lease Time (86400 seconds) */
+        /* Option 51: IP Lease Time */
         out_opt[opt_offset++] = DHCP_OPT_LEASE_TIME;
         out_opt[opt_offset++] = 4U;
         out_opt[opt_offset++] = (uint8_t)(DHCP_DEFAULT_LEASE_TIME_SEC >> 24U);
@@ -412,6 +453,10 @@ dhcp_status_t dhcp_process_packet(const uint8_t *eth_frame, const uint8_t *paylo
         }
 
         dhcp_lease_t *lease = dhcp_allocate_lease(req->chaddr);
+        if (lease == NULL)
+        {
+            return DHCP_ERR_NO_LEASE_AVAIL;
+        }
         arp_insert(lease->ip, req->chaddr);
         if (requested_ip != 0U && requested_ip != lease->ip)
         {
@@ -444,6 +489,7 @@ dhcp_status_t dhcp_process_packet(const uint8_t *eth_frame, const uint8_t *paylo
         }
 
         resp.yiaddr = NET_HTONL(lease->ip);
+        dhcp_lease_restart(lease, DHCP_DEFAULT_LEASE_TIME_SEC);
 
         /* Option 53: Message Type = DHCPACK (5) */
         out_opt[opt_offset++] = DHCP_OPT_MSG_TYPE;
@@ -1102,10 +1148,6 @@ dhcp_client_state_t dhcp_client_get_state(void)
 
 static uint32_t dhcp_client_secs_until(uint64_t now, uint64_t when_us)
 {
-    if (when_us == DHCP_CLIENT_TIME_NEVER)
-    {
-        return DHCP_LEASE_INFINITE;
-    }
     return (when_us > now) ? (uint32_t)((when_us - now) / DHCP_US_PER_SEC) : 0U;
 }
 
@@ -1232,38 +1274,32 @@ static void dhcp_client_bind(const dhcp_packet_t *pkt, const uint8_t *eth_frame,
     }
 
     uint32_t lease = (o->lease_sec != 0U) ? o->lease_sec : DHCP_CLIENT_FALLBACK_LEASE_SEC;
+    if (lease > DHCP_CLIENT_MAX_LEASE_SEC)
+    {
+        lease = DHCP_CLIENT_MAX_LEASE_SEC;
+    }
     s_dhcp_client_telem.lease_time_sec = lease;
-    if (lease == DHCP_LEASE_INFINITE)
+
+    /* Server values only when 0 < T1 < T2 < lease holds (RFC 2131 4.4.5) */
+    uint32_t t2 = (uint32_t)(((uint64_t)lease * DHCP_CLIENT_T2_NUM) / DHCP_CLIENT_T2_DEN);
+    if (o->t2_sec != 0U && o->t2_sec < lease)
     {
-        s_dhcp_client_telem.t1_sec = DHCP_LEASE_INFINITE;
-        s_dhcp_client_telem.t2_sec = DHCP_LEASE_INFINITE;
-        s_lease_t1_us = DHCP_CLIENT_TIME_NEVER;
-        s_lease_t2_us = DHCP_CLIENT_TIME_NEVER;
-        s_lease_end_us = DHCP_CLIENT_TIME_NEVER;
+        t2 = o->t2_sec;
     }
-    else
+    uint32_t t1 = (uint32_t)(((uint64_t)lease * DHCP_CLIENT_T1_NUM) / DHCP_CLIENT_T1_DEN);
+    if (o->t1_sec != 0U && o->t1_sec < t2)
     {
-        /* Server values only when 0 < T1 < T2 < lease holds (RFC 2131 4.4.5) */
-        uint32_t t2 = (uint32_t)(((uint64_t)lease * DHCP_CLIENT_T2_NUM) / DHCP_CLIENT_T2_DEN);
-        if (o->t2_sec != 0U && o->t2_sec < lease)
-        {
-            t2 = o->t2_sec;
-        }
-        uint32_t t1 = (uint32_t)(((uint64_t)lease * DHCP_CLIENT_T1_NUM) / DHCP_CLIENT_T1_DEN);
-        if (o->t1_sec != 0U && o->t1_sec < t2)
-        {
-            t1 = o->t1_sec;
-        }
-        else if (t1 > t2)
-        {
-            t1 = t2;
-        }
-        s_dhcp_client_telem.t1_sec = t1;
-        s_dhcp_client_telem.t2_sec = t2;
-        s_lease_t1_us = dhcp_client_lease_point_us(t1);
-        s_lease_t2_us = dhcp_client_lease_point_us(t2);
-        s_lease_end_us = dhcp_client_lease_point_us(lease);
+        t1 = o->t1_sec;
     }
+    else if (t1 > t2)
+    {
+        t1 = t2;
+    }
+    s_dhcp_client_telem.t1_sec = t1;
+    s_dhcp_client_telem.t2_sec = t2;
+    s_lease_t1_us = dhcp_client_lease_point_us(t1);
+    s_lease_t2_us = dhcp_client_lease_point_us(t2);
+    s_lease_end_us = dhcp_client_lease_point_us(lease);
 
     bool renewed = (prev == DHCP_CLIENT_STATE_RENEWING || prev == DHCP_CLIENT_STATE_REBINDING);
     if (renewed)
@@ -1299,6 +1335,33 @@ static void dhcp_client_bind(const dhcp_packet_t *pkt, const uint8_t *eth_frame,
     }
 }
 
+/* A host address: not 0, loopback, multicast, reserved or broadcast */
+static bool dhcp_client_addr_usable(uint32_t ip)
+{
+    uint32_t first = ip >> 24U;
+    return first != 0U && first != DHCP_IP_LOOPBACK_NET && first < DHCP_IP_MULTICAST_NET;
+}
+
+/* OFFER/ACK sanity: a usable address; a mask, if given, of leading ones that does not make the address the
+ * network or broadcast address of its own subnet */
+static bool dhcp_client_offer_sane(uint32_t ip, uint32_t mask)
+{
+    if (!dhcp_client_addr_usable(ip))
+    {
+        return false;
+    }
+    if (mask == 0U)
+    {
+        return true;   /* option left out */
+    }
+    uint32_t host = ~mask;
+    if ((host & (host + 1U)) != 0U)
+    {
+        return false;
+    }
+    return host <= 1U || ((ip & host) != 0U && (ip & host) != host);
+}
+
 dhcp_status_t dhcp_client_process_packet(const uint8_t *eth_frame, const uint8_t *payload, uint16_t len)
 {
     if (payload == NULL || len < (sizeof(dhcp_packet_t) - DHCP_MIN_OPTIONS_LEN))
@@ -1325,7 +1388,13 @@ dhcp_status_t dhcp_client_process_packet(const uint8_t *eth_frame, const uint8_t
                        state == DHCP_CLIENT_STATE_RENEWING || state == DHCP_CLIENT_STATE_REBINDING);
     uint64_t now = systimer_get_us();
 
-    if (o.msg_type == DHCP_MSG_OFFER && state == DHCP_CLIENT_STATE_DISCOVERING && pkt->yiaddr != 0U)
+    if ((o.msg_type == DHCP_MSG_OFFER || o.msg_type == DHCP_MSG_ACK) &&
+        !dhcp_client_offer_sane(NET_NTOHL(pkt->yiaddr), o.subnet_mask))
+    {
+        return DHCP_ERR_CORRUPT_FRAME;
+    }
+
+    if (o.msg_type == DHCP_MSG_OFFER && state == DHCP_CLIENT_STATE_DISCOVERING)
     {
         /* First OFFER wins (SELECTING); same xid for the REQUEST */
         s_dhcp_client_telem.offers_received++;

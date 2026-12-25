@@ -36,8 +36,9 @@
 #define DHCP_CLIENT_T2_DEN              8U
 #define DHCP_CLIENT_FALLBACK_LEASE_SEC  3600U        /* ACK without a lease time */
 #define DHCP_LEASE_INFINITE             0xFFFFFFFFU  /* RFC 2132 9.2 */
+/* Longest lease the client holds without renewing; an infinite or longer one is cut to this */
+#define DHCP_CLIENT_MAX_LEASE_SEC       604800U      /* 7 days */
 #define DHCP_US_PER_SEC                 1000000ULL
-#define DHCP_CLIENT_TIME_NEVER          UINT64_MAX   /* T1/T2/expiry of an infinite lease */
 #define DNS_SERVER_PORT                 53U
 
 /* ========================================================================= */
@@ -57,6 +58,8 @@
 /* BOOTP flags: client asks for broadcast replies (RFC 2131 section 2) */
 #define DHCP_FLAG_BROADCAST             0x8000U
 #define DHCP_IP_BROADCAST               0xFFFFFFFFU
+#define DHCP_IP_LOOPBACK_NET            127U         /* first octet */
+#define DHCP_IP_MULTICAST_NET           224U         /* first octet: multicast and above */
 
 #define DHCP_OPT_DNS                    6U
 #define DHCP_OPT_BROADCAST_ADDR         28U
@@ -86,7 +89,9 @@
 /* Configuration & Geometry Constants                                        */
 /* ========================================================================= */
 #define DHCP_MAX_LEASES                 4U
-#define DHCP_DEFAULT_LEASE_TIME_SEC     86400U /* 24 hours */
+/* Short: a lease whose station left unnoticed blocks a pool slot until it expires */
+#define DHCP_DEFAULT_LEASE_TIME_SEC     3600U  /* 1 hour */
+#define DHCP_OFFER_HOLD_SEC             60U    /* offered, not yet requested */
 #define DHCP_CHADDR_LEN                 16U
 #define DHCP_SNAME_LEN                  64U
 #define DHCP_FILE_LEN                   128U
@@ -142,6 +147,7 @@ typedef struct {
     uint8_t  mac[6];
     uint32_t ip;
     uint32_t lease_start_sec;
+    uint32_t lease_len_sec;    /* from lease_start_sec; then the slot may go to another client */
     bool     active;
 } dhcp_lease_t;
 

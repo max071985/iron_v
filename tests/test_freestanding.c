@@ -2358,7 +2358,7 @@ static void test_dhcp_dns_subsystem(void)
     TEST_ASSERT(DHCP_CLIENT_PORT == 68U, "DHCP client port is 68");
     TEST_ASSERT(DNS_SERVER_PORT == 53U, "DNS server port is 53");
     TEST_ASSERT(DHCP_MAGIC_COOKIE == 0x63825363U, "DHCP magic cookie matches RFC 2131");
-    TEST_ASSERT(DHCP_DEFAULT_LEASE_TIME_SEC == 86400U, "Default lease time is 86400s (24h)");
+    TEST_ASSERT(DHCP_DEFAULT_LEASE_TIME_SEC == 3600U, "Default lease time is 3600s (1h)");
     TEST_ASSERT(DHCP_MAX_LEASES == 4U, "DHCP pool capacity is 4");
 
     /* 2. Subsystem Lifecycle & Reset */
@@ -3332,8 +3332,9 @@ static bool tt_tx_hook(const uint8_t *frame, uint16_t len)
     f->ack = NET_NTOHL(t->ack_num);
     f->flags = t->flags;
     f->sport = NET_NTOHS(t->src_port);
-    f->len = (uint16_t)(len - ETH_HDR_LEN - IPV4_MIN_HDR_LEN - TCP_MIN_HDR_LEN);
-    memcpy(f->data, frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN, f->len);
+    const uint16_t hlen = (uint16_t)((t->data_offset_reserved >> TCP_DATA_OFFSET_SHIFT) * TCP_HDR_WORD_BYTES);
+    f->len = (uint16_t)(len - ETH_HDR_LEN - IPV4_MIN_HDR_LEN - hlen);
+    memcpy(f->data, frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + hlen, f->len);
     return true;
 }
 
@@ -3381,12 +3382,16 @@ static void tt_peer_send(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t 
 {
     uint8_t pkt[IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + 64U];
     memset(pkt, 0, sizeof(pkt));
+    /* A SYN from the peer carries an Ethernet MSS option */
+    static const uint8_t s_mss_opt[4] = { 2U, 4U, (uint8_t)(TCP_DEFAULT_SEGMENT_MSS >> 8U),
+                                          (uint8_t)(TCP_DEFAULT_SEGMENT_MSS & 0xFFU) };
+    const uint16_t opt_len = ((flags & TCP_FLAG_SYN) != 0U) ? (uint16_t)sizeof(s_mss_opt) : 0U;
     uint32_t peer_ip = NET_IP4_ADDR(192, 168, 1, 50);
     uint32_t our_ip = NET_IP4_ADDR(192, 168, 1, 77);
     ipv4_header_t *ip = (ipv4_header_t *)pkt;
     tcp_header_t *t = (tcp_header_t *)(pkt + IPV4_MIN_HDR_LEN);
     ip->ver_ihl = IPV4_VER_IHL_DEFAULT;
-    ip->total_len = NET_HTONS(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + len);
+    ip->total_len = NET_HTONS(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + opt_len + len);
     ip->ttl = IPV4_TTL_DEFAULT;
     ip->protocol = IPV4_PROTO_TCP;
     ip->src_ip = NET_HTONL(peer_ip);
@@ -3395,16 +3400,17 @@ static void tt_peer_send(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t 
     t->dest_port = NET_HTONS(dport);
     t->seq_num = NET_HTONL(seq);
     t->ack_num = NET_HTONL(ack);
-    t->data_offset_reserved = (uint8_t)((TCP_MIN_HDR_LEN / TCP_HDR_WORD_BYTES) << TCP_DATA_OFFSET_SHIFT);
+    t->data_offset_reserved = (uint8_t)(((TCP_MIN_HDR_LEN + opt_len) / TCP_HDR_WORD_BYTES) << TCP_DATA_OFFSET_SHIFT);
     t->flags = flags;
     t->window = NET_HTONS(wnd);
-    uint8_t *payload = pkt + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN;
+    memcpy(pkt + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN, s_mss_opt, opt_len);
+    uint8_t *payload = pkt + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + opt_len;
     if (len > 0U)
     {
         memcpy(payload, data, len);
     }
-    t->checksum = NET_HTONS(net_tcp_checksum(peer_ip, our_ip, t, TCP_MIN_HDR_LEN, payload, len));
-    (void)tcp_input(pkt, (uint16_t)(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + len));
+    t->checksum = NET_HTONS(net_tcp_checksum(peer_ip, our_ip, t, (uint16_t)(TCP_MIN_HDR_LEN + opt_len), payload, len));
+    (void)tcp_input(pkt, (uint16_t)(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + opt_len + len));
 }
 
 static tcp_pcb_t *tt_find_conn(uint16_t peer_port)
@@ -3824,8 +3830,9 @@ static bool ho_tx_hook(const uint8_t *frame, uint16_t len)
     ho_conn_t *c = &s_ho[dport - HO_PORT_BASE];
     uint32_t seq = NET_NTOHL(t->seq_num);
     uint32_t ack = NET_NTOHL(t->ack_num);
-    uint16_t plen = (uint16_t)(NET_NTOHS(ip->total_len) - IPV4_MIN_HDR_LEN - TCP_MIN_HDR_LEN);
-    const uint8_t *payload = frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN;
+    uint16_t hlen = (uint16_t)((t->data_offset_reserved >> TCP_DATA_OFFSET_SHIFT) * TCP_HDR_WORD_BYTES);
+    uint16_t plen = (uint16_t)(NET_NTOHS(ip->total_len) - IPV4_MIN_HDR_LEN - hlen);
+    const uint8_t *payload = frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + hlen;
     if ((t->flags & TCP_FLAG_SYN) != 0U)
     {
         c->synack = true;
@@ -5835,12 +5842,13 @@ static void test_dhcp_client_rfc2131(void)
     dhcp_client_get_telemetry(&t);
     TEST_ASSERT(t.t1_sec == 300U && t.t2_sec == 400U, "Inconsistent T1 >= T2 from the server: default T1");
 
-    /* 9. Infinite lease: never renews, never expires */
+    /* 9. Infinite lease: held as a long finite one, so it is still renewed */
     dc_bind(DHCP_LEASE_INFINITE, 0U, 0U);
     dc_run(1000ULL * DC_SEC);
     dhcp_client_get_telemetry(&t);
-    TEST_ASSERT(t.state == DHCP_CLIENT_STATE_BOUND && s_dc_count == 0U && t.t1_sec == DHCP_LEASE_INFINITE &&
-                t.lease_left_sec == DHCP_LEASE_INFINITE, "Infinite lease: no renew, no expiry");
+    TEST_ASSERT(t.state == DHCP_CLIENT_STATE_BOUND && s_dc_count == 0U &&
+                t.t1_sec == DHCP_CLIENT_MAX_LEASE_SEC / 2U && t.lease_time_sec == DHCP_CLIENT_MAX_LEASE_SEC,
+                "Infinite lease: capped, renewal due at half of it");
 
     /* 10. Lease-less ACK: fallback lease */
     dc_bind(0U, 0U, 0U);
@@ -7581,8 +7589,9 @@ static bool rq_hook(const uint8_t *frame, uint16_t len)
     f->flags = t->flags;
     f->seq = NET_NTOHL(t->seq_num);
     f->sport = NET_NTOHS(t->src_port);
-    f->len = (uint16_t)(len - ETH_HDR_LEN - IPV4_MIN_HDR_LEN - TCP_MIN_HDR_LEN);
-    memcpy(f->data, frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN, f->len);
+    const uint16_t hlen = (uint16_t)((t->data_offset_reserved >> TCP_DATA_OFFSET_SHIFT) * TCP_HDR_WORD_BYTES);
+    f->len = (uint16_t)(len - ETH_HDR_LEN - IPV4_MIN_HDR_LEN - hlen);
+    memcpy(f->data, frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + hlen, f->len);
     s_rq_n++;
     return true;
 }

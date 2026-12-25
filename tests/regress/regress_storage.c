@@ -317,6 +317,47 @@ static void regress_ota_write_errors(void)
     REGRESS_ASSERT(ota_get_active_slot() == OTA_SLOT_1, "an unreadable record is not replaced by a factory one");
 }
 
+static void regress_ota_rollback(void)
+{
+    ota_status_report_t rep;
+    ota_mock_reset();
+    (void)ota_switch_slot(OTA_SLOT_1);
+    for (uint32_t boot = 1U; boot <= OTA_MAX_TEST_BOOTS; boot++)
+    {
+        ota_mock_reboot();
+        (void)ota_init();                            /* the self-test calls it again: not a boot */
+        (void)ota_get_status(&rep);
+        REGRESS_ASSERT(ota_get_active_slot() == OTA_SLOT_1 && ota_get_slot_state(OTA_SLOT_1) == OTA_STATE_TESTING &&
+                       rep.boot_attempts == boot, "unconfirmed boots are counted across resets");
+    }
+    ota_mock_reboot();
+    REGRESS_ASSERT(ota_get_active_slot() == OTA_SLOT_0 && ota_get_slot_state(OTA_SLOT_0) == OTA_STATE_VALID,
+                   "the boot after the last attempt rolls back");
+    ota_mock_reboot();
+    REGRESS_ASSERT(ota_get_active_slot() == OTA_SLOT_0, "rollback persisted");
+
+    ota_mock_reset();
+    (void)ota_switch_slot(OTA_SLOT_1);
+    ota_mock_reboot();
+    (void)ota_mark_valid();
+    for (uint32_t i = 0U; i < 2U * OTA_MAX_TEST_BOOTS; i++)
+    {
+        ota_mock_reboot();
+    }
+    REGRESS_ASSERT(ota_get_active_slot() == OTA_SLOT_1 && ota_get_slot_state(OTA_SLOT_1) == OTA_STATE_VALID,
+                   "a confirmed slot stays");
+
+    /* The count goes to alternating sectors: losing the newest record only loses one attempt */
+    ota_mock_reset();
+    (void)ota_switch_slot(OTA_SLOT_1);
+    ota_mock_reboot();
+    ota_mock_reboot();
+    ota_mock_corrupt_select(1U);
+    ota_mock_reboot();
+    REGRESS_ASSERT(ota_get_active_slot() == OTA_SLOT_1 && ota_get_slot_state(OTA_SLOT_1) == OTA_STATE_TESTING,
+                   "a torn count write keeps the previous record");
+}
+
 void regress_storage(void)
 {
     printf("  [TEST] regressions: storage...\n");
@@ -326,6 +367,7 @@ void regress_storage(void)
     regress_nvs_damaged_copy();
     regress_nvs_io_errors();
     regress_ota_write_errors();
+    regress_ota_rollback();
 
     /* The suite shares the mocks: leave them blank */
     nvs_mock_reset();

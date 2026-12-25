@@ -8012,6 +8012,7 @@ int main(void)
     regress_misc();
     regress_format();
     regress_json();
+    regress_mqtt();
 
     printf("======================================================================\n");
     if (g_assert_failures == 0)

@@ -8149,6 +8149,7 @@ int main(void)
     regress_wifi();
     regress_misc();
     regress_format();
+    regress_json();
 
     printf("======================================================================\n");
     if (g_assert_failures == 0)

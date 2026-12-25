@@ -22,6 +22,7 @@
 #include "net.h"
 #include "config.h"
 #include "string.h"
+#include "json_lite.h"
 #include "systimer.h"
 
 #if defined(__riscv)
@@ -234,10 +235,24 @@ static prov_param_t prov_extract_param(const char *input, const char *key, char 
             {
                 p++; /* Skip opening quote */
                 size_t idx = 0U;
-                while (*p != '\0' && *p != '"' && idx < max_len - 1U)
+                const char *end = p + strlen(p);
+                while (*p != '\0' && *p != '"')
                 {
-                    if (*p == '\\' && *(p + 1) != '\0') p++; /* Skip escape */
-                    out_val[idx++] = *p++;
+                    char utf8[JL_UTF8_MAX];
+                    size_t len = 1U;
+                    utf8[0] = *p++;
+                    if (utf8[0] == '\\')
+                    {
+                        len = jl_unescape(&p, end, utf8);
+                    }
+                    /* a bad escape, or a character that does not fit whole */
+                    if (len == 0U || idx + len >= max_len)
+                    {
+                        out_val[0] = '\0';
+                        return PROV_PARAM_BAD;
+                    }
+                    memcpy(&out_val[idx], utf8, len);
+                    idx += len;
                 }
                 out_val[idx] = '\0';
                 return (*p == '"') ? PROV_PARAM_OK : PROV_PARAM_BAD;

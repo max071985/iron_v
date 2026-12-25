@@ -1449,6 +1449,8 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
         {
             esp_wifi_stop();
         }
+        s_wifi_ap_running = false;      /* only AP_START sets it again */
+        s_wifi_telemetry.state = WIFI_STATE_IDLE;
 
         esp_err_t err_mode = esp_wifi_set_mode(WIFI_MODE_AP);
         if (err_mode != 0)
@@ -1528,9 +1530,7 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
         wifi_fence();
 
         uint64_t start_wait = systimer_get_us();
-        while (!s_wifi_ap_running &&
-               s_wifi_telemetry.state != WIFI_STATE_AP_ACTIVE &&
-               (systimer_get_us() - start_wait) < WIFI_STA_START_TIMEOUT_US)
+        while (!s_wifi_ap_running && (systimer_get_us() - start_wait) < WIFI_STA_START_TIMEOUT_US)
         {
             wdt_feed();
             lp_wdt_feed();
@@ -1544,13 +1544,17 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
     }
 #else
     (void)password;
-    if (s_host_ap_err != 0)
+    if (s_host_ap_err != 0 && s_host_ap_err != WIFI_HOST_AP_NO_EVENT)
     {
         return wifi_ap_failed("host", s_host_ap_err);
     }
+    s_wifi_ap_running = (s_host_ap_err == 0);
 #endif
+    if (!s_wifi_ap_running)
+    {
+        return wifi_ap_failed("no AP_START event", 0);
+    }
 
-    s_wifi_ap_running = true;
     s_wifi_telemetry.state = WIFI_STATE_AP_ACTIVE;
     s_wifi_sta_keep_ap = false;
     s_wifi_ap_stations = 0U;

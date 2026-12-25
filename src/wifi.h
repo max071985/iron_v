@@ -224,6 +224,7 @@ typedef bool (*wifi_host_tx_hook_t)(const uint8_t *frame, uint16_t len);
 /* Host tests: esp_err_t the next driver init / SoftAP start returns (0: success). Also forgets an
  * earlier failed init, as a reset does */
 void wifi_host_set_driver_errors(int32_t init_err, int32_t ap_err);
+#define WIFI_HOST_AP_NO_EVENT            (-1)    /* ap_err: accepted, but AP_START never comes */
 /* Host tests: software resets asked for after a failed driver init */
 uint32_t wifi_host_init_resets(void);
 void wifi_host_set_tx_hook(wifi_host_tx_hook_t hook);

@@ -609,6 +609,10 @@ static void test_driver_errors(void)
     provisioning_get_setup(&setup);
     REGRESS_ASSERT(!setup.active && !wifi_is_ap_active(), "and is not left on");
 
+    wifi_host_set_driver_errors(0, WIFI_HOST_AP_NO_EVENT);
+    REGRESS_ASSERT(wifi_start_ap(NULL, NULL, 1U) == WIFI_ERR_DRIVER && !wifi_is_ap_active(),
+                   "a start that AP_START never confirms is an error");
+
     wifi_host_set_driver_errors(0x101, 0);
     REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER, "init error returned");
     REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER && wifi_start_ap(NULL, NULL, 1U) == WIFI_ERR_DRIVER &&

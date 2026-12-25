@@ -473,7 +473,7 @@ void shell_print_info(void)
     console_puts(" APB:     ");
     put_dec(clk.apb_mhz);
     console_puts(" MHz\r\n");
-    console_puts(" Memory:  HP SRAM 512KB (Harvard Split)\r\n");
+    console_puts(" Memory:  HP SRAM 512KB (code and data)\r\n");
     console_puts(" Flash:   8 MB SPI NOR Flash (DIO @ 80M)\r\n");
 
     wdt_supervisor_t wdt;

@@ -1472,18 +1472,23 @@ wpa2_status_t wpa2_client_configure(const char *ssid, const char *passphrase)
     {
         return WPA2_ERR_INVALID_ARG;
     }
+    /* 64 characters would be a raw hex PSK; not supported */
+    if (plen == WPA2_MAX_PASS_LEN)
+    {
+        s_wpa2_telem.last_fail = WPA2_FAIL_NONE;    /* not the reason of an earlier attempt */
+        return WPA2_ERR_UNSUPPORTED;
+    }
 
     memset(s_configured_ssid, 0, sizeof(s_configured_ssid));
     strncpy(s_configured_ssid, ssid, WPA2_MAX_SSID_LEN);
     memset(s_wpa2_telem.target_ssid, 0, sizeof(s_wpa2_telem.target_ssid));
     strncpy(s_wpa2_telem.target_ssid, ssid, WPA2_MAX_SSID_LEN);
 
-    /* Reset handshake telemetry & keys for clean connection attempt */
-    s_leave_pending = false;
+    /* The previous handshake ends here: a TX done still on its way must not complete it */
+    wpa2_reset_session();
+    wpa2_set_state(WPA2_STATE_DISCONNECTED);
     memset(s_wpa2_telem.target_bssid, 0, sizeof(s_wpa2_telem.target_bssid));
     s_wpa2_telem.has_pmk = false;
-    s_wpa2_telem.has_ptk = false;
-    s_wpa2_telem.has_gtk = false;
     s_wpa2_telem.last_fail = WPA2_FAIL_NONE;
     s_wpa2_telem.handshakes_attempted = 0U;
     s_wpa2_telem.handshakes_completed = 0U;
@@ -1497,12 +1502,7 @@ wpa2_status_t wpa2_client_configure(const char *ssid, const char *passphrase)
     s_wpa2_telem.rsn_ie_unchecked = 0U;
 
     /* Derive the PMK now, outside the blob's callbacks (PBKDF2 takes seconds).
-     * A 64-character passphrase would be a raw hex PSK; not supported. */
-    if (plen == WPA2_MAX_PASS_LEN)
-    {
-        return WPA2_ERR_UNSUPPORTED;
-    }
-    /* Reconnects with the same network reuse the PMK: no PBKDF2 per reconnect (REV-12) */
+     * Reconnects with the same network reuse the PMK: no PBKDF2 per reconnect (REV-12) */
     uint8_t key[WPA2_SHA1_DIGEST_LEN];
     wpa2_pmk_cache_key(ssid, slen, passphrase, plen, key);
     if (s_pmk_cached && memcmp(key, s_pmk_key, sizeof(key)) == 0)
@@ -1732,7 +1732,7 @@ wpa2_status_t wpa2_client_start(void)
 
 wpa2_status_t wpa2_client_stop(void)
 {
-    s_leave_pending = false;
+    wpa2_reset_session();
     wpa2_set_state(WPA2_STATE_DISCONNECTED);
     return WPA2_OK;
 }

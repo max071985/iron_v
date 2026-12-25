@@ -355,6 +355,46 @@ static void test_forged_m1(void)
     REGRESS_ASSERT(t.last_fail == WPA2_FAIL_NO_M3, "no M3 at all still points at the password");
 }
 
+/* stop() and configure() end the handshake: a TX done that is still on its way opens nothing */
+static void test_stop_ends_handshake(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t m4[M4_LEN];
+    wpa2_ptk_t p;
+    memset(an, 0x33, sizeof(an));
+    for (int by_configure = 0; by_configure < 2; by_configure++)
+    {
+        ap_setup();
+        wpa2_client_sta_connect(s_ap);
+        ap_m1(an);
+        ap_ptk(an, &p);
+        ap_m3_only(an, &p, 0x11U, m4);
+        if (by_configure != 0)
+        {
+            wpa2_client_configure("other", "password2");
+        }
+        else
+        {
+            wpa2_client_stop();
+        }
+        wpa2_client_start();        /* a new attempt began meanwhile */
+        wpa2_client_eapol_txdone(m4, M4_LEN, false);
+        REGRESS_ASSERT(!wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 0U &&
+                       g_wpa_drv_host.auth_done_calls == 0U, "late M4 ignored after stop/configure");
+        REGRESS_ASSERT(wpa2_client_get_ptk(&p) != WPA2_OK, "session keys gone");
+    }
+    /* A passphrase that is refused outright leaves a running session alone */
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m3(an, &p, 0x11U, 1U);
+    REGRESS_ASSERT(wpa2_client_configure("other", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") ==
+                   WPA2_ERR_UNSUPPORTED && wpa2_client_is_authenticated() &&
+                   ap_group(&p, 0x22U, 2U) == WPA2_OK, "refused credentials keep the session");
+    wpa2_client_on_disconnected(3U);
+}
+
 static void test_key_reinstallation(void)
 {
     uint8_t an1[WPA2_NONCE_LEN];
@@ -687,6 +727,7 @@ void regress_wifi(void)
     test_m4_several_in_flight();
     test_rekey_unconfirmed_leaves();
     test_forged_m1();
+    test_stop_ends_handshake();
     test_key_install_failure_on_join(1U);
     test_key_install_failure_on_join(2U);
     test_group_rekey_install_failure();

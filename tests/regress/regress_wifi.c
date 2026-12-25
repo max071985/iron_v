@@ -8,6 +8,7 @@
 #include "wpa_driver.h"
 #include "wpa_ie.h"
 #include "shell.h"
+#include "gpio.h"
 #include "wifi_os_adapter.h"
 
 /* ------------------------------------------------------------------------- */
@@ -305,6 +306,20 @@ static void test_health_verdict(void)
     wifi_os_adapter_init();
 }
 
+/* The SPI flash pins and pins that do not exist are refused; USB pins 12/13 are left to the user */
+static void test_gpio_flash_pins(void)
+{
+    for (uint32_t pin = 24U; pin <= 30U; pin++)
+    {
+        REGRESS_ASSERT(gpio_set_direction(pin, GPIO_DIR_OUTPUT) == GPIO_ERR_INVALID_PIN &&
+                       gpio_set_level(pin, 1U) == GPIO_ERR_INVALID_PIN &&
+                       gpio_set_pull(pin, GPIO_PULL_DOWN) == GPIO_ERR_INVALID_PIN &&
+                       gpio_get_level(pin) == GPIO_ERR_INVALID_PIN, "flash pin refused");
+    }
+    REGRESS_ASSERT(!gpio_pin_usable(31U) && gpio_pin_usable(12U) && gpio_pin_usable(13U) && gpio_pin_usable(23U),
+                   "other pins as before");
+}
+
 static void test_world_safe_channels(void)
 {
     bool ap_was_active = wifi_is_ap_active();
@@ -478,6 +493,7 @@ void regress_wifi(void)
     test_full_length_credentials();
     test_ssid_printable();
     test_health_verdict();
+    test_gpio_flash_pins();
     test_world_safe_channels();
     test_wait_feed_decision();
     test_missing_beacon_ie();

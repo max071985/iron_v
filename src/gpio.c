@@ -40,6 +40,11 @@ static inline void gpio_fence(void)
 
 #endif /* __riscv */
 
+bool gpio_pin_usable(uint32_t pin)
+{
+    return pin <= GPIO_PIN_MAX && (pin < GPIO_FLASH_PIN_FIRST || pin > GPIO_FLASH_PIN_LAST);
+}
+
 /* ========================================================================= */
 /* Driver Initialization                                                     */
 /* ========================================================================= */
@@ -79,7 +84,7 @@ int gpio_init(void)
 
 int gpio_set_direction(uint32_t pin, gpio_direction_t dir)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -149,7 +154,7 @@ int gpio_set_direction(uint32_t pin, gpio_direction_t dir)
 
 int gpio_set_pull(uint32_t pin, gpio_pull_t pull)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -212,7 +217,7 @@ int gpio_set_pull(uint32_t pin, gpio_pull_t pull)
 
 int gpio_set_drive_strength(uint32_t pin, gpio_drive_strength_t drive)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -238,7 +243,7 @@ int gpio_set_drive_strength(uint32_t pin, gpio_drive_strength_t drive)
 
 int gpio_set_function(uint32_t pin, uint32_t func)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -264,7 +269,7 @@ int gpio_set_function(uint32_t pin, uint32_t func)
 
 int gpio_set_drive_mode(uint32_t pin, gpio_drive_mode_t mode)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -300,7 +305,7 @@ int gpio_set_drive_mode(uint32_t pin, gpio_drive_mode_t mode)
 
 int gpio_set_level(uint32_t pin, uint32_t level)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -333,7 +338,7 @@ int gpio_set_level(uint32_t pin, uint32_t level)
 
 int gpio_get_level(uint32_t pin)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -348,7 +353,7 @@ int gpio_get_level(uint32_t pin)
 
 int gpio_get_output_level(uint32_t pin)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -363,7 +368,7 @@ int gpio_get_output_level(uint32_t pin)
 
 int gpio_toggle_level(uint32_t pin)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -402,7 +407,7 @@ int gpio_toggle_level(uint32_t pin)
 
 int gpio_set_intr_type(uint32_t pin, gpio_intr_type_t intr_type)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -423,7 +428,7 @@ int gpio_set_intr_type(uint32_t pin, gpio_intr_type_t intr_type)
 
 int gpio_intr_enable(uint32_t pin)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -440,7 +445,7 @@ int gpio_intr_enable(uint32_t pin)
 
 int gpio_intr_disable(uint32_t pin)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }
@@ -457,7 +462,7 @@ int gpio_intr_disable(uint32_t pin)
 
 int gpio_intr_clear(uint32_t pin)
 {
-    if (pin > GPIO_PIN_MAX)
+    if (!gpio_pin_usable(pin))
     {
         return GPIO_ERR_INVALID_PIN;
     }

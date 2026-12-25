@@ -774,6 +774,23 @@ int shell_parse_uint(char **str, uint32_t *out)
     return 0;
 }
 
+/* True if a `gpio set|get|dir|pull` argument names a pin the shell must not touch */
+static bool shell_gpio_refused(char *subcmd)
+{
+    static const char *const words[] = { "set", "get", "dir", "pull" };
+    for (uint32_t i = 0U; i < sizeof(words) / sizeof(words[0]); i++)
+    {
+        size_t len = strlen(words[i]);
+        if (strncmp(subcmd, words[i], len) == 0)
+        {
+            char *args = subcmd + len;
+            uint32_t pin = 0U;
+            return shell_parse_uint(&args, &pin) && !gpio_pin_usable(pin);
+        }
+    }
+    return false;
+}
+
 #define SHELL_U32_HEX_MAX_DIGITS 8U
 
 /* True when the whole token is one number that fits in 32 bits: decimal, or 0x with at most 8 hex digits */
@@ -1748,7 +1765,11 @@ void shell_execute(char *input_buffer)
         char *subcmd = input_buffer + 4;
         while (*subcmd == ' ') subcmd++;
 
-        if (strncmp(subcmd, "set", 3) == 0)
+        if (shell_gpio_refused(subcmd))
+        {
+            console_puts("GPIO pin refused: 24-30 are the SPI flash, pins above 30 do not exist\r\n");
+        }
+        else if (strncmp(subcmd, "set", 3) == 0)
         {
             char *args = subcmd + 3;
             while (*args == ' ') args++;

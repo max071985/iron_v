@@ -6,7 +6,7 @@
 #include "shell.h"
 #include "console.h"
 
-#define SECTORS         2U
+#define SECTORS         NVS_SECTOR_COUNT
 #define HDR_BYTES       20U
 
 static uint8_t s_image[SECTORS][NVS_FLASH_SECTOR_SIZE];
@@ -63,6 +63,15 @@ static void old_entry(uint32_t index, const char *key, nvs_type_t type, const vo
     memcpy(nvs_mock_sector(0U) + HDR_BYTES + index * sizeof(ent), &ent, sizeof(ent));
 }
 
+/* Main loop passes with nothing pending: enough to erase every older copy */
+static void settle(void)
+{
+    for (uint32_t i = 0U; i < 2U * SECTORS; i++)
+    {
+        nvs_tick(1000000000ULL + i);
+    }
+}
+
 /* A board in the field: the single sector as older firmware left it */
 static void old_board(uint32_t seq)
 {
@@ -90,6 +99,11 @@ static uint32_t u32_of(const char *key)
     uint32_t v = 0xDEADU;
     (void)nvs_get_u32(key, &v);
     return v;
+}
+
+static bool gate_busy(void)
+{
+    return true;
 }
 
 static uint32_t erases(void)
@@ -228,7 +242,8 @@ static void regress_nvs_power_cuts(void)
         nvs_mock_reboot();
         uint32_t v;
         bool empty = nvs_get_u32("light", &v) == NVS_ERR_NOT_FOUND;
-        torn = torn || !(empty || (!done && is_old_state()));
+        settle();
+        torn = torn || !(empty ? !flash_contains("goodpass1") : (!done && is_old_state()));
     }
     REGRESS_ASSERT(done && !torn && !flash_contains("goodpass1"), "nvs_erase_all is atomic and leaves no copy");
 }
@@ -297,11 +312,126 @@ static void regress_nvs_erase_key_scrubs(void)
     nvs_mock_reboot();
     REGRESS_ASSERT(flash_contains("goodpass1"), "Password is stored before the deletion");
     REGRESS_ASSERT(nvs_erase_key("wifi_pass") == NVS_OK && nvs_commit() == NVS_OK, "Key deleted");
-    REGRESS_ASSERT(!flash_contains("goodpass1"), "Deleted password is gone from both sectors");
+    settle();
+    REGRESS_ASSERT(!flash_contains("goodpass1"), "Deleted password is gone from every sector");
     nvs_mock_reboot();
     char val[NVS_VAL_MAX_LEN];
     REGRESS_ASSERT(nvs_get_str("wifi_ssid", val, sizeof(val)) == NVS_OK && strcmp(val, "HomeNet") == 0,
                    "Other keys survive the deletion");
+}
+
+/* A copy with the password in every sector */
+static void fill_rotation(void)
+{
+    old_board(9U);
+    for (uint32_t i = 0U; i < SECTORS + 3U; i++)
+    {
+        (void)nvs_set_u32("light", i);
+        (void)nvs_commit();
+    }
+}
+
+static uint32_t copies_of(const char *text)
+{
+    size_t len = strlen(text);
+    uint32_t copies = 0U;
+    for (uint32_t s = 0U; s < SECTORS; s++)
+    {
+        for (size_t i = 0U; i + len <= NVS_FLASH_SECTOR_SIZE; i++)
+        {
+            if (memcmp(nvs_mock_sector(s) + i, text, len) == 0)
+            {
+                copies++;
+                break;
+            }
+        }
+    }
+    return copies;
+}
+
+static void regress_nvs_rotation(void)
+{
+    fill_rotation();
+    REGRESS_ASSERT(erases() == SECTORS + 3U && copies_of("goodpass1") == SECTORS, "commits rotate over every sector");
+    nvs_mock_reboot();
+    REGRESS_ASSERT(u32_of("light") == SECTORS + 2U && str_is("wifi_pass", "goodpass1"), "the newest copy wins");
+
+    old_board(0xFFFFFFF0U);
+    bool lost = false;
+    for (uint32_t i = 0U; i < 2U * SECTORS; i++)
+    {
+        (void)nvs_set_u32("light", 100U + i);
+        (void)nvs_commit();
+        nvs_mock_reboot();
+        lost = lost || u32_of("light") != 100U + i;
+    }
+    REGRESS_ASSERT(!lost, "the newest of 32 copies wins across sequence wrap-around");
+
+    /* A sector that cannot be read may hold the newest copy */
+    fill_rotation();
+    image_save();
+    nvs_mock_fail(NVS_MOCK_READ, SECTORS / 2U);
+    REGRESS_ASSERT(nvs_init() == NVS_ERR_FLASH_IO, "read failure in a later sector reported");
+    nvs_mock_clear_faults();
+    change_all();
+    REGRESS_ASSERT(nvs_commit() == NVS_ERR_FLASH_IO && erases() == 0U, "no write after a partial load");
+}
+
+static void regress_nvs_scrub(void)
+{
+    old_board(9U);
+    (void)nvs_erase_key("wifi_pass");
+    (void)nvs_commit();
+    settle();
+    REGRESS_ASSERT(erases() == 2U && !flash_contains("goodpass1"), "only used sectors are erased");
+
+    fill_rotation();
+    REGRESS_ASSERT(nvs_erase_key("wifi_pass") == NVS_OK && nvs_commit() == NVS_OK && erases() == SECTORS + 4U,
+                   "the commit itself erases one sector");
+    nvs_set_commit_gate(gate_busy);
+    settle();
+    REGRESS_ASSERT(erases() == SECTORS + 4U, "no erase while the gate is busy");
+    nvs_set_commit_gate(NULL);
+    bool bursts = false;
+    for (uint32_t i = 0U; i < 2U * SECTORS; i++)
+    {
+        uint32_t before = erases();
+        nvs_tick(2000000000ULL + i);
+        bursts = bursts || erases() > before + 1U;
+    }
+    REGRESS_ASSERT(!bursts && erases() == 2U * SECTORS + 3U && !flash_contains("goodpass1"),
+                   "one erase per tick until no copy is left");
+    settle();
+    REGRESS_ASSERT(erases() == 2U * SECTORS + 3U, "the erasing ends");
+
+    /* Power lost after any number of those erases, the last one torn: the next boot finishes */
+    fill_rotation();
+    (void)nvs_erase_key("wifi_pass");
+    (void)nvs_commit();
+    image_save();
+    bool left = false;
+    for (uint32_t cut = 0U; cut < SECTORS; cut++)
+    {
+        image_load();
+        nvs_mock_power_cut(cut);
+        settle();
+        nvs_mock_reboot();
+        settle();
+        left = left || flash_contains("goodpass1") || !str_is("wifi_ssid", "HomeNet");
+    }
+    REGRESS_ASSERT(!left, "an interrupted erasing resumes at boot");
+
+    /* A sector that fails to erase does not stop the others, and is tried again */
+    image_load();
+    nvs_mock_fail(NVS_MOCK_ERASE, 3U);
+    settle();
+    nvs_mock_clear_faults();
+    REGRESS_ASSERT(copies_of("goodpass1") == SECTORS - 4U, "erasing fails after three sectors");
+    for (uint32_t i = 0U; i < 2U * SECTORS; i++)
+    {
+        nvs_tick(1000000000ULL + NVS_RETRY_MIN_US + 2U * SECTORS + i);
+    }
+    REGRESS_ASSERT(!flash_contains("goodpass1"), "the failed pass is repeated");
 }
 
 static void regress_ota_write_errors(void)
@@ -418,6 +548,8 @@ void regress_storage(void)
     regress_nvs_io_errors();
     regress_nvs_erase_key_scrubs();
     regress_nvs_secret_masked();
+    regress_nvs_rotation();
+    regress_nvs_scrub();
     regress_ota_write_errors();
     regress_ota_rollback();
 

@@ -206,6 +206,11 @@ On a provisioned board, hold the BOOT button (long press) to open it again.
   (or is absent). A name your router gives the board, such as `iron-v.lan`, is refused (`forbidden_host`).
 - A request must be complete within 10 seconds, and a POST body is at most 255 bytes (413).
 
+### 6. Settings in flash
+Settings are kept at `0x790000` and survive `make flash` upgrades. A downgrade is not supported in full: older
+firmware may find no settings or old ones, so Wi-Fi may have to be set up again, and a later upgrade can bring back
+the settings saved before the downgrade. `make erase_flash` removes everything.
+
 ---
 
 ## Credits & Attribution

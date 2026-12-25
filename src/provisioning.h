@@ -216,6 +216,8 @@ const char           *provisioning_auth_mode_to_str(uint8_t auth_mode);
 void provisioning_print_status(void);
 void provisioning_print_scan(void);
 
+bool provisioning_request_from_setup_ap(void);
+
 /* Embedded HTTP Route Handlers */
 void provisioning_http_handler_setup(const char *query_params, char *response_body, size_t max_len);
 void provisioning_http_handler_scan(const char *query_params, char *response_body, size_t max_len);

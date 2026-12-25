@@ -315,6 +315,21 @@ static bool http_host_is_own(const char *host, size_t len)
     return ncfg.ip != 0U && http_host_is(host, len, ip);
 }
 
+static bool http_is_page(const char *path)
+{
+    return strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0 || strcmp(path, "/setup") == 0;
+}
+
+/* The captive DNS answers every name, so a browser on the setup network can show a page under any
+ * of them. Its /api/ calls would then be refused (forbidden_host): send it to the board's address */
+static bool http_page_needs_portal_address(const char *req, size_t req_len, const char *path)
+{
+    const char *host = NULL;
+    size_t host_len = 0U;
+    return http_is_page(path) && http_header_find(req, req_len, HTTP_HOST_HEADER, &host, &host_len) > 0U &&
+           !http_host_is_own(host, host_len) && provisioning_request_from_setup_ap();
+}
+
 /* NULL when the request may be served, else the error code for the 403 reply.
  * A request without Host (old non-browser clients) or without Origin is accepted. */
 static const char *http_origin_check(const char *req, size_t req_len, http_method_t method,
@@ -646,6 +661,13 @@ static http_status_t http_serve_request(const char *raw_request, size_t req_len,
         s_http_telemetry.responses_err++;
         ret_status = HTTP_ERR_BUFFER_TOO_SMALL;
     }
+    else if (route != NULL && method != HTTP_METHOD_POST &&
+             http_page_needs_portal_address(raw_request, req_len, path_buf))
+    {
+        status_line = HTTP_STATUS_LINE_302;
+        captive_redirect = true;
+        content_type = HTTP_MIME_TEXT;
+    }
     else if (route != NULL)
     {
         /* Matched route and method -> execute handler */
@@ -680,8 +702,7 @@ static http_status_t http_serve_request(const char *raw_request, size_t req_len,
             content_type = HTTP_MIME_TEXT;
             body_buf[0] = '\0';
         }
-        else if (strcmp(path_buf, "/") == 0 || strcmp(path_buf, "/index.html") == 0 ||
-                 strcmp(path_buf, "/setup") == 0)
+        else if (http_is_page(path_buf))
         {
             content_type = HTTP_MIME_HTML;
         }

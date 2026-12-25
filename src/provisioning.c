@@ -1592,9 +1592,10 @@ void provisioning_http_handler_rescan(const char *query_params, char *response_b
     provisioning_http_handler_scan(query_params, response_body, max_len);
 }
 
-/* New credentials are taken from the setup network only: the SoftAP is up, carries the IP stack
- * (replies cannot reach a LAN client) and the request comes from its subnet */
-static bool prov_request_from_setup_ap(void)
+/* The running request is from the setup network: the SoftAP is up, carries the IP stack
+ * (replies cannot reach a LAN client) and the peer is in its subnet. New credentials are taken
+ * from there only */
+bool provisioning_request_from_setup_ap(void)
 {
     if (!wifi_is_ap_active() || wifi_get_ip_tx_if() != WIFI_TX_IF_AP)
     {
@@ -1616,7 +1617,7 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
     memset(ssid, 0, sizeof(ssid));
     memset(pass, 0, sizeof(pass));
 
-    if (!prov_request_from_setup_ap())
+    if (!provisioning_request_from_setup_ap())
     {
         http_response_set_status(HTTP_STATUS_403_FORBIDDEN);
         response_body[0] = '\0';

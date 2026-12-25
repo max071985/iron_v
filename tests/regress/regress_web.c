@@ -878,6 +878,32 @@ static void regress_web_ssid_hex(void)
     rw_fresh();
 }
 
+/* On the setup network a page asked for under another name moves to the board's address */
+static void regress_web_portal_host(void)
+{
+    net_config_t saved;
+    net_get_config(&saved);
+    rw_fresh();
+    (void)wifi_start_ap("IronV-AP", NULL, 1U);
+    (void)net_set_ip(NET_DEFAULT_IP, NET_DEFAULT_NETMASK, NET_DEFAULT_GATEWAY);
+
+    REGRESS_ASSERT(rw_status("GET /setup HTTP/1.1\r\nHost: example.com\r\n\r\n", "302") &&
+                   strstr(s_resp, "Location: http://192.168.1.1/setup\r\n") != NULL, "foreign Host: redirected");
+    REGRESS_ASSERT(rw_status("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", "302") &&
+                   strstr(s_resp, "Content-Encoding") == NULL, "the page at / too");
+    REGRESS_ASSERT(rw_status("GET /setup HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n", "200") &&
+                   rw_status("GET /setup HTTP/1.1\r\nHost: iron-v.local\r\n\r\n", "200") &&
+                   rw_status("GET /setup HTTP/1.1\r\n\r\n", "200"), "own address, own name, no Host: served");
+    REGRESS_ASSERT(rw_status("GET /api/v1/device HTTP/1.1\r\nHost: example.com\r\n\r\n", "403"),
+                   "the API still refuses the name");
+    REGRESS_ASSERT(rw_status("GET /hotspot-detect.html HTTP/1.1\r\nHost: captive.apple.com\r\n\r\n", "302"),
+                   "probes as before");
+    (void)wifi_stop_ap();
+    REGRESS_ASSERT(rw_status("GET /setup HTTP/1.1\r\nHost: iron-v.lan\r\n\r\n", "200"),
+                   "no setup network: a router's name for the board still gets the page");
+    (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
@@ -899,4 +925,5 @@ void regress_web(void)
     regress_web_button();
     regress_web_shell();
     regress_web_ssid_hex();
+    regress_web_portal_host();
 }

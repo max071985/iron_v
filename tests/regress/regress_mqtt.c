@@ -202,11 +202,27 @@ static void regress_mqtt_puback_retry(void)
     REGRESS_ASSERT(acked_in_order(0U, 1U, last), "every PUBACK goes out once there is room");
 }
 
+static void regress_mqtt_offline_or_will(void)
+{
+    REGRESS_ASSERT(go_online(), "session up");
+    set_enabled(false);
+    advance(1000U);
+    drain();
+    REGRESS_ASSERT(s_fin && !s_rst, "offline sent: DISCONNECT and FIN");
+
+    REGRESS_ASSERT(go_online(), "session up again");
+    (void)fill_send_buffer();
+    set_enabled(false);
+    advance(1000U);
+    REGRESS_ASSERT(s_rst && !s_fin, "offline not sent: abort, so that the broker publishes the Will");
+}
+
 void regress_mqtt(void)
 {
     printf("  [TEST] regressions: mqtt...\n");
     regress_mqtt_oversized();
     regress_mqtt_puback_retry();
+    regress_mqtt_offline_or_will();
 
     set_enabled(false);
     advance(1000U);

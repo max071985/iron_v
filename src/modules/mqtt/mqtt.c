@@ -545,9 +545,10 @@ static void mqtt_fail(mqtt_error_t err)
 /* Polite end: "offline" (retained) since DISCONNECT suppresses the Will, then DISCONNECT and FIN */
 static void mqtt_disconnect_gracefully(void)
 {
-    if (s_st.state == MQTT_ST_ONLINE && mqtt_pcb_owned())
+    /* Without "offline" in the send buffer no DISCONNECT: the abort leaves it to the Will */
+    if (s_st.state == MQTT_ST_ONLINE && mqtt_pcb_owned() &&
+        mqtt_publish(s_topic_avail, MQTT_PAYLOAD_OFFLINE, strlen(MQTT_PAYLOAD_OFFLINE), true))
     {
-        (void)mqtt_publish(s_topic_avail, MQTT_PAYLOAD_OFFLINE, strlen(MQTT_PAYLOAD_OFFLINE), true);
         size_t n = mqtt_encode_simple(s_tx, sizeof(s_tx), MQTT_PKT_DISCONNECT);
         (void)mqtt_send(s_tx, n);
         tcp_set_recv_cb(s_pcb, NULL);

@@ -1061,6 +1061,50 @@ static void rn_dhcp_client(void)
     (void)dhcp_client_init();
 }
 
+static uint8_t s_rn_dhcp_type;   /* the server's last answer, 0: none */
+static uint32_t s_rn_dhcp_ip;     /* and the address in it */
+
+static bool rn_dhcp_hook(const uint8_t *frame, uint16_t len)
+{
+    const dhcp_packet_t *p = (const dhcp_packet_t *)(frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + UDP_HDR_LEN);
+    s_rn_dhcp_type = p->options[2];
+    s_rn_dhcp_ip = NET_NTOHL(p->yiaddr);
+    return rn_count_hook(frame, len);
+}
+
+/* Message from the station with MAC 02:..:n; ip (option 50) and server: 0 leaves the option out */
+static uint8_t rn_dhcp_msg(uint8_t n, uint8_t type, uint32_t ip, uint32_t server, uint32_t ciaddr)
+{
+    dhcp_packet_t p;
+    memset(&p, 0, sizeof(p));
+    p.op = DHCP_OP_BOOTREQUEST;
+    p.htype = DHCP_HTYPE_ETHERNET;
+    p.hlen = DHCP_HLEN_ETHERNET;
+    p.ciaddr = NET_HTONL(ciaddr);
+    p.magic_cookie = NET_HTONL(DHCP_MAGIC_COOKIE);
+    p.chaddr[0] = 2U;
+    p.chaddr[5] = n;
+    uint8_t *o = p.options;
+    *o++ = DHCP_OPT_MSG_TYPE; *o++ = 1U; *o++ = type;
+    const uint32_t ip_be = NET_HTONL(ip);
+    const uint32_t server_be = NET_HTONL(server);
+    if (ip != 0U)
+    {
+        *o++ = DHCP_OPT_REQUESTED_IP; *o++ = 4U; memcpy(o, &ip_be, 4U); o += 4;
+    }
+    if (server != 0U)
+    {
+        *o++ = DHCP_OPT_SERVER_ID; *o++ = 4U; memcpy(o, &server_be, 4U); o += 4;
+    }
+    *o = DHCP_OPT_END;
+    memset(s_rn_frame, 0, sizeof(s_rn_frame));
+    memcpy(((ethernet_header_t *)s_rn_frame)->src_mac, p.chaddr, ETH_ADDR_LEN);
+    s_rn_dhcp_type = 0U;
+    s_rn_dhcp_ip = 0U;
+    (void)dhcp_process_packet(s_rn_frame, (const uint8_t *)&p, (uint16_t)sizeof(p));
+    return s_rn_dhcp_type;
+}
+
 /* DISCOVER or REQUEST from client n to the SoftAP server; returns true if it answered */
 static bool rn_dhcp_ask(uint8_t n, uint8_t type)
 {
@@ -1074,6 +1118,7 @@ static bool rn_dhcp_ask(uint8_t n, uint8_t type)
     p.chaddr[5] = n;
     p.options[0] = DHCP_OPT_MSG_TYPE; p.options[1] = 1U; p.options[2] = type;
     p.options[3] = DHCP_OPT_END;
+    memcpy(((ethernet_header_t *)s_rn_frame)->src_mac, p.chaddr, ETH_ADDR_LEN);
     s_rn_sent = 0U;
     (void)dhcp_process_packet(s_rn_frame, (const uint8_t *)&p, (uint16_t)sizeof(p));
     return s_rn_sent != 0U;
@@ -1099,8 +1144,7 @@ static void rn_dhcp_server(void)
         (void)rn_dhcp_ask(n, DHCP_MSG_REQUEST);
         rn_dhcp_wait(10U);
     }
-    REGRESS_ASSERT(!rn_dhcp_ask(9U, DHCP_MSG_DISCOVER) && !rn_dhcp_ask(9U, DHCP_MSG_REQUEST),
-                   "pool full of running leases: a fifth client gets no answer");
+    REGRESS_ASSERT(!rn_dhcp_ask(9U, DHCP_MSG_DISCOVER), "pool full of running leases: a fifth client gets no offer");
     REGRESS_ASSERT(dhcp_get_lease(0)->mac[5] == 1U, "the first client keeps its address");
 
     rn_dhcp_wait(DHCP_DEFAULT_LEASE_TIME_SEC - 35U);   /* only the first lease has run out */
@@ -1115,9 +1159,74 @@ static void rn_dhcp_server(void)
     {
         (void)rn_dhcp_ask(n, DHCP_MSG_DISCOVER);
     }
-    REGRESS_ASSERT(!rn_dhcp_ask(9U, DHCP_MSG_DISCOVER), "offered addresses are held");
     rn_dhcp_wait(DHCP_OFFER_HOLD_SEC);
-    REGRESS_ASSERT(rn_dhcp_ask(9U, DHCP_MSG_DISCOVER), "and freed when never requested");
+    REGRESS_ASSERT(rn_dhcp_ask(9U, DHCP_MSG_DISCOVER), "offers never requested are freed");
+
+    /* A stranger's REQUEST takes no address, whatever it names */
+    const uint32_t base = DHCP_DEFAULT_BASE_IP;
+    wifi_host_set_tx_hook(rn_dhcp_hook);
+    (void)dhcp_init();
+    for (uint8_t n = 1U; n <= 8U; n++)
+    {
+        REGRESS_ASSERT(rn_dhcp_msg(n, DHCP_MSG_REQUEST, 0U, 0U, 0U) == DHCP_MSG_NAK &&
+                       rn_dhcp_msg(n, DHCP_MSG_REQUEST, base, DHCP_DEFAULT_GATEWAY, 0U) == DHCP_MSG_NAK,
+                       "REQUEST without an offer refused");
+    }
+    (void)dhcp_get_telemetry(&dt);
+    REGRESS_ASSERT(dt.active_leases == 0U && !dhcp_get_lease(0)->active, "and no lease taken");
+
+    /* DISCOVERs with changing MACs: a real phone still gets an address, and the offer it lost is refused */
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_DISCOVER, 0U, 0U, 0U) == DHCP_MSG_OFFER, "offer");
+    const uint32_t lost = s_rn_dhcp_ip;
+    for (uint8_t n = 20U; n < 60U; n++)
+    {
+        rn_dhcp_wait(1U);
+        (void)rn_dhcp_msg(n, DHCP_MSG_DISCOVER, 0U, 0U, 0U);
+    }
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_REQUEST, lost, DHCP_DEFAULT_GATEWAY, 0U) == DHCP_MSG_NAK,
+                   "an offer given to somebody else is not acknowledged");
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_DISCOVER, 0U, 0U, 0U) == DHCP_MSG_OFFER, "offer during the flood");
+    const uint32_t ip = s_rn_dhcp_ip;
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_REQUEST, ip, DHCP_DEFAULT_GATEWAY, 0U) == DHCP_MSG_ACK && s_rn_dhcp_ip == ip,
+                   "and the lease");
+    for (uint8_t n = 60U; n < 100U; n++)
+    {
+        (void)rn_dhcp_msg(n, DHCP_MSG_DISCOVER, 0U, 0U, 0U);
+        REGRESS_ASSERT(s_rn_dhcp_ip != ip, "an acknowledged address is never offered to others");
+    }
+
+    /* Back with a remembered address */
+    (void)dhcp_init();
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_REQUEST, base + 2U, 0U, 0U) == DHCP_MSG_ACK && s_rn_dhcp_ip == base + 2U,
+                   "remembered address still free: ACK");
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_REQUEST, 0U, 0U, base + 2U) == DHCP_MSG_ACK && s_rn_dhcp_ip == base + 2U,
+                   "renewed through ciaddr");
+    REGRESS_ASSERT(rn_dhcp_msg(2U, DHCP_MSG_REQUEST, base + 2U, 0U, 0U) == DHCP_MSG_NAK, "somebody else's address: NAK");
+    REGRESS_ASSERT(rn_dhcp_msg(2U, DHCP_MSG_REQUEST, NET_IP4_ADDR(10, 0, 0, 7), 0U, 0U) == DHCP_MSG_NAK &&
+                   rn_dhcp_msg(2U, DHCP_MSG_REQUEST, base + DHCP_MAX_LEASES, 0U, 0U) == DHCP_MSG_NAK,
+                   "address outside the pool: NAK");
+    REGRESS_ASSERT(rn_dhcp_msg(2U, DHCP_MSG_DISCOVER, 0U, 0U, 0U) == DHCP_MSG_OFFER && s_rn_dhcp_ip != base + 2U,
+                   "then another address is offered");
+    const uint8_t left[ETH_ADDR_LEN] = { 2U, 0U, 0U, 0U, 0U, 1U };
+    dhcp_release_lease(left);
+    REGRESS_ASSERT(rn_dhcp_msg(3U, DHCP_MSG_REQUEST, base + 2U, 0U, 0U) == DHCP_MSG_ACK, "free again once the station left");
+
+    /* The client address must be the station's own */
+    (void)dhcp_init();
+    dhcp_packet_t p;
+    memset(&p, 0, sizeof(p));
+    p.op = DHCP_OP_BOOTREQUEST;
+    p.htype = DHCP_HTYPE_ETHERNET;
+    p.hlen = DHCP_HLEN_ETHERNET;
+    p.magic_cookie = NET_HTONL(DHCP_MAGIC_COOKIE);
+    p.chaddr[5] = 77U;
+    p.options[0] = DHCP_OPT_MSG_TYPE; p.options[1] = 1U; p.options[2] = DHCP_MSG_DISCOVER;
+    (void)dhcp_process_packet(s_rn_frame, (const uint8_t *)&p, (uint16_t)sizeof(p));
+    REGRESS_ASSERT(!dhcp_get_lease(0)->active, "a made-up client address gets nothing");
+
+    REGRESS_ASSERT(rn_dhcp_msg(4U, DHCP_MSG_DISCOVER, 0U, 0U, 0U) == DHCP_MSG_OFFER &&
+                   rn_dhcp_msg(4U, DHCP_MSG_REQUEST, base, NET_IP4_ADDR(192, 168, 1, 254), 0U) == 0U,
+                   "REQUEST meant for another server not answered");
 
     (void)dhcp_init();
     wifi_host_set_tx_hook(NULL);

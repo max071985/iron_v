@@ -79,6 +79,7 @@ static uint32_t          s_flash_crc = 0U;
 static nvs_commit_gate_t s_commit_gate = NULL;
 static uint32_t          s_live_sector = NVS_NO_SECTOR;
 static bool              s_read_failed = false;     /* a sector could not be read: no writes */
+static bool              s_flash_unsure = false;    /* a commit failed: flash may differ from s_flash_crc */
 /* Older copies hold deleted values. The live header says so (s_live_scrub), which lets a boot finish
  * the job; nvs_tick() looks at one sector per call. */
 static bool              s_scrub_pending = false;
@@ -360,12 +361,17 @@ static nvs_status_t flush_cache_to_flash(void)
     }
     if (res != NVS_OK)
     {
+        /* A copy reported as failed must not win at the next boot; clearing its magic needs no erase */
+        uint32_t cleared = 0U;
+        (void)flash_write(sector_offset(target), &cleared, sizeof(cleared));
+        s_flash_unsure = true;
         return commit_failed();
     }
 
     s_live_sector = target;
     s_sector_seq = hdr.seq;
     s_flash_crc = image_crc;
+    s_flash_unsure = false;
     s_live_scrub = s_scrub_pending;
     s_scrub_next = 0U;
     s_scrub_failed = false;
@@ -405,7 +411,7 @@ nvs_status_t nvs_commit(void)
     {
         return NVS_OK;
     }
-    if ((!s_scrub_pending || s_live_scrub) && cache_image_crc() == s_flash_crc)
+    if (!s_flash_unsure && (!s_scrub_pending || s_live_scrub) && cache_image_crc() == s_flash_crc)
     {
         s_dirty = false;
         s_dirty_seen = false;
@@ -626,6 +632,7 @@ nvs_status_t nvs_init(void)
     s_dirty = false;
     s_dirty_seen = false;
     s_read_failed = false;
+    s_flash_unsure = false;
     s_scrub_pending = false;
     s_live_scrub = false;
     s_scrub_next = 0U;

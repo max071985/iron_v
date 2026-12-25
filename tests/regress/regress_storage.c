@@ -434,6 +434,29 @@ static void regress_nvs_scrub(void)
     REGRESS_ASSERT(!flash_contains("goodpass1"), "the failed pass is repeated");
 }
 
+/* A commit reported as failed must not come back */
+static void regress_nvs_failed_commit(void)
+{
+    old_board(9U);
+    change_all();
+    nvs_mock_fail(NVS_MOCK_READ, 0U);                /* only the read-back fails */
+    (void)nvs_commit();
+    nvs_mock_reboot();
+    REGRESS_ASSERT(is_old_state(), "no complete copy stays behind a failed commit");
+
+    /* The same, and the copy cannot be invalidated either; then the change is undone */
+    old_board(9U);
+    (void)nvs_set_u32("light", 8U);
+    nvs_mock_fail(NVS_MOCK_READ, 0U);
+    nvs_mock_fail(NVS_MOCK_WRITE, 2U);
+    REGRESS_ASSERT(nvs_commit() == NVS_ERR_FLASH_IO, "commit failed");
+    nvs_mock_clear_faults();
+    (void)nvs_set_u32("light", 7U);
+    REGRESS_ASSERT(nvs_commit() == NVS_OK, "written although it equals the last good copy");
+    nvs_mock_reboot();
+    REGRESS_ASSERT(u32_of("light") == 7U, "the undone value stays undone");
+}
+
 static void regress_ota_write_errors(void)
 {
     for (uint32_t i = 0U; i < 2U; i++)
@@ -550,6 +573,7 @@ void regress_storage(void)
     regress_nvs_secret_masked();
     regress_nvs_rotation();
     regress_nvs_scrub();
+    regress_nvs_failed_commit();
     regress_ota_write_errors();
     regress_ota_rollback();
 

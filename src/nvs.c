@@ -40,9 +40,25 @@ typedef struct __attribute__((packed, aligned(4))) {
     uint32_t magic;             /* NVS_SECTOR_MAGIC (0x4E565331) */
     uint32_t seq;               /* Monotonic write sequence counter */
     uint32_t entry_count;       /* Total active valid entries */
-    uint32_t reserved;          /* Alignment pad */
+    uint32_t commit;            /* CRC over the entry CRCs; 0 in sectors written by older firmware */
     uint32_t crc32;             /* Header integrity CRC32 */
 } nvs_sector_hdr_t;
+
+/* The store lives in one of two sectors. A commit rewrites the other one and writes its header
+ * last, so the live copy stays intact until the new one has been read back. */
+#define NVS_SECTOR_COUNT        (2U)
+#define NVS_NO_SECTOR           (NVS_SECTOR_COUNT)
+#define NVS_COMMIT_LEGACY       (0U)
+#define NVS_READ_ATTEMPTS       (3U)
+
+/* What one sector holds, as found at load */
+typedef struct {
+    bool     present;           /* header verified */
+    bool     complete;          /* every entry verified too */
+    bool     legacy;            /* written without a commit field */
+    uint32_t seq;
+    uint32_t count;
+} nvs_sector_info_t;
 
 /* Static Subsystem State */
 static nvs_entry_t  s_nvs_cache[NVS_MAX_ENTRIES];
@@ -59,20 +75,71 @@ static bool              s_dirty_seen = false;      /* nvs_tick() has started th
 static uint64_t          s_dirty_since_us = 0U;
 static uint32_t          s_flash_crc = 0U;
 static nvs_commit_gate_t s_commit_gate = NULL;
+static uint32_t          s_live_sector = NVS_NO_SECTOR;
+static bool              s_read_failed = false;     /* a sector could not be read: no writes */
+static bool              s_scrub_pending = false;   /* erase the old copy after the next commit */
 static uint64_t          s_retry_delay_us = 0U;     /* non-zero after a failed commit */
 static uint64_t          s_retry_at_us = 0U;
 static bool              s_retry_armed = false;
 
 #if !defined(__riscv)
-/* Host Mock Sector Simulation */
-static uint8_t s_mock_nvs_flash[NVS_FLASH_SECTOR_SIZE];
+/* Host Mock of the two NVS sectors, with fault injection */
+#define MOCK_NO_FAULT           (UINT32_MAX)
+
+static uint8_t s_mock_nvs_flash[NVS_SECTOR_COUNT][NVS_FLASH_SECTOR_SIZE];
 static bool s_mock_inited = false;
+static uint32_t s_mock_power_budget = MOCK_NO_FAULT;    /* erases + bytes written until the power fails */
+static bool s_mock_power_lost = false;
+static uint32_t s_mock_fail_after[NVS_MOCK_OP_COUNT];
+
+static void mock_clear_faults(void)
+{
+    s_mock_power_budget = MOCK_NO_FAULT;
+    s_mock_power_lost = false;
+    for (uint32_t i = 0U; i < NVS_MOCK_OP_COUNT; i++)
+    {
+        s_mock_fail_after[i] = MOCK_NO_FAULT;
+    }
+}
+
+/* true if this operation is to fail */
+static bool mock_fault(nvs_mock_op_t op)
+{
+    if (s_mock_fail_after[op] == MOCK_NO_FAULT)
+    {
+        return false;
+    }
+    if (s_mock_fail_after[op] == 0U)
+    {
+        return true;
+    }
+    s_mock_fail_after[op]--;
+    return false;
+}
+
+/* Spends one unit of the power budget; false once the power is gone */
+static bool mock_power_step(void)
+{
+    if (s_mock_power_budget != MOCK_NO_FAULT)
+    {
+        if (s_mock_power_budget == 0U)
+        {
+            s_mock_power_lost = true;
+        }
+        else
+        {
+            s_mock_power_budget--;
+        }
+    }
+    return !s_mock_power_lost;
+}
 
 static void mock_ensure_init(void)
 {
     if (!s_mock_inited)
     {
         memset(s_mock_nvs_flash, 0xFF, sizeof(s_mock_nvs_flash));
+        mock_clear_faults();
         s_mock_inited = true;
     }
 }
@@ -122,12 +189,13 @@ static IRAM_ATTR nvs_status_t flash_read(uint32_t offset, void *dest, size_t len
     return (flash_rom_read(offset, dest, len) == FLASH_ROM_OK) ? NVS_OK : NVS_ERR_FLASH_IO;
 #else
     mock_ensure_init();
-    uint32_t sec_offset = offset - NVS_FLASH_BASE_OFFSET;
-    if (sec_offset + len > NVS_FLASH_SECTOR_SIZE)
+    uint32_t sector = (offset - NVS_FLASH_BASE_OFFSET) / NVS_FLASH_SECTOR_SIZE;
+    uint32_t sec_offset = (offset - NVS_FLASH_BASE_OFFSET) % NVS_FLASH_SECTOR_SIZE;
+    if (sector >= NVS_SECTOR_COUNT || sec_offset + len > NVS_FLASH_SECTOR_SIZE || mock_fault(NVS_MOCK_READ))
     {
         return NVS_ERR_FLASH_IO;
     }
-    memcpy(dest, &s_mock_nvs_flash[sec_offset], len);
+    memcpy(dest, &s_mock_nvs_flash[sector][sec_offset], len);
     return NVS_OK;
 #endif
 }
@@ -145,15 +213,20 @@ static IRAM_ATTR nvs_status_t flash_write(uint32_t offset, const void *src, size
     return (flash_rom_write(offset, src, len) == FLASH_ROM_OK) ? NVS_OK : NVS_ERR_FLASH_IO;
 #else
     mock_ensure_init();
-    uint32_t sec_offset = offset - NVS_FLASH_BASE_OFFSET;
-    if (sec_offset + len > NVS_FLASH_SECTOR_SIZE)
+    uint32_t sector = (offset - NVS_FLASH_BASE_OFFSET) / NVS_FLASH_SECTOR_SIZE;
+    uint32_t sec_offset = (offset - NVS_FLASH_BASE_OFFSET) % NVS_FLASH_SECTOR_SIZE;
+    if (sector >= NVS_SECTOR_COUNT || sec_offset + len > NVS_FLASH_SECTOR_SIZE || mock_fault(NVS_MOCK_WRITE))
     {
         return NVS_ERR_FLASH_IO;
     }
     const uint8_t *in = (const uint8_t *)src;
     for (size_t i = 0U; i < len; i++)
     {
-        s_mock_nvs_flash[sec_offset + i] &= in[i];
+        if (!mock_power_step())
+        {
+            return NVS_ERR_FLASH_IO;
+        }
+        s_mock_nvs_flash[sector][sec_offset + i] &= in[i];
     }
     return NVS_OK;
 #endif
@@ -166,58 +239,138 @@ static IRAM_ATTR nvs_status_t flash_erase_sector(uint32_t offset)
 #if defined(__riscv)
     return (flash_rom_erase_sector(offset) == FLASH_ROM_OK) ? NVS_OK : NVS_ERR_FLASH_IO;
 #else
-    (void)offset;
     mock_ensure_init();
-    memset(s_mock_nvs_flash, 0xFF, NVS_FLASH_SECTOR_SIZE);
+    uint32_t sector = (offset - NVS_FLASH_BASE_OFFSET) / NVS_FLASH_SECTOR_SIZE;
+    if (sector >= NVS_SECTOR_COUNT || mock_fault(NVS_MOCK_ERASE) || s_mock_power_lost)
+    {
+        return NVS_ERR_FLASH_IO;
+    }
+    if (!mock_power_step())
+    {
+        memset(s_mock_nvs_flash[sector], 0xFF, NVS_FLASH_SECTOR_SIZE / 2U);   /* torn erase */
+        return NVS_ERR_FLASH_IO;
+    }
+    memset(s_mock_nvs_flash[sector], 0xFF, NVS_FLASH_SECTOR_SIZE);
     return NVS_OK;
 #endif
 }
 
 static uint32_t cache_image_crc(void);
 
-/* Commit Entire In-Memory State to Flash Sector */
+static uint32_t sector_offset(uint32_t sector)
+{
+    return NVS_FLASH_BASE_OFFSET + (sector * NVS_FLASH_SECTOR_SIZE);
+}
+
+static uint32_t entry_offset(uint32_t sector, uint32_t index)
+{
+    return sector_offset(sector) + sizeof(nvs_sector_hdr_t) + (index * sizeof(nvs_entry_t));
+}
+
+/* The commit field for the CRC of an entry image; NVS_COMMIT_LEGACY is reserved */
+static uint32_t commit_value(uint32_t image_crc)
+{
+    return (image_crc == NVS_COMMIT_LEGACY) ? 1U : image_crc;
+}
+
+/* Reads back what was just written, one entry at a time */
+static nvs_status_t verify_sector(uint32_t sector, const nvs_sector_hdr_t *hdr)
+{
+    nvs_sector_hdr_t hdr_back;
+    if (flash_read(sector_offset(sector), &hdr_back, sizeof(hdr_back)) != NVS_OK ||
+        memcmp(&hdr_back, hdr, sizeof(hdr_back)) != 0)
+    {
+        return NVS_ERR_FLASH_IO;
+    }
+    for (uint32_t i = 0U; i < s_active_entries_count; i++)
+    {
+        nvs_entry_t ent;
+        if (flash_read(entry_offset(sector, i), &ent, sizeof(ent)) != NVS_OK ||
+            memcmp(&ent, &s_nvs_cache[i], sizeof(ent)) != 0)
+        {
+            return NVS_ERR_FLASH_IO;
+        }
+    }
+    return NVS_OK;
+}
+
+/* The change stays pending; nvs_tick() retries after a growing delay */
+static nvs_status_t commit_failed(void)
+{
+    s_dirty = true;
+    s_retry_armed = false;
+    if (s_retry_delay_us == 0U)
+    {
+        s_retry_delay_us = NVS_RETRY_MIN_US;
+    }
+    else if (s_retry_delay_us < NVS_RETRY_MAX_US)
+    {
+        s_retry_delay_us *= 2U;
+        if (s_retry_delay_us > NVS_RETRY_MAX_US)
+        {
+            s_retry_delay_us = NVS_RETRY_MAX_US;
+        }
+    }
+    s_stats.commits_failed++;
+    return NVS_ERR_FLASH_IO;
+}
+
+/* Commit Entire In-Memory State to the sector that does not hold the live copy */
 static nvs_status_t flush_cache_to_flash(void)
 {
+    if (s_read_failed)
+    {
+        return commit_failed();   /* the unreadable sector may hold the newest copy */
+    }
+
+    uint32_t target = (s_live_sector == 0U) ? 1U : 0U;
+    uint32_t image_crc = cache_image_crc();
     nvs_sector_hdr_t hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = NVS_SECTOR_MAGIC;
     hdr.seq = s_sector_seq + 1U;
     hdr.entry_count = s_active_entries_count;
+    hdr.commit = commit_value(image_crc);
     hdr.crc32 = calc_crc32(&hdr, offsetof(nvs_sector_hdr_t, crc32));
 
-    /* Attempt physical erase & write; update shadow counters */
-    nvs_status_t res = flash_erase_sector(NVS_FLASH_BASE_OFFSET);
+    /* Entries first, header last: a sector with a header is completely written */
+    nvs_status_t res = flash_erase_sector(sector_offset(target));
+    if (res == NVS_OK && s_active_entries_count > 0U)
+    {
+        res = flash_write(entry_offset(target, 0U), s_nvs_cache,
+                          sizeof(nvs_entry_t) * s_active_entries_count);
+    }
     if (res == NVS_OK)
     {
-        res = flash_write(NVS_FLASH_BASE_OFFSET, &hdr, sizeof(hdr));
-        if (res == NVS_OK && s_active_entries_count > 0U)
-        {
-            res = flash_write(NVS_FLASH_BASE_OFFSET + sizeof(hdr),
-                              s_nvs_cache,
-                              sizeof(nvs_entry_t) * s_active_entries_count);
-        }
+        res = flash_write(sector_offset(target), &hdr, sizeof(hdr));
     }
-
+    if (res == NVS_OK)
+    {
+        res = verify_sector(target, &hdr);
+    }
     if (res != NVS_OK)
     {
-        s_flash_crc = 0U;   /* unknown sector: rewrite */
-        s_dirty = true;     /* nvs_tick() retries after a growing delay */
-        s_retry_armed = false;
-        s_retry_delay_us = (s_retry_delay_us == 0U) ? NVS_RETRY_MIN_US : s_retry_delay_us * 2U;
-        if (s_retry_delay_us > NVS_RETRY_MAX_US)
-        {
-            s_retry_delay_us = NVS_RETRY_MAX_US;
-        }
-        s_stats.commits_failed++;
-        return res;
+        return commit_failed();
     }
 
+    s_live_sector = target;
     s_sector_seq = hdr.seq;
-    s_flash_crc = cache_image_crc();
-    s_retry_delay_us = 0U;
+    s_flash_crc = image_crc;
+    s_stats.commits_count++;
+
+    if (s_scrub_pending)
+    {
+        if (flash_erase_sector(sector_offset(1U - target)) != NVS_OK)
+        {
+            return commit_failed();
+        }
+        s_scrub_pending = false;
+    }
+
     s_dirty = false;
     s_dirty_seen = false;
-    s_stats.commits_count++;
+    s_retry_delay_us = 0U;
+    s_retry_armed = false;
     return NVS_OK;
 }
 
@@ -247,10 +400,12 @@ nvs_status_t nvs_commit(void)
     {
         return NVS_OK;
     }
-    s_dirty = false;
-    s_dirty_seen = false;
-    if (cache_image_crc() == s_flash_crc)
+    if (!s_scrub_pending && cache_image_crc() == s_flash_crc)
     {
+        s_dirty = false;
+        s_dirty_seen = false;
+        s_retry_delay_us = 0U;
+        s_retry_armed = false;
         s_stats.commits_skipped++;
         return NVS_OK;
     }
@@ -327,67 +482,130 @@ static int find_key_index(const char *key)
     return -1;
 }
 
+static nvs_status_t read_retry(uint32_t offset, void *dest, size_t len)
+{
+    nvs_status_t res = NVS_ERR_FLASH_IO;
+    for (uint32_t i = 0U; i < NVS_READ_ATTEMPTS && res != NVS_OK; i++)
+    {
+        res = flash_read(offset, dest, len);
+    }
+    return res;
+}
+
+static bool entry_is_valid(const nvs_entry_t *ent)
+{
+    return ent->magic == NVS_MAGIC && ent->flags == NVS_FLAG_VALID &&
+           ent->crc32 == calc_crc32(ent, offsetof(nvs_entry_t, crc32));
+}
+
+/* Returns NVS_ERR_FLASH_IO if the sector could not be read (its contents are then unknown) */
+static nvs_status_t scan_sector(uint32_t sector, nvs_sector_info_t *info)
+{
+    memset(info, 0, sizeof(*info));
+
+    nvs_sector_hdr_t hdr;
+    if (read_retry(sector_offset(sector), &hdr, sizeof(hdr)) != NVS_OK)
+    {
+        return NVS_ERR_FLASH_IO;
+    }
+    if (hdr.magic != NVS_SECTOR_MAGIC || hdr.entry_count > NVS_MAX_ENTRIES ||
+        hdr.crc32 != calc_crc32(&hdr, offsetof(nvs_sector_hdr_t, crc32)))
+    {
+        return NVS_OK;
+    }
+    info->present = true;
+    info->legacy = (hdr.commit == NVS_COMMIT_LEGACY);
+    info->seq = hdr.seq;
+    info->count = hdr.entry_count;
+
+    uint32_t sums[NVS_MAX_ENTRIES + 1U];
+    bool all_valid = true;
+    sums[0] = hdr.entry_count;
+    for (uint32_t i = 0U; i < hdr.entry_count; i++)
+    {
+        nvs_entry_t ent;
+        if (read_retry(entry_offset(sector, i), &ent, sizeof(ent)) != NVS_OK)
+        {
+            return NVS_ERR_FLASH_IO;
+        }
+        all_valid = all_valid && entry_is_valid(&ent);
+        sums[i + 1U] = ent.crc32;
+    }
+    info->complete = all_valid &&
+                     (info->legacy ||
+                      hdr.commit == commit_value(calc_crc32(sums, sizeof(uint32_t) * (hdr.entry_count + 1U))));
+    return NVS_OK;
+}
+
+/* A complete copy beats a damaged one, then the newer sequence number (wrap-safe). Equal numbers
+ * arise only when older firmware rewrote the first sector: its copy is the later one. */
+static bool sector_preferred(const nvs_sector_info_t *a, const nvs_sector_info_t *b)
+{
+    if (!a->present || !b->present)
+    {
+        return a->present;
+    }
+    if (a->complete != b->complete)
+    {
+        return a->complete;
+    }
+    int32_t newer = (int32_t)(a->seq - b->seq);
+    return (newer != 0) ? (newer > 0) : a->legacy;
+}
+
 /* Public NVS Initialization */
 nvs_status_t nvs_init(void)
 {
-    /* A re-init (do-test) reloads from flash: write pending changes first */
-    if (s_nvs_initialized)
+    /* A re-init (do-test) reloads from flash: write pending changes first. If that fails, keep the
+     * RAM copy (unless the load itself had failed: then reading again is the way out). */
+    if (s_nvs_initialized && !s_read_failed)
     {
-        (void)nvs_commit();
+        nvs_status_t res = nvs_commit();
+        if (res != NVS_OK)
+        {
+            return res;
+        }
     }
     s_dirty = false;
     s_dirty_seen = false;
+    s_read_failed = false;
+    s_scrub_pending = false;
+    s_retry_delay_us = 0U;
+    s_retry_armed = false;
     memset(&s_stats, 0, sizeof(s_stats));
     memset(s_nvs_cache, 0, sizeof(s_nvs_cache));
     s_active_entries_count = 0U;
     s_sector_seq = 1U;
+    s_live_sector = NVS_NO_SECTOR;
 
-    nvs_sector_hdr_t hdr;
-    nvs_status_t res = flash_read(NVS_FLASH_BASE_OFFSET, &hdr, sizeof(hdr));
-    if (res == NVS_OK && hdr.magic == NVS_SECTOR_MAGIC)
+    /* Nothing is written here: a blank or damaged partition is replaced by the first real change */
+    nvs_sector_info_t info[NVS_SECTOR_COUNT];
+    for (uint32_t i = 0U; i < NVS_SECTOR_COUNT; i++)
     {
-        uint32_t exp_crc = calc_crc32(&hdr, offsetof(nvs_sector_hdr_t, crc32));
-        if (hdr.crc32 == exp_crc && hdr.entry_count <= NVS_MAX_ENTRIES)
+        if (scan_sector(i, &info[i]) != NVS_OK)
         {
-            s_sector_seq = hdr.seq;
-            s_flash_crc = cache_image_crc();
-            if (hdr.entry_count > 0U)
-            {
-                nvs_status_t rd_res = flash_read(NVS_FLASH_BASE_OFFSET + sizeof(hdr),
-                                                 s_nvs_cache,
-                                                 sizeof(nvs_entry_t) * hdr.entry_count);
-                if (rd_res == NVS_OK)
-                {
-                    /* Compact while loading: a corrupt entry neither hides nor displaces a valid one */
-                    uint32_t valid_loaded = 0U;
-                    for (uint32_t i = 0U; i < hdr.entry_count; i++)
-                    {
-                        uint32_t ent_crc = calc_crc32(&s_nvs_cache[i], offsetof(nvs_entry_t, crc32));
-                        if (s_nvs_cache[i].magic == NVS_MAGIC &&
-                            s_nvs_cache[i].flags == NVS_FLAG_VALID &&
-                            s_nvs_cache[i].crc32 == ent_crc)
-                        {
-                            s_nvs_cache[valid_loaded] = s_nvs_cache[i];
-                            valid_loaded++;
-                        }
-                    }
-                    memset(&s_nvs_cache[valid_loaded], 0,
-                           sizeof(nvs_entry_t) * (hdr.entry_count - valid_loaded));
-                    s_active_entries_count = valid_loaded;
-                    s_flash_crc = cache_image_crc();
-                }
-            }
-        }
-        else
-        {
-            /* Corrupt header: reformat */
-            flush_cache_to_flash();
+            s_read_failed = true;
         }
     }
-    else
+
+    uint32_t live = sector_preferred(&info[1], &info[0]) ? 1U : 0U;
+    if (info[live].present)
     {
-        /* Virgin flash: initialize clean sector */
-        flush_cache_to_flash();
+        s_live_sector = live;
+        s_sector_seq = info[live].seq;
+        for (uint32_t i = 0U; i < info[live].count; i++)
+        {
+            nvs_entry_t ent;
+            if (read_retry(entry_offset(live, i), &ent, sizeof(ent)) != NVS_OK)
+            {
+                s_read_failed = true;
+            }
+            else if (entry_is_valid(&ent))
+            {
+                s_nvs_cache[s_active_entries_count] = ent;
+                s_active_entries_count++;
+            }
+        }
     }
 
     s_nvs_initialized = true;
@@ -403,7 +621,7 @@ nvs_status_t nvs_init(void)
     s_dirty = false;
     s_flash_crc = cache_image_crc();
 
-    return NVS_OK;
+    return s_read_failed ? NVS_ERR_FLASH_IO : NVS_OK;
 }
 
 nvs_status_t nvs_set_blob(const char *key, const void *val, size_t len)
@@ -630,6 +848,7 @@ nvs_status_t nvs_snapshot_restore(const nvs_snapshot_t *snap, bool *out_rewritte
     memset(s_nvs_cache, 0, sizeof(s_nvs_cache));
     memcpy(s_nvs_cache, snap->entries, sizeof(nvs_entry_t) * snap->count);
     s_active_entries_count = snap->count;
+    s_dirty = true;
     if (out_rewritten != NULL)
     {
         *out_rewritten = true;
@@ -664,8 +883,14 @@ nvs_status_t nvs_erase_key(const char *key)
 
 nvs_status_t nvs_erase_all(void)
 {
+    if (s_read_failed)
+    {
+        return NVS_ERR_FLASH_IO;
+    }
     memset(s_nvs_cache, 0, sizeof(s_nvs_cache));
     s_active_entries_count = 0U;
+    s_dirty = true;
+    s_scrub_pending = true;   /* the previous copy still holds the old values, passwords included */
     return flush_cache_to_flash();
 }
 
@@ -692,7 +917,7 @@ void nvs_print_stats(void)
     nvs_get_stats(&st);
 
     console_puts("================ Non-Volatile Storage (NVS) Telemetry ================\r\n");
-    console_puts("  Partition Origin:   0x00790000 (Size: 448 KB, Sector: 4 KB)\r\n");
+    console_puts("  Partition Origin:   0x00790000 (2 x 4 KB sectors, alternating)\r\n");
     console_puts("  Active Keys:        ");
     put_dec(st.total_keys);
     console_puts(" / ");
@@ -718,6 +943,8 @@ void nvs_print_stats(void)
     put_dec(st.commits_skipped);
     console_puts(", Forced=");
     put_dec(st.commits_forced);
+    console_puts(", Failed=");
+    put_dec(st.commits_failed);
     console_puts(", Max hold=");
     put_dec(st.commit_max_hold_us / (uint32_t)US_PER_MS);
     console_puts(" ms, Pending=");
@@ -898,5 +1125,42 @@ void nvs_mock_reset(void)
     s_commit_gate = NULL;
     mock_ensure_init();
     nvs_init();
+}
+
+/* Power cycle: faults cleared, RAM state dropped, flash kept */
+void nvs_mock_reboot(void)
+{
+    mock_ensure_init();
+    mock_clear_faults();
+    s_nvs_initialized = false;
+    s_commit_gate = NULL;
+    nvs_init();
+}
+
+uint8_t *nvs_mock_sector(uint32_t index)
+{
+    mock_ensure_init();
+    return (index < NVS_SECTOR_COUNT) ? s_mock_nvs_flash[index] : NULL;
+}
+
+void nvs_mock_power_cut(uint32_t budget)
+{
+    mock_ensure_init();
+    s_mock_power_budget = budget;
+    s_mock_power_lost = false;
+}
+
+void nvs_mock_fail(nvs_mock_op_t op, uint32_t after)
+{
+    mock_ensure_init();
+    if (op < NVS_MOCK_OP_COUNT)
+    {
+        s_mock_fail_after[op] = after;
+    }
+}
+
+void nvs_mock_clear_faults(void)
+{
+    mock_clear_faults();
 }
 #endif

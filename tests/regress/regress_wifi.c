@@ -1,7 +1,226 @@
 /* Regression tests: wifi */
 #include "regress.h"
+#include "string.h"
+#include "wifi.h"
+#include "net.h"
+#include "wpa2_client.h"
+#include "wpa_driver.h"
+#include "wpa_ie.h"
+
+/* ------------------------------------------------------------------------- */
+/* A WPA2 access point for the supplicant                                     */
+/* ------------------------------------------------------------------------- */
+static const uint8_t s_ap[WPA2_MAC_ADDR_LEN] = {0x10, 0x02, 0x03, 0x04, 0x05, 0x06};
+static uint8_t s_pmk_ieee[WPA2_PMK_LEN];
+static uint8_t s_sta[WPA2_MAC_ADDR_LEN];
+static uint8_t s_ie[WPA_IE_MAX_LEN];
+static size_t  s_ie_len;
+static uint8_t s_replay;
+
+static uint16_t ap_frame(uint8_t *buf, uint16_t key_info, const uint8_t *nonce,
+                         const uint8_t *kd, uint16_t kd_len, const uint8_t *kck)
+{
+    memset(buf, 0, WPA2_EAPOL_KEY_FRAME_MIN_LEN);
+    eapol_1x_hdr_t *x = (eapol_1x_hdr_t *)buf;
+    eapol_key_header_t *k = (eapol_key_header_t *)(buf + sizeof(*x));
+    x->version = EAPOL_VERSION_2;
+    x->type = EAPOL_TYPE_KEY;
+    x->length = NET_HTONS((uint16_t)(sizeof(*k) + kd_len));
+    k->descriptor_type = EAPOL_DESC_TYPE_RSN;
+    k->key_info = NET_HTONS(key_info);
+    k->key_length = NET_HTONS((uint16_t)WPA2_TK_LEN);
+    k->replay_counter[WPA2_REPLAY_LEN - 1U] = ++s_replay;
+    if (nonce != NULL)
+    {
+        memcpy(k->key_nonce, nonce, WPA2_NONCE_LEN);
+    }
+    k->key_data_length = NET_HTONS(kd_len);
+    if (kd_len > 0U)
+    {
+        memcpy(buf + WPA2_EAPOL_KEY_FRAME_MIN_LEN, kd, kd_len);
+    }
+    uint16_t len = (uint16_t)(WPA2_EAPOL_KEY_FRAME_MIN_LEN + kd_len);
+    if (kck != NULL)
+    {
+        wpa2_crypto_compute_mic(kck, buf, len, k->key_mic);
+    }
+    return len;
+}
+
+static uint16_t ap_kd(uint8_t *out, const uint8_t *kek, bool with_ie, uint8_t gtk_byte, uint8_t idx)
+{
+    uint8_t plain[96];
+    size_t n = 0U;
+    if (with_ie)
+    {
+        memcpy(plain, s_ie, s_ie_len);
+        n = s_ie_len;
+    }
+    plain[n++] = WPA_KDE_TYPE;
+    plain[n++] = (uint8_t)(RSN_SELECTOR_LEN + WPA_KDE_GTK_INFO_LEN + WPA2_GTK_LEN);
+    plain[n++] = 0x00U; plain[n++] = 0x0FU; plain[n++] = 0xACU; plain[n++] = 0x01U;
+    plain[n++] = idx;
+    plain[n++] = 0x00U;
+    memset(&plain[n], gtk_byte, WPA2_GTK_LEN);
+    n += WPA2_GTK_LEN;
+    if ((n % WPA2_AES_KEYWRAP_BLOCK) != 0U)
+    {
+        plain[n++] = WPA_KDE_TYPE;
+        while ((n % WPA2_AES_KEYWRAP_BLOCK) != 0U)
+        {
+            plain[n++] = 0x00U;
+        }
+    }
+    uint16_t wl = 0U;
+    wpa2_crypto_aes_wrap(kek, plain, (uint16_t)n, out, &wl);
+    return wl;
+}
+
+static void sta_snonce(uint8_t *out)
+{
+    const uint8_t *f = g_wpa_drv_host.last_tx + sizeof(eapol_eth_hdr_t) + sizeof(eapol_1x_hdr_t);
+    memcpy(out, ((const eapol_key_header_t *)f)->key_nonce, WPA2_NONCE_LEN);
+}
+
+static void sta_tx_done(void)
+{
+    uint8_t m[256];
+    uint16_t n = (uint16_t)(g_wpa_drv_host.last_tx_len - sizeof(eapol_eth_hdr_t));
+    memcpy(m, g_wpa_drv_host.last_tx + sizeof(eapol_eth_hdr_t), n);
+    wpa2_client_eapol_txdone(m, n, false);
+}
+
+static wpa2_status_t ap_m1(const uint8_t *anonce)
+{
+    uint8_t f[256];
+    uint16_t n = ap_frame(f, WPA2_MSG1_KEY_INFO_NOMINAL, anonce, NULL, 0U, NULL);
+    return wpa2_client_rx_eapol(s_ap, f, n);
+}
+
+/* M3, then the TX-done of the M4 it triggers */
+static wpa2_status_t ap_m3(const uint8_t *anonce, const wpa2_ptk_t *ptk, uint8_t gtk_byte, uint8_t idx)
+{
+    uint8_t f[256];
+    uint8_t kd[128];
+    uint16_t k = ap_kd(kd, ptk->kek, true, gtk_byte, idx);
+    uint16_t n = ap_frame(f, WPA2_MSG3_KEY_INFO_NOMINAL, anonce, kd, k, ptk->kck);
+    wpa2_status_t st = wpa2_client_rx_eapol(s_ap, f, n);
+    if (st == WPA2_OK)
+    {
+        sta_tx_done();
+    }
+    return st;
+}
+
+static wpa2_status_t ap_group(const wpa2_ptk_t *ptk, uint8_t gtk_byte, uint8_t idx)
+{
+    uint8_t f[256];
+    uint8_t kd[128];
+    uint16_t k = ap_kd(kd, ptk->kek, false, gtk_byte, idx);
+    uint16_t n = ap_frame(f, WPA2_GROUP1_KEY_INFO_NOMINAL, NULL, kd, k, ptk->kck);
+    return wpa2_client_rx_eapol(s_ap, f, n);
+}
+
+/* PTK the AP derives from its ANonce and the SNonce of the last M2 */
+static void ap_ptk(const uint8_t *anonce, wpa2_ptk_t *out)
+{
+    uint8_t sn[WPA2_NONCE_LEN];
+    sta_snonce(sn);
+    wpa2_crypto_prf512(s_pmk_ieee, s_ap, s_sta, anonce, sn, out);
+}
+
+static void ap_setup(void)
+{
+    wpa2_telemetry_t t;
+    wpa_drv_host_reset();
+    g_wpa_drv_host.random_fill = 0x5AU;
+    strcpy(g_wpa_drv_host.profile.ssid, "IEEE");
+    s_ie_len = wpa_ie_build_rsn(s_ie, sizeof(s_ie), WPA_CIPHER_CCMP, WPA_CIPHER_CCMP, WPA_KEY_MGMT_PSK, 0U);
+    g_wpa_drv_host.ap_rsn_ie = s_ie;
+    wpa2_client_init();
+    wpa2_client_configure("IEEE", "password");
+    wpa2_client_get_telemetry(&t);
+    memcpy(s_sta, t.local_mac, sizeof(s_sta));
+    wpa2_crypto_pbkdf2_sha1("password", "IEEE", WPA2_PBKDF2_ITERATIONS, s_pmk_ieee);
+    s_replay = 0U;
+}
+
+static void test_key_reinstallation(void)
+{
+    uint8_t an1[WPA2_NONCE_LEN];
+    uint8_t an2[WPA2_NONCE_LEN];
+    uint8_t forged[WPA2_NONCE_LEN];
+    uint8_t sn1[WPA2_NONCE_LEN];
+    uint8_t sn2[WPA2_NONCE_LEN];
+    wpa2_ptk_t p1;
+    wpa2_ptk_t p2;
+    wpa2_ptk_t cur;
+    wpa2_telemetry_t t;
+    memset(an1, 0x33, sizeof(an1));
+    memset(an2, 0x44, sizeof(an2));
+    memset(forged, 0x99, sizeof(forged));
+
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an1);
+    sta_snonce(sn1);
+    g_wpa_drv_host.random_fill = 0x6BU;
+    ap_m1(an1);
+    sta_snonce(sn2);
+    REGRESS_ASSERT(memcmp(sn1, sn2, sizeof(sn1)) == 0, "M1 retransmit keeps the SNonce");
+    ap_ptk(an1, &p1);
+    REGRESS_ASSERT(ap_m3(an1, &p1, 0x11U, 1U) == WPA2_OK && wpa2_client_is_authenticated() &&
+                   g_wpa_drv_host.set_key_calls == 2U && g_wpa_drv_host.auth_done_calls == 1U,
+                   "first join installs PTK and GTK");
+    REGRESS_ASSERT(ap_m3(an1, &p1, 0x11U, 1U) == WPA2_OK && g_wpa_drv_host.set_key_calls == 2U,
+                   "M3 retransmit: M4 again, nothing reinstalled");
+
+    /* KRACK: forged plaintext M1, then the AP's genuine retransmitted M3 */
+    uint32_t tx = g_wpa_drv_host.tx_calls;
+    REGRESS_ASSERT(ap_m1(an1) == WPA2_OK && wpa2_client_is_authenticated(),
+                   "forged M1 leaves the session authenticated");
+    REGRESS_ASSERT(ap_group(&p1, 0x22U, 2U) == WPA2_OK && g_wpa_drv_host.set_key_calls == 3U,
+                   "group rekey still served after a forged M1");
+    REGRESS_ASSERT(ap_m1(forged) == WPA2_OK, "forged M1 with another ANonce");
+    REGRESS_ASSERT(ap_m3(an1, &p1, 0x22U, 2U) == WPA2_OK && g_wpa_drv_host.tx_calls == tx + 4U,
+                   "current PTK still answers the M3 retransmit after a forged M1");
+    REGRESS_ASSERT(g_wpa_drv_host.set_key_calls == 3U && g_wpa_drv_host.auth_done_calls == 1U,
+                   "no TK or GTK reinstalled");
+    REGRESS_ASSERT(ap_group(&p1, 0x11U, 1U) == WPA2_OK && g_wpa_drv_host.set_key_calls == 3U,
+                   "an earlier GTK with the same index is not installed again");
+
+    /* Genuine PTK rekey by the AP */
+    g_wpa_drv_host.random_fill = 0x7CU;
+    REGRESS_ASSERT(ap_m1(an2) == WPA2_OK && wpa2_client_is_authenticated(), "rekey M1");
+    sta_snonce(sn2);
+    REGRESS_ASSERT(memcmp(sn1, sn2, sizeof(sn1)) != 0, "new handshake, new SNonce");
+    REGRESS_ASSERT(wpa2_client_get_ptk(&cur) == WPA2_OK && memcmp(cur.tk, p1.tk, WPA2_TK_LEN) == 0,
+                   "old PTK current until the new M3");
+    ap_ptk(an2, &p2);
+    REGRESS_ASSERT(ap_m3(an2, &p2, 0x22U, 2U) == WPA2_OK && g_wpa_drv_host.set_key_calls == 4U &&
+                   (g_wpa_drv_host.last_key_flag & WPA_DRV_KEY_FLAG_PAIRWISE) != 0U &&
+                   memcmp(g_wpa_drv_host.last_key, p2.tk, WPA2_TK_LEN) == 0 && wpa2_client_is_authenticated(),
+                   "rekey installs the new TK only");
+    REGRESS_ASSERT(ap_group(&p2, 0x33U, 1U) == WPA2_OK && g_wpa_drv_host.set_key_calls == 5U,
+                   "group rekey with the new PTK");
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.handshakes_completed == 2U, "two handshakes completed");
+
+    /* Reconnect to the same AP: the memory of installed keys is cleared */
+    wpa2_client_on_disconnected(3U);
+    wpa2_client_sta_connect(s_ap);
+    g_wpa_drv_host.random_fill = 0x7CU;
+    ap_m1(an2);
+    ap_ptk(an2, &p2);
+    REGRESS_ASSERT(ap_m3(an2, &p2, 0x33U, 1U) == WPA2_OK && g_wpa_drv_host.set_key_calls == 7U &&
+                   wpa2_client_is_authenticated(), "same keys install again after a reconnect");
+    wpa2_client_on_disconnected(3U);
+}
 
 void regress_wifi(void)
 {
     printf("  [TEST] regressions: wifi...\n");
+    test_key_reinstallation();
+    wpa2_client_init();
+    wpa_drv_host_reset();
 }

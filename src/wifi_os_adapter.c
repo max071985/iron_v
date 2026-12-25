@@ -1306,14 +1306,11 @@ static void phy_enable_wrapper(void)
     if (!s_phy_registered)
     {
         wifi_get_mac_addr(s_phy_cal_data.mac);
-        lp_wdt_feed();
-        lp_wdt_disable();
-        wdt_disable();
         console_puts("[wifi_os] calling register_chipv7_phy(FULL)...\r\n");
+        /* TIMG0 stays armed (5 s; calibration takes well under 1 s): a hang in the blob resets */
+        wdt_feed();
         int ret = register_chipv7_phy(&phy_init_data, &s_phy_cal_data, PHY_RF_CAL_FULL);
-        wdt_enable();
-        lp_wdt_enable();
-        lp_wdt_feed();
+        wdt_feed();
         console_puts("[wifi_os] register_chipv7_phy returned ");
         put_dec((uint32_t)ret);
         console_puts("\r\n");

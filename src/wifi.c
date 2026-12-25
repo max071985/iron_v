@@ -578,13 +578,10 @@ wifi_status_t wifi_init(void)
         cfg.nvs_enable = 1;
         cfg.feature_caps &= ~(CONFIG_FEATURE_FTM_INITIATOR_BIT);
         console_puts("[wifi] calling esp_wifi_init_internal...\r\n");
-        lp_wdt_feed();
-        lp_wdt_disable();
-        wdt_disable();
+        /* TIMG0 stays armed (5 s; the call takes well under 1 s): a hang in the blob resets */
+        wdt_feed();
         esp_err_t err = esp_wifi_init_internal(&cfg);
-        wdt_enable();
-        lp_wdt_enable();
-        lp_wdt_feed();
+        wdt_feed();
         console_puts("[wifi] esp_wifi_init_internal err=");
         put_dec((uint32_t)err);
         console_puts("\r\n");

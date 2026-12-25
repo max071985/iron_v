@@ -457,6 +457,32 @@ static void regress_nvs_failed_commit(void)
     REGRESS_ASSERT(u32_of("light") == 7U, "the undone value stays undone");
 }
 
+static void regress_nvs_entry_bounds(void)
+{
+    for (uint32_t i = 0U; i < 2U; i++)
+    {
+        old_board(9U);
+        nvs_entry_t ent;
+        uint8_t *at = nvs_mock_sector(0U) + HDR_BYTES;
+        memcpy(&ent, at, sizeof(ent));
+        if (i == 0U)
+        {
+            ent.val_len = NVS_VAL_MAX_LEN + 1U;
+        }
+        else
+        {
+            memset(ent.key, 'k', sizeof(ent.key));
+        }
+        ent.crc32 = crc32_ref(&ent, offsetof(nvs_entry_t, crc32));
+        memcpy(at, &ent, sizeof(ent));
+        nvs_mock_reboot();
+        nvs_stats_t st;
+        (void)nvs_get_stats(&st);
+        REGRESS_ASSERT(st.total_keys == 4U - 1U && str_is("wifi_ssid", "HomeNet"),
+                       i == 0U ? "over-long value refused" : "key without NUL refused");
+    }
+}
+
 static void regress_ota_write_errors(void)
 {
     for (uint32_t i = 0U; i < 2U; i++)
@@ -574,6 +600,7 @@ void regress_storage(void)
     regress_nvs_rotation();
     regress_nvs_scrub();
     regress_nvs_failed_commit();
+    regress_nvs_entry_bounds();
     regress_ota_write_errors();
     regress_ota_rollback();
 

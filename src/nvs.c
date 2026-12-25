@@ -558,6 +558,7 @@ static nvs_status_t read_retry(uint32_t offset, void *dest, size_t len)
 static bool entry_is_valid(const nvs_entry_t *ent)
 {
     return ent->magic == NVS_MAGIC && ent->flags == NVS_FLAG_VALID &&
+           ent->val_len <= NVS_VAL_MAX_LEN && ent->key[NVS_KEY_MAX_LEN - 1U] == '\0' &&
            ent->crc32 == calc_crc32(ent, offsetof(nvs_entry_t, crc32));
 }
 

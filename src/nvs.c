@@ -328,6 +328,7 @@ nvs_status_t nvs_init(void)
                                                  sizeof(nvs_entry_t) * hdr.entry_count);
                 if (rd_res == NVS_OK)
                 {
+                    /* Compact while loading: a corrupt entry neither hides nor displaces a valid one */
                     uint32_t valid_loaded = 0U;
                     for (uint32_t i = 0U; i < hdr.entry_count; i++)
                     {
@@ -336,9 +337,12 @@ nvs_status_t nvs_init(void)
                             s_nvs_cache[i].flags == NVS_FLAG_VALID &&
                             s_nvs_cache[i].crc32 == ent_crc)
                         {
+                            s_nvs_cache[valid_loaded] = s_nvs_cache[i];
                             valid_loaded++;
                         }
                     }
+                    memset(&s_nvs_cache[valid_loaded], 0,
+                           sizeof(nvs_entry_t) * (hdr.entry_count - valid_loaded));
                     s_active_entries_count = valid_loaded;
                     s_flash_crc = cache_image_crc();
                 }

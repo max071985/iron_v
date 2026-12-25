@@ -1,6 +1,7 @@
 /* Regression tests: net */
 #include <string.h>
 #include "regress.h"
+#include "dhcp.h"
 #include "mdns.h"
 #include "net.h"
 #include "tcp.h"
@@ -419,6 +420,88 @@ static void rn_data_needs_ack(void)
     REGRESS_ASSERT(s_rn_rx == 4U, "data with a valid ACK delivered");
 }
 
+/* ---------------------------------------------------------------- IPv4 --- */
+static uint8_t s_rn_frame[ETH_HDR_LEN + IPV4_MIN_HDR_LEN + 600U];
+static uint32_t s_rn_sent;
+
+static bool rn_count_hook(const uint8_t *frame, uint16_t len)
+{
+    (void)frame;
+    (void)len;
+    s_rn_sent++;
+    return true;
+}
+
+/* One IPv4 frame from the peer with plen bytes of body, through net_input() */
+static void rn_ip(uint32_t dest, uint8_t proto, uint16_t frag, const void *body, uint16_t plen, net_if_t rx_if)
+{
+    memset(s_rn_frame, 0, sizeof(s_rn_frame));
+    ethernet_header_t *eth = (ethernet_header_t *)s_rn_frame;
+    ipv4_header_t *ip = (ipv4_header_t *)(s_rn_frame + ETH_HDR_LEN);
+    eth->src_mac[0] = 2U;
+    eth->ethertype = NET_HTONS(ETHERTYPE_IPV4);
+    ip->ver_ihl = IPV4_VER_IHL_DEFAULT;
+    ip->total_len = NET_HTONS(IPV4_MIN_HDR_LEN + plen);
+    ip->flags_frag_offset = NET_HTONS(frag);
+    ip->protocol = proto;
+    ip->src_ip = NET_HTONL(RN_PEER_IP);
+    ip->dest_ip = NET_HTONL(dest);
+    ip->checksum = NET_HTONS(net_ipv4_checksum(ip));
+    memcpy(s_rn_frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN, body, plen);
+    (void)net_input(s_rn_frame, (uint16_t)(ETH_HDR_LEN + IPV4_MIN_HDR_LEN + plen), rx_if);
+}
+
+static uint32_t rn_echo(uint32_t dest, uint16_t frag, net_if_t rx_if)
+{
+    static const uint8_t echo[ICMP_MIN_HDR_LEN] = { ICMP_TYPE_ECHO_REQUEST };
+    s_rn_sent = 0U;
+    rn_ip(dest, IPV4_PROTO_ICMP, frag, echo, sizeof(echo), rx_if);
+    return s_rn_sent;
+}
+
+static uint32_t s_rn_udp;
+
+static void rn_udp_handler(const uint8_t *frame, const uint8_t *payload, uint16_t payload_len)
+{
+    (void)frame;
+    (void)payload;
+    (void)payload_len;
+    s_rn_udp++;
+}
+
+static uint32_t rn_udp(uint32_t dest)
+{
+    static const uint8_t dgram[UDP_HDR_LEN] = { 0x9C, 0x40, 0x13, 0x89, 0, UDP_HDR_LEN, 0, 0 };  /* port 5001 */
+    s_rn_udp = 0U;
+    rn_ip(dest, IPV4_PROTO_UDP, 0U, dgram, sizeof(dgram), NET_IF_STA);
+    return s_rn_udp;
+}
+
+static void rn_destination(void)
+{
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, NET_IP4_ADDR(192, 168, 1, 1));
+    wifi_host_set_tx_hook(rn_count_hook);
+    REGRESS_ASSERT(rn_echo(RN_OUR_IP, 0U, NET_IF_STA) == 1U, "echo to our address answered");
+    REGRESS_ASSERT(rn_echo(RN_OUR_IP, IPV4_FLAGS_DF, NET_IF_STA) == 1U, "DF alone is fine");
+    REGRESS_ASSERT(rn_echo(NET_IP4_ADDR(8, 8, 8, 8), 0U, NET_IF_STA) == 0U, "echo for another host ignored");
+    REGRESS_ASSERT(rn_echo(IPV4_BROADCAST_ADDR, 0U, NET_IF_STA) == 0U, "no echo reply to broadcast");
+    REGRESS_ASSERT(rn_echo(NET_IP4_ADDR(192, 168, 1, 255), 0U, NET_IF_STA) == 0U, "nor to the subnet broadcast");
+    REGRESS_ASSERT(rn_echo(MDNS_MULTICAST_IPV4, 0U, NET_IF_STA) == 0U, "nor to multicast");
+    REGRESS_ASSERT(rn_echo(RN_OUR_IP, IPV4_FLAGS_MF, NET_IF_STA) == 0U, "first fragment dropped");
+    REGRESS_ASSERT(rn_echo(RN_OUR_IP, 5U, NET_IF_STA) == 0U, "later fragment dropped");
+    REGRESS_ASSERT(rn_echo(NET_IP4_ADDR(192, 168, 1, 1), 0U, NET_IF_AP) == 1U, "SoftAP address on the SoftAP");
+    REGRESS_ASSERT(rn_echo(NET_IP4_ADDR(192, 168, 1, 1), 0U, NET_IF_STA) == 0U, "not on the station side");
+
+    (void)net_udp_listen(5001U, rn_udp_handler);
+    REGRESS_ASSERT(rn_udp(RN_OUR_IP) == 1U && rn_udp(IPV4_BROADCAST_ADDR) == 1U &&
+                   rn_udp(NET_IP4_ADDR(192, 168, 1, 255)) == 1U && rn_udp(MDNS_MULTICAST_IPV4) == 1U,
+                   "UDP to our address, broadcasts and mDNS group taken");
+    REGRESS_ASSERT(rn_udp(NET_IP4_ADDR(192, 168, 1, 9)) == 0U && rn_udp(NET_IP4_ADDR(239, 1, 2, 3)) == 0U,
+                   "UDP for others dropped");
+    (void)net_udp_listen(5001U, NULL);
+    wifi_host_set_tx_hook(NULL);
+}
+
 void regress_net(void)
 {
     printf("  [TEST] regressions: net...\n");
@@ -432,4 +515,9 @@ void regress_net(void)
     rn_data_needs_ack();
     wifi_host_set_tx_hook(NULL);
     (void)tcp_init();
+
+    net_config_t saved;
+    (void)net_get_config(&saved);
+    rn_destination();
+    (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);
 }

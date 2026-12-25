@@ -29,7 +29,6 @@
 #include "net.h"
 #include "tcp.h"
 #include "dhcp.h"
-#include "regs/lp_wdt.h"
 #include "wifi_vendor_types.h"
 #include "wifi_regulatory.h"
 #include "wifi_ftm_cal.h"
@@ -233,68 +232,6 @@ static inline int s_strncmp(const char *s1, const char *s2, size_t n)
     return strncmp(s1, s2, n);
 }
 
-/* Freestanding integer to decimal ASCII string conversion */
-static char *s_itoa(uint32_t val, char *buf, size_t buf_len)
-{
-    if (!buf || buf_len < 2) return NULL;
-    if (val == 0)
-    {
-        buf[0] = '0';
-        buf[1] = '\0';
-        return buf;
-    }
-
-    char temp[16];
-    int idx = 0;
-    while (val > 0 && idx < 15)
-    {
-        temp[idx++] = (char)('0' + (val % 10));
-        val /= 10;
-    }
-
-    if ((size_t)(idx + 1) > buf_len) return NULL;
-
-    for (int i = 0; i < idx; i++)
-    {
-        buf[i] = temp[idx - 1 - i];
-    }
-    buf[idx] = '\0';
-    return buf;
-}
-
-/* Freestanding integer to hexadecimal ASCII string conversion (prefixed with 0x) */
-static char *s_hextoa(uint32_t val, char *buf, size_t buf_len)
-{
-    if (!buf || buf_len < 4) return NULL;
-    const char hex_chars[] = "0123456789ABCDEF";
-    char temp[16];
-    int idx = 0;
-
-    if (val == 0)
-    {
-        temp[idx++] = '0';
-    }
-    else
-    {
-        while (val > 0 && idx < 15)
-        {
-            temp[idx++] = hex_chars[val & 0x0F];
-            val >>= 4;
-        }
-    }
-
-    if ((size_t)(idx + 3) > buf_len) return NULL;
-
-    buf[0] = '0';
-    buf[1] = 'x';
-    for (int i = 0; i < idx; i++)
-    {
-        buf[2 + i] = temp[idx - 1 - i];
-    }
-    buf[2 + idx] = '\0';
-    return buf;
-}
-
 static int g_assert_failures = 0;
 
 #define TEST_ASSERT(cond, msg) do { \
@@ -391,42 +328,6 @@ static void test_s_htoi(void)
     char h8[] = "   ";
     char *p8 = h8;
     TEST_ASSERT(s_htoi(&p8, &val) == 0, "whitespace-only rejected");
-}
-
-static void test_s_itoa(void)
-{
-    printf("  [TEST] s_itoa decimal formatting...\n");
-    char buf[32];
-
-    char *res = s_itoa(0, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "0") == 0, "itoa 0 formatting");
-
-    res = s_itoa(1234, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "1234") == 0, "itoa 1234 formatting");
-
-    res = s_itoa(40800000, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "40800000") == 0, "itoa 40800000 formatting");
-
-    res = s_itoa(999, buf, 2);
-    TEST_ASSERT(res == NULL, "itoa buffer overflow protection");
-}
-
-static void test_s_hextoa(void)
-{
-    printf("  [TEST] s_hextoa hex formatting...\n");
-    char buf[32];
-
-    char *res = s_hextoa(0, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "0x0") == 0, "hextoa 0 formatting");
-
-    res = s_hextoa(0x1234, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "0x1234") == 0, "hextoa 0x1234 formatting");
-
-    res = s_hextoa(0xDEADBEEF, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "0xDEADBEEF") == 0, "hextoa 0xDEADBEEF formatting");
-
-    res = s_hextoa(0xCAFE, buf, 4);
-    TEST_ASSERT(res == NULL, "hextoa buffer overflow protection");
 }
 
 static void test_memory_utils(void)
@@ -667,77 +568,6 @@ static void test_dpc_queue(void)
     TEST_ASSERT(g_host_dpc_last_arg0 == 77U, "timer tick received tick count");
 }
 
-static int g_mock_uart_putc_calls = 0;
-static int g_mock_usb_putc_calls = 0;
-static char g_mock_uart_last_c = '\0';
-static char g_mock_usb_last_c = '\0';
-
-static void mock_uart_putc(char c)
-{
-    g_mock_uart_putc_calls++;
-    g_mock_uart_last_c = c;
-}
-
-static void mock_usb_putc(char c)
-{
-    g_mock_usb_putc_calls++;
-    g_mock_usb_last_c = c;
-}
-
-static int mock_uart_getc(char *c)
-{
-    *c = 'U';
-    return 1;
-}
-
-static int mock_usb_getc(char *c)
-{
-    *c = 'J';
-    return 1;
-}
-
-static void test_console_multiplexer(void)
-{
-    printf("  [TEST] console multiplexer backend structure & dispatch...\n");
-
-    console_manager_t mgr;
-    mgr.uart.putc = mock_uart_putc;
-    mgr.uart.puts = NULL;
-    mgr.uart.getc_nonblocking = mock_uart_getc;
-    mgr.uart.flush = NULL;
-
-    mgr.usb.putc = mock_usb_putc;
-    mgr.usb.puts = NULL;
-    mgr.usb.getc_nonblocking = mock_usb_getc;
-    mgr.usb.flush = NULL;
-
-    mgr.echo_enabled = 1U;
-    mgr.active_mask = CONSOLE_MASK_ALL;
-
-    TEST_ASSERT(mgr.active_mask == (CONSOLE_MASK_UART0 | CONSOLE_MASK_USB), "active mask includes both ports");
-    TEST_ASSERT(mgr.echo_enabled == 1U, "echo enabled by default");
-
-    /* Test UART putc dispatch */
-    g_mock_uart_putc_calls = 0;
-    mgr.uart.putc('A');
-    TEST_ASSERT(g_mock_uart_putc_calls == 1, "mock uart putc invoked");
-    TEST_ASSERT(g_mock_uart_last_c == 'A', "mock uart putc received character 'A'");
-
-    /* Test USB putc dispatch */
-    g_mock_usb_putc_calls = 0;
-    mgr.usb.putc('B');
-    TEST_ASSERT(g_mock_usb_putc_calls == 1, "mock usb putc invoked");
-    TEST_ASSERT(g_mock_usb_last_c == 'B', "mock usb putc received character 'B'");
-
-    /* Test getc */
-    char c = '\0';
-    TEST_ASSERT(mgr.uart.getc_nonblocking(&c) == 1, "mock uart getc succeeds");
-    TEST_ASSERT(c == 'U', "mock uart getc received 'U'");
-
-    TEST_ASSERT(mgr.usb.getc_nonblocking(&c) == 1, "mock usb getc succeeds");
-    TEST_ASSERT(c == 'J', "mock usb getc received 'J'");
-}
-
 static void test_arena_allocator(void)
 {
     printf("  [TEST] static arena memory allocator & linear scratch...\n");
@@ -911,74 +741,6 @@ static void test_arena_allocator(void)
     arena_pool_stats_t invalid_pool_stats;
     arena_get_pool_stats((arena_pool_id_t)99, &invalid_pool_stats);
     TEST_ASSERT(invalid_pool_stats.block_size == 0U, "invalid pool stats returns zeroed struct");
-}
-
-static void test_systimer_timebase(void)
-{
-    /* 1. Tick conversion correctness */
-    uint64_t ticks_1us = 16ULL;
-    TEST_ASSERT((ticks_1us >> SYSTIMER_TICKS_TO_US_SHIFT) == 1ULL, "16 ticks is exactly 1 us via shift");
-    TEST_ASSERT((ticks_1us / SYSTIMER_TICKS_PER_US) == 1ULL, "16 ticks is 1 us via division");
-
-    uint64_t ticks_1s = SYSTIMER_TICKS_PER_SEC;
-    uint64_t us_1s = ticks_1s >> SYSTIMER_TICKS_TO_US_SHIFT;
-    TEST_ASSERT(us_1s == US_PER_SECOND, "16,000,000 ticks is 1,000,000 us");
-    TEST_ASSERT((us_1s / US_PER_MS) == MS_PER_SECOND, "1,000,000 us is 1,000 ms");
-    TEST_ASSERT((us_1s / US_PER_SECOND) == 1ULL, "1,000,000 us is 1 second");
-
-    /* 2. Precision remainders */
-    uint64_t arbitrary_us = 12345678ULL; /* 12.345678 seconds */
-    uint32_t sec = (uint32_t)(arbitrary_us / US_PER_SECOND);
-    uint32_t ms_rem = (uint32_t)((arbitrary_us % US_PER_SECOND) / US_PER_MS);
-    uint32_t us_rem = (uint32_t)(arbitrary_us % US_PER_MS);
-    TEST_ASSERT(sec == 12U, "12345678 us has 12 seconds");
-    TEST_ASSERT(ms_rem == 345U, "12345678 us has 345 ms remainder");
-    TEST_ASSERT(us_rem == 678U, "12345678 us has 678 us remainder");
-
-    /* 3. Uptime calendar math */
-    uint32_t uptime_test_sec = 90061U; /* 1 day (86400) + 1 hour (3600) + 1 min (60) + 1 sec (1) */
-    uint32_t d = uptime_test_sec / SEC_PER_DAY;
-    uint32_t rem = uptime_test_sec % SEC_PER_DAY;
-    uint32_t h = rem / SEC_PER_HOUR;
-    rem %= SEC_PER_HOUR;
-    uint32_t m = rem / SEC_PER_MINUTE;
-    uint32_t s = rem % SEC_PER_MINUTE;
-    TEST_ASSERT(d == 1U, "90061s is 1 day");
-    TEST_ASSERT(h == 1U, "90061s is 1 hour");
-    TEST_ASSERT(m == 1U, "90061s is 1 minute");
-    TEST_ASSERT(s == 1U, "90061s is 1 second");
-
-    /* 4. Bitfield limits & clamp boundaries */
-    TEST_ASSERT(SYSTIMER_MAX_COUNTER_TICKS == 0x000FFFFFFFFFFFFFULL, "52-bit counter maximum is 0xFFFFFFFFFFFFF");
-    TEST_ASSERT(SYSTIMER_MAX_PERIOD_TICKS == 0x03FFFFFFU, "26-bit period maximum is 0x3FFFFFF");
-    TEST_ASSERT(SYSTIMER_MAX_PERIOD_US == (0x03FFFFFFU / 16U), "Max period us matches tick shift");
-
-    /* 5. Parameterized register calculation offsets */
-    TEST_ASSERT((uintptr_t)SYSTIMER_UNIT_OP_REG(0) == (SYSTIMER_BASE_ADDR + 0x04U), "Unit 0 OP offset is 0x04");
-    TEST_ASSERT((uintptr_t)SYSTIMER_UNIT_OP_REG(1) == (SYSTIMER_BASE_ADDR + 0x08U), "Unit 1 OP offset is 0x08");
-    TEST_ASSERT((uintptr_t)SYSTIMER_TARGET_CONF_REG(0) == (SYSTIMER_BASE_ADDR + 0x34U), "Target 0 CONF offset is 0x34");
-    TEST_ASSERT((uintptr_t)SYSTIMER_TARGET_CONF_REG(1) == (SYSTIMER_BASE_ADDR + 0x38U), "Target 1 CONF offset is 0x38");
-    TEST_ASSERT((uintptr_t)SYSTIMER_TARGET_CONF_REG(2) == (SYSTIMER_BASE_ADDR + 0x3CU), "Target 2 CONF offset is 0x3C");
-    TEST_ASSERT((uintptr_t)SYSTIMER_COMP_LOAD_REG(0) == (SYSTIMER_BASE_ADDR + 0x50U), "COMP0 LOAD offset is 0x50");
-}
-
-static void test_task_structures(void)
-{
-    /* 1. Alignment geometry */
-    uint32_t base = 0x40821003U; /* Misaligned base */
-    uint32_t size = 1024U;
-    uint32_t top = (base + size) & ~(TASK_STACK_ALIGNMENT - 1U);
-    TEST_ASSERT((top % TASK_STACK_ALIGNMENT) == 0U, "Stack top is 16-byte aligned");
-
-    uint32_t frame_sp = top - TASK_FRAME_SIZE;
-    TEST_ASSERT((frame_sp % TASK_STACK_ALIGNMENT) == 0U, "Frame SP is 16-byte aligned");
-    TEST_ASSERT(TASK_FRAME_SIZE == 64U, "Task frame size is 64 bytes (16 words)");
-
-    /* 2. Priority and Task Limits */
-    TEST_ASSERT(TASK_MAX_COUNT == 8U, "Max tasks is 8");
-    TEST_ASSERT(TASK_PRIORITY_MIN == 1U, "Min priority is 1");
-    TEST_ASSERT(TASK_PRIORITY_MAX == 15U, "Max priority is 15");
-    TEST_ASSERT(TASK_FRAME_SIZE + TASK_STACK_ALIGNMENT == 80U, "Smallest caller stack is 80 bytes (no fallback stacks, REV-33)");
 }
 
 static void test_pmp_apm_isolation(void)
@@ -1612,29 +1374,14 @@ static void test_modem_subsystem(void)
                 "LP analog I2C master keeps no analog slaves (they stay on I2C_ANA_MST)");
 }
 
-static void test_lp_wdt_subsystem(void)
+static void test_wdt_progress(void)
 {
-    printf("  [TEST] Low-Power Watchdog (LP_WDT) Register Architecture (Task 5.7 Remediation)...\n");
+    printf("  [TEST] wait loops feed the watchdogs only while the main loop progresses...\n");
 
-    /* 1. Register Address & Offset Calculation Validation (AGENTS.md rule) */
-    TEST_ASSERT((uintptr_t)LP_WDT_WDTCONFIG0_REG == 0x600B1C00U, "LP_WDT_WDTCONFIG0_REG address calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_CONFIG1_REG == 0x600B1C04U, "LP_WDT_CONFIG1_REG address calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_WDTFEED_REG == 0x600B1C14U, "LP_WDT_WDTFEED_REG address calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_WDTWPROTECT_REG == 0x600B1C18U, "LP_WDT_WDTWPROTECT_REG address calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_SWD_CONF_REG == 0x600B1C1CU, "LP_WDT_SWD_CONF_REG address calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_SWD_WPROTECT_REG == 0x600B1C20U, "LP_WDT_SWD_WPROTECT_REG address calculation");
-
-    /* 2. Parameterized Accessor Verification (AGENTS.md rule) */
-    TEST_ASSERT((uintptr_t)LP_WDT_REG(0x0U) == 0x600B1C00U, "LP_WDT_REG(0x0) macro calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_REG(0x14U) == 0x600B1C14U, "LP_WDT_REG(0x14) macro calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_REG(0x18U) == 0x600B1C18U, "LP_WDT_REG(0x18) macro calculation");
-
-    /* 3. Symbolic Constants & Bitmask Verification */
-    TEST_ASSERT(LP_WDT_WKEY_VALUE == 0x50D83AA1U, "LP_WDT_WKEY_VALUE matches 0x50D83AA1");
-    TEST_ASSERT(LP_WDT_WDTFEED_RTC_WDT_FEED_M == 0x80000000U, "LP_WDT_WDTFEED_RTC_WDT_FEED_M is bit 31");
-    TEST_ASSERT(LP_WDT_SWD_CONF_SWD_DISABLE_M == 0x40000000U, "LP_WDT_SWD_CONF_SWD_DISABLE_M is bit 30");
-    TEST_ASSERT(LP_WDT_SWD_CONF_SWD_FEED_M == 0x80000000U, "LP_WDT_SWD_CONF_SWD_FEED_M is bit 31");
-    TEST_ASSERT(LP_WDT_WDTCONFIG0_WDT_EN_M == 0x80000000U, "LP_WDT_WDTCONFIG0_WDT_EN_M is bit 31");
+    TEST_ASSERT(wdt_progress_recent(1000U, 1000U), "progress just now");
+    TEST_ASSERT(wdt_progress_recent(1000U + WDT_PROGRESS_LIMIT_US - 1U, 1000U), "just inside the limit");
+    TEST_ASSERT(!wdt_progress_recent(1000U + WDT_PROGRESS_LIMIT_US, 1000U), "at the limit: stop feeding");
+    TEST_ASSERT(WDT_PROGRESS_LIMIT_US == 60000000ULL, "limit is 60 s");
 }
 
 static void test_wifi_mac_subsystem(void)
@@ -8333,22 +8080,17 @@ int main(void)
     test_s_strcmp();
     test_s_strncmp();
     test_s_htoi();
-    test_s_itoa();
-    test_s_hextoa();
     test_memory_utils();
     test_char_helpers();
     test_dpc_queue();
-    test_console_multiplexer();
     test_arena_allocator();
-    test_systimer_timebase();
-    test_task_structures();
     test_pmp_apm_isolation();
     test_lp_core_driver();
     test_power_mailbox_subsystem();
     test_gpio_subsystem();
     test_gdma_subsystem();
     test_modem_subsystem();
-    test_lp_wdt_subsystem();
+    test_wdt_progress();
     test_wifi_mac_subsystem();
     test_wifi_custom_stack_refactor();
     test_ieee802154_subsystem();

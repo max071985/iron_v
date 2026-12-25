@@ -515,6 +515,20 @@ void wifi_handle_vendor_event(int32_t event_id, void *event_data)
 #endif
 }
 
+#if defined(__riscv)
+static void wifi_set_world_safe_country(void)
+{
+    wifi_country_t country = {
+        .cc = WIFI_WORLD_SAFE_CC,
+        .schan = WIFI_MIN_CHANNEL,
+        .nchan = WIFI_WORLD_SAFE_NCHAN,
+        .max_tx_power = WIFI_DEFAULT_COUNTRY_MAX_TX_PWR,
+        .policy = WIFI_COUNTRY_POLICY_AUTO
+    };
+    esp_wifi_set_country(&country);
+}
+#endif
+
 wifi_status_t wifi_init(void)
 {
 #if defined(__riscv)
@@ -582,14 +596,7 @@ wifi_status_t wifi_init(void)
             esp_wifi_set_ps(WIFI_PS_NONE);
             esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_11AX);
 
-            wifi_country_t country = {
-                .cc = "01",
-                .schan = 1,
-                .nchan = 14,
-                .max_tx_power = 20,
-                .policy = WIFI_COUNTRY_POLICY_MANUAL
-            };
-            esp_wifi_set_country(&country);
+            wifi_set_world_safe_country();
             esp_wifi_set_max_tx_power(80);
 
             wifi_config_t sta_cfg;
@@ -819,6 +826,14 @@ const net_packet_t *wifi_get_rx_packet(uint32_t index)
 FLASH_TEXT_ATTR
 wifi_status_t wifi_scan(const char *ssid, uint8_t channel, bool passive, uint32_t duration_ms)
 {
+    if (channel > WIFI_WORLD_SAFE_MAX_CHANNEL)
+    {
+#if defined(__riscv)
+        console_puts("[Wi-Fi] Scan refused: channel must be 1-11 (0: all channels)\r\n");
+#endif
+        return WIFI_ERR_OUT_OF_BOUNDS;
+    }
+
     if (!s_wifi_initialized)
     {
         wifi_init();
@@ -1276,6 +1291,14 @@ uint32_t wifi_get_tx_cca_start_ts(void)
 
 wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t channel)
 {
+    if (channel > WIFI_WORLD_SAFE_MAX_CHANNEL)
+    {
+#if defined(__riscv)
+        console_puts("[Wi-Fi] SoftAP refused: channel must be 1-11\r\n");
+#endif
+        return WIFI_ERR_OUT_OF_BOUNDS;
+    }
+
     if (!s_wifi_initialized)
     {
         wifi_init();
@@ -1291,7 +1314,7 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
     }
     memcpy(s_wifi_ap_ssid, target_ssid, ssid_len);
     s_wifi_ap_ssid[ssid_len] = '\0';
-    s_wifi_ap_channel = (channel >= WIFI_MIN_CHANNEL && channel <= WIFI_MAX_CHANNEL) ? channel : WIFI_DEFAULT_AP_CHANNEL;
+    s_wifi_ap_channel = (channel >= WIFI_MIN_CHANNEL) ? channel : WIFI_DEFAULT_AP_CHANNEL;
 
 #if defined(__riscv)
     if (s_vendor_wifi_inited)
@@ -1350,14 +1373,7 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
         ap_cfg.ap.dtim_period = WIFI_DEFAULT_AP_DTIM_PERIOD;
         ap_cfg.ap.csa_count = WIFI_DEFAULT_AP_CSA_COUNT;
 
-        wifi_country_t country = {
-            .cc = "01",
-            .schan = WIFI_MIN_CHANNEL,
-            .nchan = WIFI_MAX_CHANNEL,
-            .max_tx_power = WIFI_DEFAULT_COUNTRY_MAX_TX_PWR,
-            .policy = WIFI_COUNTRY_POLICY_MANUAL
-        };
-        esp_wifi_set_country(&country);
+        wifi_set_world_safe_country();
 
         esp_err_t err_cfg = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
         if (err_cfg != 0)

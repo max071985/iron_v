@@ -41,7 +41,7 @@ REQUIRED = ('MODULES', 'MAIN_STACK_MIN')   # the Makefile needs both; every prof
 
 SSID_MAX = 32
 PASS_MIN, PASS_MAX = 8, 63          # WPA2 passphrase; 64 hex chars (raw PSK) not supported
-CHANNEL_MIN, CHANNEL_MAX = 1, 13
+CHANNEL_MIN, CHANNEL_MAX = 1, 11   # SoftAP: world-safe range (src/wifi.h)
 HOSTNAME_MAX = 32
 HOSTNAME_RE = re.compile(r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?$')
 MODULE_RE = re.compile(r'^[a-z][a-z0-9_]*$')
@@ -218,7 +218,7 @@ def self_test():
         assert 'PROFILE_MODULES := light mqtt dev\n' in mk, 'the dev build keeps its modules'
         assert gen('MODULES=\nMAIN_STACK_MIN=4096\n')[1].startswith('# Generated'), 'empty module list = core only'
 
-        for bad in ('NOPE=1', 'AP_CHANNEL=14', 'AP_CHANNEL=x', 'STA_PASSPHRASE=short', 'HOSTNAME=Bad_Name',
+        for bad in ('NOPE=1', 'AP_CHANNEL=12', 'AP_CHANNEL=14', 'AP_CHANNEL=x', 'STA_PASSPHRASE=short', 'HOSTNAME=Bad_Name',
                     'AP_SSID=', 'STA_SSID=' + 'x' * 33, 'AP_AUTO_START=2', 'STA_PASSPHRASE=longenough1',
                     'HOSTNAME=a\nHOSTNAME=b', 'garbage', 'MODULES_ADD=nosuch', 'MODULES_ADD=mqtt mqtt',
                     'MODULES_ADD=Mqtt',

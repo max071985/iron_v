@@ -232,11 +232,36 @@ static void test_full_length_credentials(void)
     REGRESS_ASSERT(memcmp(got_pass, pass, WIFI_MAX_PASSPHRASE_LEN) == 0, "64-byte password reaches the driver whole");
 }
 
+/* SoftAP and manual scan stay inside the world-safe channels; joining a channel 13 AP stays possible */
+static void test_world_safe_channels(void)
+{
+    bool ap_was_active = wifi_is_ap_active();
+    uint8_t ap_channel = wifi_get_ap_channel();
+    REGRESS_ASSERT(wifi_start_ap(NULL, NULL, 12U) == WIFI_ERR_OUT_OF_BOUNDS &&
+                   wifi_start_ap(NULL, NULL, 14U) == WIFI_ERR_OUT_OF_BOUNDS &&
+                   wifi_get_ap_channel() == ap_channel, "SoftAP on channel 12-14 is refused");
+    REGRESS_ASSERT(wifi_start_ap(NULL, NULL, 11U) == WIFI_OK && wifi_get_ap_channel() == 11U, "channel 11 works");
+    REGRESS_ASSERT(wifi_scan(NULL, 13U, false, 1U) == WIFI_ERR_OUT_OF_BOUNDS, "manual scan of channel 13 is refused");
+
+    uint8_t bssid[WIFI_MAC_ADDR_LEN];
+    uint8_t channel = 0U;
+    wifi_start_sta_chan("IEEE", "password", 13U);
+    wifi_host_last_sta_target(bssid, &channel);
+    REGRESS_ASSERT(channel == 13U, "a saved channel 13 network is still tried");
+
+    wifi_stop_ap();
+    if (ap_was_active)
+    {
+        wifi_start_ap(NULL, NULL, ap_channel);
+    }
+}
+
 void regress_wifi(void)
 {
     printf("  [TEST] regressions: wifi...\n");
     test_key_reinstallation();
     test_full_length_credentials();
+    test_world_safe_channels();
     wpa2_client_init();
     wpa_drv_host_reset();
 }

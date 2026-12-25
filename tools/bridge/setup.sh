@@ -38,8 +38,8 @@ auth_header() { printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN")"; }
 
 ha_api() { # method path [curl args]
     local method="$1" path="$2"; shift 2
-    curl -sS --fail-with-body --max-time 15 -X "$method" -H @<(auth_header) -H 'Content-Type: application/json' \
-        "$@" "$HA_URL$path"
+    curl -sS --noproxy '*' --fail-with-body --max-time 15 -X "$method" -H @<(auth_header) \
+        -H 'Content-Type: application/json' "$@" "$HA_URL$path"
 }
 
 # ha_http.py inside the HA container; the token travels in the environment, not on a command line.
@@ -175,7 +175,7 @@ print(d)' 2>/dev/null)" || die "http://$board_ip/api/v1/device has no valid devi
     # The board answers with its GET view, which has no password (has_password only).
     printf '{"enabled":true,"host":"%s","port":%d,"user":"%s","password":"%s"}' \
         "$host_ip" "$BROKER_PORT" "$MQTT_BOARD_USER" "$MQTT_BOARD_PASS" |
-        curl -sS --fail-with-body --max-time 10 -H 'Content-Type: application/json' --data-binary @- \
+        curl -sS --noproxy '*' --fail-with-body --max-time 10 -H 'Content-Type: application/json' --data-binary @- \
             "http://$board_ip/api/v1/mqtt"
     echo
 }
@@ -191,7 +191,7 @@ cmd_http() {
         sleep 3
     done
     # A forwarded request from localhost (as Funnel sends it) must be accepted; HA answers 400 for an untrusted proxy.
-    code="$(curl -s -o /dev/null -w '%{http_code}' -H @<(auth_header) -H 'X-Forwarded-For: 203.0.113.9' "$HA_URL/api/")"
+    code="$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -H @<(auth_header) -H 'X-Forwarded-For: 203.0.113.9' "$HA_URL/api/")"
     [ "$code" = 200 ] || die "forwarded request got HTTP $code; trial not promoted, HA reverts it in 5 min"
     echo "forwarded request from localhost: HTTP $code"
     ha_ws promote

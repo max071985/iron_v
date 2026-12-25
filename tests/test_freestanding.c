@@ -1285,6 +1285,10 @@ static void test_modem_subsystem(void)
     TEST_ASSERT(I2C_ANA_MST_CMD_WRITE(0x66U, 3U, 0x08U) == 0x01080366U, "I2C_ANA_MST_CMD_WRITE formats Reg 3 write packet");
     TEST_ASSERT(I2C_ANA_MST_CMD_WRITE(0x66U, 6U, 0x73U) == 0x01730666U, "I2C_ANA_MST_CMD_WRITE formats Reg 6 write packet");
     TEST_ASSERT(I2C_ANA_MST_CMD_READ(0x66U, 5U) == 0x00000566U, "I2C_ANA_MST_CMD_READ formats Reg 5 read packet");
+    TEST_ASSERT(I2C_ANA_MST_CMD_WRITE(-1, -1, -1) == 0x01FFFFFFU &&
+                I2C_ANA_MST_CMD_WRITE(0x166U, 0x102U, 0x150U) == 0x01500266U &&
+                I2C_ANA_MST_CMD_READ(0xFFFFFFFFU, 0xFFFFFFFFU) == 0x0000FFFFU,
+                "Command fields are cut to a byte each: no bleed into the write or busy bits");
     TEST_ASSERT((uintptr_t)APB_SARADC_CAL_REG(0) == 0x6000E0D0U, "APB_SARADC_CAL_REG(0) address calculation");
     TEST_ASSERT((uintptr_t)APB_SARADC_CAL_REG(11) == 0x6000E0FCU, "APB_SARADC_CAL_REG(11) address calculation");
     TEST_ASSERT((uintptr_t)MODEM_RF_AGC_CTRL_REG == 0x600A7400U, "MODEM_RF_AGC_CTRL_REG address calculation");

@@ -1,6 +1,8 @@
 /* Regression tests: web */
 #include "regress.h"
 #include "button.h"
+#include "line_edit.h"
+#include "shell.h"
 #include "http_server.h"
 #include "provisioning.h"
 #include "nvs.h"
@@ -798,6 +800,55 @@ static void regress_web_button(void)
                    "held through a blocked loop: long press");
 }
 
+static bool rw_shell(const char *line, const char *ssid, const char *pass)
+{
+    char buf[LINE_EDIT_MAX_LEN];
+    strcpy(buf, line);
+    (void)provisioning_set_credentials("homenet", "homepass1");
+    shell_execute(buf);
+    return rw_saved(ssid, pass);
+}
+
+/* Values are taken whole or not at all */
+static void regress_web_shell(void)
+{
+    rw_fresh();
+    REGRESS_ASSERT(rw_shell("prov set Home Assistant1 password1", "homenet", "homepass1"),
+                   "a name with a space, unquoted: refused");
+    REGRESS_ASSERT(rw_shell("prov set \"Home Assistant1\" \"pass word 1\"", "Home Assistant1", "pass word 1"), "quoted");
+    REGRESS_ASSERT(rw_shell("prov set \"Bob\"s net\" password1  ", "Bob\"s net", "password1"), "a quote inside a word");
+    REGRESS_ASSERT(rw_shell("prov set open", "open", ""), "no passphrase");
+    REGRESS_ASSERT(rw_shell("prov set \"Home password1", "homenet", "homepass1"), "unfinished quote");
+    REGRESS_ASSERT(rw_shell("prov set 123456789012345678901234567890123 password1", "homenet", "homepass1"),
+                   "33 character SSID");
+    REGRESS_ASSERT(rw_shell("prov set other " RW_PASS63 "3", "homenet", "homepass1"), "64 character passphrase");
+    REGRESS_ASSERT(rw_shell("prov set other " RW_PASS63, "other", RW_PASS63), "63 characters");
+
+    char line[64];
+    (void)wifi_stop_ap();
+    strcpy(line, "wifi ap start \"My AP\" 6");
+    shell_execute(line);
+    REGRESS_ASSERT(wifi_is_ap_active() && strcmp(wifi_get_ap_ssid(), "My AP") == 0, "quoted SoftAP name");
+    (void)wifi_stop_ap();
+    strcpy(line, "wifi ap start My AP");
+    shell_execute(line);
+    REGRESS_ASSERT(!wifi_is_ap_active(), "extra word: no SoftAP");
+
+    line_edit_t ed;
+    char out[LINE_EDIT_MAX_LEN];
+    memset(&ed, 0, sizeof(ed));
+    line_edit_event_t ev = LINE_EDIT_IGNORED;
+    for (const char *p = "prov set caf\xc3\xa9 password1\n"; *p != '\0'; p++)
+    {
+        ev = line_edit_feed(&ed, *p, out, sizeof(out));
+    }
+    REGRESS_ASSERT(ev == LINE_EDIT_NOT_ASCII && out[0] == '\0', "non-ASCII: the line is not handed over");
+    (void)line_edit_feed(&ed, 'x', out, sizeof(out));
+    REGRESS_ASSERT(line_edit_feed(&ed, '\n', out, sizeof(out)) == LINE_EDIT_DONE && strcmp(out, "x") == 0,
+                   "the next line runs");
+    rw_fresh();
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
@@ -817,4 +868,5 @@ void regress_web(void)
     regress_web_key_install();
     regress_web_reentry();
     regress_web_button();
+    regress_web_shell();
 }

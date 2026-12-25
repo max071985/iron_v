@@ -21,7 +21,8 @@ line_edit_event_t line_edit_feed(line_edit_t *ed, char c, char *out, size_t max_
     {
         /* A cut-off command could do something else than what was typed: hand over nothing */
         bool too_long = ed->overflow || ed->len >= max_len;
-        size_t n = too_long ? 0U : ed->len;
+        bool non_ascii = ed->non_ascii;
+        size_t n = (too_long || non_ascii) ? 0U : ed->len;
         for (size_t i = 0U; i < n; i++)
         {
             out[i] = ed->buf[i];
@@ -29,7 +30,12 @@ line_edit_event_t line_edit_feed(line_edit_t *ed, char c, char *out, size_t max_
         out[n] = '\0';
         ed->len = 0U;
         ed->overflow = false;
-        return too_long ? LINE_EDIT_TOO_LONG : LINE_EDIT_DONE;
+        ed->non_ascii = false;
+        if (too_long)
+        {
+            return LINE_EDIT_TOO_LONG;
+        }
+        return non_ascii ? LINE_EDIT_NOT_ASCII : LINE_EDIT_DONE;
     }
 
     if (c == ASCII_BS || c == ASCII_DEL)
@@ -42,6 +48,11 @@ line_edit_event_t line_edit_feed(line_edit_t *ed, char c, char *out, size_t max_
         return LINE_EDIT_ERASED;
     }
 
+    if ((unsigned char)c > ASCII_DEL)
+    {
+        ed->non_ascii = true;   /* e.g. a passphrase with an umlaut: not the text that was typed */
+        return LINE_EDIT_IGNORED;
+    }
     if (c < ASCII_PRINTABLE_MIN || c > ASCII_PRINTABLE_MAX)
     {
         return LINE_EDIT_IGNORED;

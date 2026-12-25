@@ -6764,7 +6764,7 @@ static line_edit_event_t test_line_feed(line_edit_t *ed, const char **in, char *
     while (**in != '\0')
     {
         line_edit_event_t ev = line_edit_feed(ed, *(*in)++, out, max_len);
-        if (ev == LINE_EDIT_DONE || ev == LINE_EDIT_TOO_LONG)
+        if (ev == LINE_EDIT_DONE || ev == LINE_EDIT_TOO_LONG || ev == LINE_EDIT_NOT_ASCII)
         {
             return ev;
         }
@@ -6784,7 +6784,7 @@ static void test_console_line_edit(void)
         { "\b\b\b\babc\n",        "abc",    "backspace on an empty line" },
         { "iron\x7f\x7f_v\n",     "ir_v",   "DEL erases" },
         { "abcde\b\x7f" "f\n",    "abcf",   "backspace and DEL" },
-        { "a\x01\x1b\tb\xc3\n",   "ab",     "control and non-ASCII characters are dropped" },
+        { "a\x01\x1b\tb\n",       "ab",     "control characters are dropped" },
         { "\n",                   "",       "empty line" },
     };
     char out[LINE_EDIT_MAX_LEN];

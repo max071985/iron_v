@@ -329,6 +329,7 @@ void shell_print_help(void)
     console_puts("                      anything else as text; quote the value (\"...\") to keep digits as text\r\n");
     console_puts("  prov [status|scan|set|get|clear|setup [on|off]] - Wi-Fi provisioning; setup = setup SoftAP (BOOT long press)\r\n");
     console_puts("  sta [status|connect|disconnect|mdns|eapol] - WPA2 Station & mDNS Client\r\n");
+    console_puts("                      names and passphrases with spaces go in quotes: prov set \"My Net\" \"pass word\"\r\n");
     console_puts("  seal                - Run Golden Master system-wide integrity seal audit\r\n");
 
     /* Commands of the modules linked into this image (REV-33) */
@@ -818,6 +819,68 @@ static int shell_token_is_u32(const char *token)
     }
     skip_space(&p);
     return *p == '\0';
+}
+
+/* Takes the next argument of a command: a word, or text in double quotes, which may hold spaces (it
+ * ends at the first quote followed by a space or the end). 1: in out; 0: none left; -1: unfinished
+ * quote, or longer than out holds (never cut: the rest would be taken for the next argument) */
+static int shell_next_arg(char **args, char *out, size_t out_size)
+{
+    char *p = *args;
+    while (*p == ' ') p++;
+    out[0] = '\0';
+    if (*p == '\0')
+    {
+        return 0;
+    }
+    bool quoted = (*p == '"');
+    if (quoted) p++;
+    size_t len = 0U;
+    while (*p != '\0' && !(quoted ? (*p == '"' && (p[1] == ' ' || p[1] == '\0')) : (*p == ' ')))
+    {
+        if (len >= out_size - 1U)
+        {
+            out[0] = '\0';
+            return -1;
+        }
+        out[len++] = *p++;
+    }
+    if (quoted && *p++ != '"')
+    {
+        out[0] = '\0';
+        return -1;
+    }
+    out[len] = '\0';
+    *args = p;
+    return 1;
+}
+
+/* Nothing but spaces is left of the command line */
+static bool shell_args_done(const char *args)
+{
+    while (*args == ' ') args++;
+    return *args == '\0';
+}
+
+/* Optional channel number, the last argument: false if it is anything else */
+static bool shell_last_channel(char *args, uint8_t *channel)
+{
+    char text[3];
+    int got = shell_next_arg(&args, text, sizeof(text));
+    if (got == 1)
+    {
+        uint32_t val = 0U;
+        for (const char *p = text; *p != '\0'; p++)
+        {
+            if (*p < '0' || *p > '9')
+            {
+                return false;
+            }
+            val = val * 10U + (uint32_t)(*p - '0');
+        }
+        *channel = (uint8_t)val;
+    }
+    return got >= 0 && shell_args_done(args);
 }
 
 void shell_execute(char *input_buffer)
@@ -2175,26 +2238,10 @@ void shell_execute(char *input_buffer)
                 char ssid_buf[WIFI_MAX_SSID_LEN + 1U] = {0};
                 uint8_t chan = WIFI_DEFAULT_AP_CHANNEL;
 
-                if (*p != '\0')
+                if (shell_next_arg(&p, ssid_buf, sizeof(ssid_buf)) < 0 || !shell_last_channel(p, &chan))
                 {
-                    uint32_t idx = 0U;
-                    while (*p != '\0' && *p != ' ' && idx < WIFI_MAX_SSID_LEN)
-                    {
-                        ssid_buf[idx++] = *p++;
-                    }
-                    ssid_buf[idx] = '\0';
-
-                    while (*p == ' ') p++;
-                    if (*p >= '0' && *p <= '9')
-                    {
-                        chan = (uint8_t)(*p - '0');
-                        p++;
-                        if (*p >= '0' && *p <= '9')
-                        {
-                            chan = (uint8_t)(chan * 10U + (*p - '0'));
-                            p++;
-                        }
-                    }
+                    console_puts("Usage: wifi ap start [ssid|\"ssid\"] [channel]\r\n");
+                    return;
                 }
 
                 const char *use_ssid = (ssid_buf[0] != '\0') ? ssid_buf : WIFI_DEFAULT_AP_SSID;
@@ -2909,26 +2956,11 @@ void shell_execute(char *input_buffer)
             char *args = subcmd + 3;
             while (*args == ' ') args++;
             char ssid[PROVISIONING_MAX_SSID_LEN + 1U];
-            char pass[PROVISIONING_MAX_PASS_LEN + 1U];
-            memset(ssid, 0, sizeof(ssid));
-            memset(pass, 0, sizeof(pass));
+            char pass[PROVISIONING_MAX_PASSPHRASE_LEN + 1U];
+            bool parsed = shell_next_arg(&args, ssid, sizeof(ssid)) == 1 &&
+                          shell_next_arg(&args, pass, sizeof(pass)) >= 0 && shell_args_done(args);
 
-            size_t sidx = 0U;
-            while (*args != ' ' && *args != '\0' && sidx < sizeof(ssid) - 1U)
-            {
-                ssid[sidx++] = *args++;
-            }
-            ssid[sidx] = '\0';
-            while (*args == ' ') args++;
-
-            size_t pidx = 0U;
-            while (*args != ' ' && *args != '\0' && pidx < sizeof(pass) - 1U)
-            {
-                pass[pidx++] = *args++;
-            }
-            pass[pidx] = '\0';
-
-            if (ssid[0] != '\0')
+            if (parsed && ssid[0] != '\0')
             {
                 provisioning_status_t rc = provisioning_set_credentials(ssid, pass);
                 if (rc == PROV_OK)
@@ -2950,7 +2982,8 @@ void shell_execute(char *input_buffer)
             }
             else
             {
-                console_puts("Usage: prov set <ssid> [passphrase]\r\n");
+                console_puts("Usage: prov set <ssid> [passphrase]  (quote values with spaces; "
+                             "SSID up to 32, passphrase up to 63 characters)\r\n");
             }
         }
         else if (strncmp(subcmd, "get", 3) == 0)
@@ -3017,36 +3050,11 @@ void shell_execute(char *input_buffer)
             while (*args == ' ') args++;
             char ssid[WPA2_MAX_SSID_LEN + 1U];
             char pass[WPA2_MAX_PASS_LEN + 1U];
-            memset(ssid, 0, sizeof(ssid));
-            memset(pass, 0, sizeof(pass));
-
-            size_t sidx = 0U;
-            while (*args != ' ' && *args != '\0' && sidx < sizeof(ssid) - 1U)
-            {
-                ssid[sidx++] = *args++;
-            }
-            ssid[sidx] = '\0';
-            while (*args == ' ') args++;
-
-            size_t pidx = 0U;
-            while (*args != ' ' && *args != '\0' && pidx < sizeof(pass) - 1U)
-            {
-                pass[pidx++] = *args++;
-            }
-            pass[pidx] = '\0';
-
-            while (*args == ' ') args++;
             uint8_t chan = 0U;
-            if (*args >= '0' && *args <= '9')
-            {
-                chan = (uint8_t)(*args++ - '0');
-                if (*args >= '0' && *args <= '9')
-                {
-                    chan = (uint8_t)(chan * 10U + (*args++ - '0'));
-                }
-            }
+            bool parsed = shell_next_arg(&args, ssid, sizeof(ssid)) == 1 &&
+                          shell_next_arg(&args, pass, sizeof(pass)) >= 0 && shell_last_channel(args, &chan);
 
-            if (ssid[0] != '\0')
+            if (parsed && ssid[0] != '\0')
             {
                 size_t plen = strlen(pass);
                 if (plen < 8U || plen > 64U)
@@ -3078,7 +3086,7 @@ void shell_execute(char *input_buffer)
             }
             else
             {
-                console_puts("Usage: sta connect <ssid> <passphrase> [channel]\r\n");
+                console_puts("Usage: sta connect <ssid> <passphrase> [channel]  (quote values with spaces)\r\n");
             }
         }
         else if (strncmp(subcmd, "disconnect", 10) == 0)

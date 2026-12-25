@@ -45,6 +45,9 @@ ha_api() { # method path [curl args]
 # ha_http.py inside the HA container; the token travels in the environment, not on a command line.
 ha_ws() { HA_TOKEN="$(cat "$TOKEN")" "$RUNTIME" exec -i -e HA_TOKEN ironv-homeassistant python3 - "$@" < ha_http.py; }
 
+# Docker has no `container exists`; inspect works with both
+is_running() { [ "$("$RUNTIME" container inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+
 set_secret() { # key value
     sed -i "s|^$1:.*|$1: \"$2\"|" "$SECRETS"
 }
@@ -86,7 +89,9 @@ cmd_init() {
         rebuilt=1
     fi
 
-    if "$RUNTIME" container exists ironv-mosquitto 2>/dev/null; then
+    # The file was replaced, not rewritten: a running container holds the old one until it restarts (a stopped
+    # one picks up the new file when it starts)
+    if is_running ironv-mosquitto; then
         # A container from before the ACL keeps its old mounts, and a restart would not start the broker
         if ! "$RUNTIME" container inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' ironv-mosquitto |
             grep -qx /ironv/acl; then

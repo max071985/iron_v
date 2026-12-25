@@ -30,5 +30,6 @@ void regress_misc(void);
 void regress_format(void);
 void regress_json(void);
 void regress_mqtt(void);
+void regress_usb(void);
 
 #endif

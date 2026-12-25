@@ -35,11 +35,7 @@ static void uart_backend_flush(void)
 
 static void usb_backend_putc(char c)
 {
-    if (!usb_serial_is_tx_ready())
-    {
-        return;
-    }
-    usb_serial_putc_blocking(c);
+    (void)usb_serial_putc_blocking(c);
 }
 
 static void usb_backend_puts(const char *str)

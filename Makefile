@@ -25,6 +25,23 @@ else
   Q :=
 endif
 
+# `clean` together with other goals (make clean all): one make per goal, in the order given. In a
+# single run -j would delete $(BUILD) while the other goals write it, and the configuration headers
+# generated while this file is read would be gone before they are used. Command-line variables
+# (PROFILE=, BUILD=) reach each run.
+ifneq ($(and $(filter clean,$(MAKECMDGOALS)),$(filter-out clean,$(MAKECMDGOALS))),)
+
+.NOTPARALLEL:
+.PHONY: $(MAKECMDGOALS)
+
+$(firstword $(MAKECMDGOALS)):
+	@for g in $(MAKECMDGOALS); do $(Q)$(MAKE)$(Q) --no-print-directory $$g || exit 1; done
+
+$(filter-out $(firstword $(MAKECMDGOALS)),$(MAKECMDGOALS)):
+	@:
+
+else
+
 ifeq ($(origin CROSS_COMPILE),undefined)
 CROSS_COMPILE := $(shell \
 	if command -v riscv64-unknown-elf-gcc >/dev/null 2>&1; then \
@@ -310,3 +327,5 @@ clean:
 
 # Optional local, untracked targets (e.g. docs)
 -include local.mk
+
+endif   # one goal, or several without clean

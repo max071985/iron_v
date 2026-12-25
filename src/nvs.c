@@ -59,6 +59,9 @@ static bool              s_dirty_seen = false;      /* nvs_tick() has started th
 static uint64_t          s_dirty_since_us = 0U;
 static uint32_t          s_flash_crc = 0U;
 static nvs_commit_gate_t s_commit_gate = NULL;
+static uint64_t          s_retry_delay_us = 0U;     /* non-zero after a failed commit */
+static uint64_t          s_retry_at_us = 0U;
+static bool              s_retry_armed = false;
 
 #if !defined(__riscv)
 /* Host Mock Sector Simulation */
@@ -186,17 +189,32 @@ static nvs_status_t flush_cache_to_flash(void)
     nvs_status_t res = flash_erase_sector(NVS_FLASH_BASE_OFFSET);
     if (res == NVS_OK)
     {
-        flash_write(NVS_FLASH_BASE_OFFSET, &hdr, sizeof(hdr));
-        if (s_active_entries_count > 0U)
+        res = flash_write(NVS_FLASH_BASE_OFFSET, &hdr, sizeof(hdr));
+        if (res == NVS_OK && s_active_entries_count > 0U)
         {
-            flash_write(NVS_FLASH_BASE_OFFSET + sizeof(hdr),
-                        s_nvs_cache,
-                        sizeof(nvs_entry_t) * s_active_entries_count);
+            res = flash_write(NVS_FLASH_BASE_OFFSET + sizeof(hdr),
+                              s_nvs_cache,
+                              sizeof(nvs_entry_t) * s_active_entries_count);
         }
     }
 
+    if (res != NVS_OK)
+    {
+        s_flash_crc = 0U;   /* unknown sector: rewrite */
+        s_dirty = true;     /* nvs_tick() retries after a growing delay */
+        s_retry_armed = false;
+        s_retry_delay_us = (s_retry_delay_us == 0U) ? NVS_RETRY_MIN_US : s_retry_delay_us * 2U;
+        if (s_retry_delay_us > NVS_RETRY_MAX_US)
+        {
+            s_retry_delay_us = NVS_RETRY_MAX_US;
+        }
+        s_stats.commits_failed++;
+        return res;
+    }
+
     s_sector_seq = hdr.seq;
-    s_flash_crc = (res == NVS_OK) ? cache_image_crc() : 0U;   /* unknown sector: rewrite next time */
+    s_flash_crc = cache_image_crc();
+    s_retry_delay_us = 0U;
     s_dirty = false;
     s_dirty_seen = false;
     s_stats.commits_count++;
@@ -259,6 +277,18 @@ void nvs_tick(uint64_t now_us)
     {
         s_dirty_seen = true;
         s_dirty_since_us = now_us;
+    }
+    if (s_retry_delay_us != 0U)
+    {
+        if (!s_retry_armed)
+        {
+            s_retry_armed = true;
+            s_retry_at_us = now_us + s_retry_delay_us;
+        }
+        if (now_us < s_retry_at_us)
+        {
+            return;
+        }
     }
     uint64_t held_us = now_us - s_dirty_since_us;
     bool busy = (s_commit_gate != NULL) && s_commit_gate();

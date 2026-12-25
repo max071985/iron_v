@@ -54,6 +54,10 @@ typedef enum {
 /* "boot_count" is counted in RAM at each nvs_init() and saved only along with a real change: it is
  * 1 + the value in the last saved copy, not the number of boots since the board was first used. */
 
+/* A failed commit is retried after this delay, doubling up to the maximum */
+#define NVS_RETRY_MIN_US        (5000000ULL)
+#define NVS_RETRY_MAX_US        (3600000000ULL)
+
 /* Golden Master Seal Constants */
 /* Deferred commits (REV-16): a sector rewrite erases with interrupts off for ~25 ms; never while
  * the gate (provisioning: a Wi-Fi join in flight) is busy, unless a change has waited this long */
@@ -84,6 +88,7 @@ typedef struct {
     uint32_t commits_skipped;          /* pending changes that matched the sector (nothing written) */
     uint32_t commits_forced;           /* written while the gate was busy (NVS_COMMIT_MAX_HOLD_US) */
     uint32_t commit_max_hold_us;       /* longest time a change waited for its commit */
+    uint32_t commits_failed;           /* erase/write errors; the change stays pending */
 } nvs_stats_t;
 
 /* Golden Master System Health & Sealing Audit Report */

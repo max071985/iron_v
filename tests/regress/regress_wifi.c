@@ -9,8 +9,11 @@
 #include "wpa_ie.h"
 #include "shell.h"
 #include "gpio.h"
+#include "console.h"
+#include "power.h"
 #include "provisioning.h"
 #include "wifi_os_adapter.h"
+
 
 /* ------------------------------------------------------------------------- */
 /* A WPA2 access point for the supplicant                                     */
@@ -183,6 +186,279 @@ static void test_m4_tx_failure_recovers(void)
     REGRESS_ASSERT(t.last_fail == WPA2_FAIL_NONE, "failure cleared");
 }
 
+/* M3 without the TX done of its M4; returns the M4 the station sent (or tried to) */
+#define M4_LEN  WPA2_EAPOL_KEY_FRAME_MIN_LEN
+static wpa2_status_t ap_m3_only(const uint8_t *anonce, const wpa2_ptk_t *ptk, uint8_t gtk_byte, uint8_t *m4)
+{
+    uint8_t f[256];
+    uint8_t kd[128];
+    uint16_t k = ap_kd(kd, ptk->kek, true, gtk_byte, 1U);
+    uint16_t n = ap_frame(f, WPA2_MSG3_KEY_INFO_NOMINAL, anonce, kd, k, ptk->kck);
+    wpa2_status_t st = wpa2_client_rx_eapol(s_ap, f, n);
+    memcpy(m4, g_wpa_drv_host.last_tx + sizeof(eapol_eth_hdr_t), M4_LEN);
+    return st;
+}
+
+/* Several M4s in flight: any one that went out completes the handshake, exactly once */
+static void test_m4_several_in_flight(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t an2[WPA2_NONCE_LEN];
+    uint8_t m4a[M4_LEN];
+    uint8_t m4b[M4_LEN];
+    uint8_t late[M4_LEN];
+    wpa2_ptk_t p;
+    wpa2_ptk_t p2;
+    memset(an, 0x33, sizeof(an));
+    memset(an2, 0x44, sizeof(an2));
+
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m3_only(an, &p, 0x11U, m4a);
+    ap_m3_only(an, &p, 0x11U, m4b);
+    wpa2_client_eapol_txdone(m4a, M4_LEN, true);
+    REGRESS_ASSERT(!wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 0U, "first M4 lost: no keys");
+    wpa2_client_eapol_txdone(m4b, M4_LEN, false);
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 2U &&
+                   g_wpa_drv_host.auth_done_calls == 1U, "the second M4 completes the join");
+    wpa2_client_eapol_txdone(m4a, M4_LEN, false);
+    REGRESS_ASSERT(g_wpa_drv_host.set_key_calls == 2U && g_wpa_drv_host.auth_done_calls == 1U,
+                   "a further M4 installs nothing");
+
+    /* The driver refuses the second M4, the first one goes out */
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m3_only(an, &p, 0x11U, m4a);
+    g_wpa_drv_host.fail_tx = true;
+    REGRESS_ASSERT(ap_m3_only(an, &p, 0x11U, m4b) == WPA2_ERR_TX_FAIL, "second M4 refused");
+    g_wpa_drv_host.fail_tx = false;
+    wpa2_client_eapol_txdone(m4a, M4_LEN, false);
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 2U,
+                   "the first M4 completes the join");
+
+    /* PTK rekey: the M4 of the join is stale, the second M4 of the rekey counts */
+    memcpy(late, m4a, sizeof(late));
+    g_wpa_drv_host.random_fill = 0x7CU;
+    ap_m1(an2);
+    ap_ptk(an2, &p2);
+    ap_m3_only(an2, &p2, 0x11U, m4a);
+    ap_m3_only(an2, &p2, 0x11U, m4b);
+    wpa2_client_eapol_txdone(late, M4_LEN, false);
+    REGRESS_ASSERT(g_wpa_drv_host.set_key_calls == 2U, "M4 of the earlier handshake installs nothing");
+    wpa2_client_eapol_txdone(m4a, M4_LEN, true);
+    wpa2_client_eapol_txdone(m4b, M4_LEN, false);
+    REGRESS_ASSERT(g_wpa_drv_host.set_key_calls == 3U && wpa2_client_is_authenticated() &&
+                   memcmp(g_wpa_drv_host.last_key, p2.tk, WPA2_TK_LEN) == 0, "rekey: the new TK is installed");
+    host_clock_advance_us(2ULL * WPA2_REKEY_CONFIRM_TIMEOUT_US);
+    wpa2_client_tick();
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.disconnect_calls == 0U,
+                   "a finished rekey keeps the connection");
+
+    /* New association, same replay counters: the M4 of the old one is stale */
+    wpa2_client_on_disconnected(3U);
+    s_replay = 0U;
+    g_wpa_drv_host.random_fill = 0x21U;
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m3_only(an, &p, 0x11U, m4a);
+    wpa2_client_eapol_txdone(late, M4_LEN, false);
+    REGRESS_ASSERT(!wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 3U,
+                   "M4 of an earlier association installs nothing");
+    wpa2_client_eapol_txdone(m4a, M4_LEN, false);
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 5U, "its own M4 does");
+    wpa2_client_on_disconnected(3U);
+}
+
+/* PTK rekey whose M4 is never confirmed: the AP may use the new key, so the connection is left */
+static void test_rekey_unconfirmed_leaves(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t an2[WPA2_NONCE_LEN];
+    uint8_t m4[M4_LEN];
+    wpa2_ptk_t p;
+    wpa2_ptk_t p2;
+    wpa2_telemetry_t t;
+    memset(an, 0x33, sizeof(an));
+    memset(an2, 0x44, sizeof(an2));
+
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m3(an, &p, 0x11U, 1U);
+    g_wpa_drv_host.random_fill = 0x7CU;
+    ap_m1(an2);
+    ap_ptk(an2, &p2);
+    ap_m3_only(an2, &p2, 0x11U, m4);
+    wpa2_client_eapol_txdone(m4, M4_LEN, true);
+    host_clock_advance_us(WPA2_REKEY_CONFIRM_TIMEOUT_US - 1U);
+    wpa2_client_tick();
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.disconnect_calls == 0U,
+                   "time for the AP's M3 retransmits");
+    ap_m3_only(an2, &p2, 0x11U, m4);        /* does not extend the time */
+    host_clock_advance_us(1U);
+    wpa2_client_tick();
+    wpa2_client_tick();
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(!wpa2_client_is_authenticated() && g_wpa_drv_host.disconnect_calls == 1U &&
+                   t.last_fail == WPA2_FAIL_M4_TX, "then the connection is left, once");
+    wpa2_client_eapol_txdone(m4, M4_LEN, false);
+    REGRESS_ASSERT(!wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 2U,
+                   "a late TX done does not revive it");
+    wpa2_client_on_disconnected(8U);
+}
+
+/* A forged plaintext M1 between M2 and M3 neither fails the join nor blames the password */
+static void test_forged_m1(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t forged[WPA2_NONCE_LEN];
+    uint8_t m4[M4_LEN];
+    wpa2_ptk_t p;
+    wpa2_ptk_t wrong;
+    wpa2_telemetry_t t;
+    memset(an, 0x33, sizeof(an));
+    memset(forged, 0x99, sizeof(forged));
+
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m1(forged);
+    REGRESS_ASSERT(ap_m3(an, &p, 0x11U, 1U) == WPA2_OK && wpa2_client_is_authenticated() &&
+                   memcmp(g_wpa_drv_host.last_key, "\x11\x11", 2U) == 0 && g_wpa_drv_host.set_key_calls == 2U,
+                   "the AP's M3 still completes the join");
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.mic_failures == 0U, "and is no MIC failure");
+    /* A forged M1 after the join, then the AP's M3 again: nothing reinstalled */
+    ap_m1(forged);
+    REGRESS_ASSERT(ap_m3(an, &p, 0x11U, 1U) == WPA2_OK && g_wpa_drv_host.set_key_calls == 2U,
+                   "no key reinstalled");
+
+    /* Forged M3: rejected, and the failed join is not blamed on the password */
+    wpa2_client_on_disconnected(3U);
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    memset(&wrong, 0x77, sizeof(wrong));
+    REGRESS_ASSERT(ap_m3_only(forged, &wrong, 0x11U, m4) == WPA2_ERR_MIC_FAIL, "forged M3 refused");
+    wpa2_client_on_disconnected(15U);
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.last_fail == WPA2_FAIL_M3_MIC && t.mic_failures == 1U, "reported as bad frames");
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    wpa2_client_on_disconnected(15U);
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.last_fail == WPA2_FAIL_NO_M3, "no M3 at all still points at the password");
+}
+
+/* stop() and configure() end the handshake: a TX done that is still on its way opens nothing */
+static void test_stop_ends_handshake(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t m4[M4_LEN];
+    wpa2_ptk_t p;
+    memset(an, 0x33, sizeof(an));
+    for (int by_configure = 0; by_configure < 2; by_configure++)
+    {
+        ap_setup();
+        wpa2_client_sta_connect(s_ap);
+        ap_m1(an);
+        ap_ptk(an, &p);
+        ap_m3_only(an, &p, 0x11U, m4);
+        if (by_configure != 0)
+        {
+            wpa2_client_configure("other", "password2");
+        }
+        else
+        {
+            wpa2_client_stop();
+        }
+        wpa2_client_start();        /* a new attempt began meanwhile */
+        wpa2_client_eapol_txdone(m4, M4_LEN, false);
+        REGRESS_ASSERT(!wpa2_client_is_authenticated() && g_wpa_drv_host.set_key_calls == 0U &&
+                       g_wpa_drv_host.auth_done_calls == 0U, "late M4 ignored after stop/configure");
+        REGRESS_ASSERT(wpa2_client_get_ptk(&p) != WPA2_OK, "session keys gone");
+    }
+    /* A passphrase that is refused outright leaves a running session alone */
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    ap_m3(an, &p, 0x11U, 1U);
+    REGRESS_ASSERT(wpa2_client_configure("other", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") ==
+                   WPA2_ERR_UNSUPPORTED && wpa2_client_is_authenticated() &&
+                   ap_group(&p, 0x22U, 2U) == WPA2_OK, "refused credentials keep the session");
+    wpa2_client_on_disconnected(3U);
+}
+
+/* Key data up to WPA2_KEY_DATA_MAX_LEN, e.g. an AP with vendor KDEs in M3 */
+static void test_large_key_data(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t plain[WPA2_KEY_DATA_MAX_LEN];
+    uint8_t back[WPA2_KEY_DATA_MAX_LEN];
+    uint8_t kd[WPA2_KEY_DATA_MAX_LEN + 8U];
+    uint8_t f[WPA2_EAPOL_KEY_FRAME_MIN_LEN + WPA2_KEY_DATA_MAX_LEN];
+    uint16_t wl = 0U;
+    uint16_t pl = 0U;
+    wpa2_ptk_t p;
+    memset(an, 0x33, sizeof(an));
+    for (size_t i = 0U; i < sizeof(plain); i++)
+    {
+        plain[i] = (uint8_t)i;
+    }
+    for (uint16_t n = 16U; n <= WPA2_KEY_DATA_MAX_LEN - 8U; n = (uint16_t)(n + 8U))
+    {
+        REGRESS_ASSERT(wpa2_crypto_aes_wrap(an, plain, n, kd, &wl) == WPA2_OK && wl == n + 8U &&
+                       wpa2_crypto_aes_unwrap(an, kd, wl, back, &pl) == WPA2_OK && pl == n &&
+                       memcmp(back, plain, n) == 0, "key wrap round trip");
+    }
+    REGRESS_ASSERT(wpa2_crypto_aes_unwrap(an, kd, WPA2_KEY_DATA_MAX_LEN + 8U, back, &pl) == WPA2_ERR_BUFFER_SMALL,
+                   "larger than the buffers");
+
+    /* M3 with 248 bytes of key data: RSN IE, vendor element, GTK KDE */
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    const size_t gtk_kde = 2U + RSN_SELECTOR_LEN + WPA_KDE_GTK_INFO_LEN + WPA2_GTK_LEN;
+    size_t n = s_ie_len;
+    size_t extra = WPA2_KEY_DATA_MAX_LEN - 8U - gtk_kde - n - 2U;
+    memcpy(plain, s_ie, n);
+    plain[n++] = WPA_KDE_TYPE;
+    plain[n++] = (uint8_t)extra;
+    memset(&plain[n], 0x01, extra);
+    n += extra;
+    const uint8_t kde_hdr[8] = {WPA_KDE_TYPE, (uint8_t)(gtk_kde - 2U), 0x00U, 0x0FU, 0xACU, 0x01U, 0x01U, 0x00U};
+    memcpy(&plain[n], kde_hdr, sizeof(kde_hdr));
+    memset(&plain[n + sizeof(kde_hdr)], 0x5C, WPA2_GTK_LEN);
+    wpa2_crypto_aes_wrap(p.kek, plain, (uint16_t)(n + gtk_kde), kd, &wl);
+    REGRESS_ASSERT(wl == WPA2_KEY_DATA_MAX_LEN, "largest key data");
+    uint16_t len = ap_frame(f, WPA2_MSG3_KEY_INFO_NOMINAL, an, kd, wl, p.kck);
+    REGRESS_ASSERT(wpa2_client_rx_eapol(s_ap, f, len) == WPA2_OK, "M3 accepted");
+    sta_tx_done();
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.last_key[0] == 0x5CU, "and its GTK installed");
+    wpa2_client_on_disconnected(3U);
+}
+
+/* Cleared credentials take the cached PMK with them */
+static void test_clear_forgets_pmk(void)
+{
+    wpa2_telemetry_t t;
+    ap_setup();
+    REGRESS_ASSERT(provisioning_clear_credentials() == PROV_OK, "credentials cleared");
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(!t.has_pmk && wpa2_client_sta_connect(s_ap) != 0, "no join with the old PMK");
+    wpa2_client_configure("IEEE", "password");
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.has_pmk && t.pmk_derivations == 2U && t.pmk_cache_hits == 0U, "derived again, not cached");
+}
+
 static void test_key_reinstallation(void)
 {
     uint8_t an1[WPA2_NONCE_LEN];
@@ -307,6 +583,35 @@ static void test_health_verdict(void)
     wifi_os_adapter_init();
 }
 
+/* The console waits for the UART: nothing is printed with interrupts off */
+extern uint32_t g_host_irqs_off;     /* src/wifi_os_adapter.c */
+static uint32_t s_prints;
+static uint32_t s_prints_irqs_off;
+
+static void count_prints(const char *s)
+{
+    (void)s;
+    s_prints++;
+    s_prints_irqs_off += g_host_irqs_off;
+}
+
+static void test_oom_message_with_interrupts_on(void)
+{
+    s_prints = 0U;
+    s_prints_irqs_off = 0U;
+    g_host_console_hook = count_prints;
+    REGRESS_ASSERT(wifi_osi_malloc(1024U * 1024U) == NULL, "more than the Wi-Fi heap");
+    REGRESS_ASSERT(s_prints > 0U && s_prints_irqs_off == 0U && g_host_irqs_off == 0U, "message printed outside");
+
+    uint8_t *a = (uint8_t *)wifi_osi_malloc(16U);
+    memset(a, 0, 64U);      /* runs over the next block header */
+    s_prints = 0U;
+    REGRESS_ASSERT(wifi_osi_malloc(16U) == NULL && s_prints > 0U && s_prints_irqs_off == 0U && g_host_irqs_off == 0U,
+                   "the same for a damaged heap");
+    g_host_console_hook = NULL;
+    wifi_os_adapter_init();
+}
+
 /* The SPI flash pins, the USB pins and pins that do not exist are refused */
 static void test_gpio_flash_pins(void)
 {
@@ -339,6 +644,10 @@ static void test_driver_errors(void)
     provisioning_get_setup(&setup);
     REGRESS_ASSERT(!setup.active && !wifi_is_ap_active(), "and is not left on");
 
+    wifi_host_set_driver_errors(0, WIFI_HOST_AP_NO_EVENT);
+    REGRESS_ASSERT(wifi_start_ap(NULL, NULL, 1U) == WIFI_ERR_DRIVER && !wifi_is_ap_active(),
+                   "a start that AP_START never confirms is an error");
+
     wifi_host_set_driver_errors(0x101, 0);
     REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER, "init error returned");
     REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER && wifi_start_ap(NULL, NULL, 1U) == WIFI_ERR_DRIVER &&
@@ -350,6 +659,39 @@ static void test_driver_errors(void)
     wifi_host_set_driver_errors(0, 0);
     REGRESS_ASSERT(wifi_init() == WIFI_OK && wifi_start_ap(NULL, NULL, 1U) == WIFI_OK, "works again");
     wifi_stop_ap();
+}
+
+/* A failed driver init is retried by a few software resets, never in an endless loop */
+static void test_init_failure_resets(void)
+{
+    uint32_t before = wifi_host_init_resets();
+    (void)power_write_retained_store(WIFI_INIT_RESET_STORE, 0U);        /* power cycle */
+    for (uint32_t boot = 0U; boot < WIFI_INIT_MAX_RESETS + 3U; boot++)
+    {
+        wifi_host_set_driver_errors(0x101, 0);
+        REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER, "init fails on every boot");
+        REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER, "a second call in one boot asks for no reset");
+    }
+    REGRESS_ASSERT(wifi_host_init_resets() - before == WIFI_INIT_MAX_RESETS, "then the board stays up");
+
+    /* Unknown register contents count as no resets; a working init clears the count */
+    before = wifi_host_init_resets();
+    (void)power_write_retained_store(WIFI_INIT_RESET_STORE, 0xA5A5A5FFU);
+    wifi_host_set_driver_errors(0x101, 0);
+    (void)wifi_init();
+    REGRESS_ASSERT(wifi_host_init_resets() - before == 1U &&
+                   power_read_retained_store(WIFI_INIT_RESET_STORE) == (WIFI_INIT_RESET_MAGIC | 1U), "count starts at 1");
+    wifi_host_set_driver_errors(0, 0);
+    REGRESS_ASSERT(wifi_init() == WIFI_OK && power_read_retained_store(WIFI_INIT_RESET_STORE) == 0U,
+                   "success clears it");
+}
+
+/* Leaving the network does not stop the STA interface: the state must still allow the next join to send */
+static void test_stop_sta_keeps_interface(void)
+{
+    wifi_host_set_sta_connected(true);
+    REGRESS_ASSERT(wifi_stop_sta() == WIFI_OK && !wifi_is_sta_connected() &&
+                   wifi_get_state() == WIFI_STATE_ACTIVE, "STA left, interface up");
 }
 
 static void test_world_safe_channels(void)
@@ -383,6 +725,37 @@ static void test_wait_feed_decision(void)
     REGRESS_ASSERT(wdt_progress_recent(t + WDT_PROGRESS_LIMIT_US - 1ULL, t), "feeds up to the limit");
     REGRESS_ASSERT(!wdt_progress_recent(t + WDT_PROGRESS_LIMIT_US, t), "a stalled main loop stops the feeds");
     REGRESS_ASSERT(WDT_PROGRESS_LIMIT_US >= 60000000ULL, "limit leaves room for long operations");
+}
+
+/* The Wi-Fi task counts as blocked only after a minute of main-loop time without one idle pass */
+static void test_task_watch(void)
+{
+    const uint64_t step = 1000ULL;
+    wdt_task_watch_t w = {0};
+    uint64_t t = 3600000000ULL;
+    uint32_t marks = 0U;
+    bool blocked = false;
+    for (uint32_t i = 0U; i < 200000U; i++, t += step)
+    {
+        blocked |= wdt_task_blocked(&w, ++marks, t);
+    }
+    REGRESS_ASSERT(!blocked, "an idle task is healthy for ever");
+
+    /* Main loop stuck for ten minutes, then the task is busy with one message for a while */
+    t += 600000000ULL;
+    for (uint32_t i = 0U; i < 1000U; i++, t += step)
+    {
+        blocked |= wdt_task_blocked(&w, marks, t);
+    }
+    REGRESS_ASSERT(!blocked, "time the task could not run in does not count");
+
+    uint64_t from = t;
+    while (!wdt_task_blocked(&w, marks, t) && t < from + 2ULL * WDT_TASK_LIMIT_US)
+    {
+        t += step;
+    }
+    REGRESS_ASSERT(t - from > WDT_TASK_LIMIT_US - 2000000ULL && t - from <= WDT_TASK_LIMIT_US, "a blocked one is found");
+    REGRESS_ASSERT(!wdt_task_blocked(&w, marks + 1U, t), "one pass clears it");
 }
 
 /* A join without a beacon RSN IE still works and is counted */
@@ -518,6 +891,12 @@ void regress_wifi(void)
     printf("  [TEST] regressions: wifi...\n");
     test_key_reinstallation();
     test_m4_tx_failure_recovers();
+    test_m4_several_in_flight();
+    test_rekey_unconfirmed_leaves();
+    test_forged_m1();
+    test_stop_ends_handshake();
+    test_large_key_data();
+    test_clear_forgets_pmk();
     test_key_install_failure_on_join(1U);
     test_key_install_failure_on_join(2U);
     test_group_rekey_install_failure();
@@ -525,10 +904,14 @@ void regress_wifi(void)
     test_full_length_credentials();
     test_ssid_printable();
     test_health_verdict();
+    test_oom_message_with_interrupts_on();
     test_gpio_flash_pins();
     test_driver_errors();
+    test_init_failure_resets();
+    test_stop_sta_keeps_interface();
     test_world_safe_channels();
     test_wait_feed_decision();
+    test_task_watch();
     test_missing_beacon_ie();
     wpa2_client_init();
     wpa_drv_host_reset();

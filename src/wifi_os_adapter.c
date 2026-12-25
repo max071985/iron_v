@@ -111,13 +111,13 @@ void *wifi_osi_malloc(size_t size)
     {
         if (curr->magic != WIFI_BLOCK_MAGIC)
         {
+            uint32_t magic = curr->magic;
+            interrupt_global_restore(prev_mstatus);
             console_puts("[wifi_malloc] CORRUPT: curr=0x");
             put_hex((uint32_t)(uintptr_t)curr);
             console_puts(" magic=0x");
-
-            put_hex(curr->magic);
+            put_hex(magic);
             console_puts("\r\n");
-            interrupt_global_restore(prev_mstatus);
             return NULL; /* Memory corruption detected */
         }
 
@@ -147,15 +147,16 @@ void *wifi_osi_malloc(size_t size)
 
     if (best == NULL)
     {
+        uint32_t used = (uint32_t)s_allocated_bytes;
+        s_alloc_failures++;
+        interrupt_global_restore(prev_mstatus);
         console_puts("[wifi_malloc] OOM: need=");
         put_dec((uint32_t)size);
         console_puts(" used=");
-        put_dec((uint32_t)s_allocated_bytes);
+        put_dec(used);
         console_puts(" / ");
         put_dec(WIFI_HEAP_SIZE);
         console_puts("\r\n");
-        s_alloc_failures++;
-        interrupt_global_restore(prev_mstatus);
         return NULL; /* Out of memory in Wi-Fi arena */
     }
 
@@ -569,6 +570,10 @@ static void *wifi_thread_semphr_get_wrapper(void)
 /* ========================================================================= */
 /* 5. Queues (Thread-Safe Single-Producer Single-Consumer Ring Buffers)       */
 /* ========================================================================= */
+/* The blob's one task (ppTask) waits for work only in queue_recv; it counts its passes there */
+static const task_control_block_t *s_wifi_task = NULL;
+static uint32_t s_wifi_task_passes = 0U;
+
 #define BAREMETAL_QUEUE_MAGIC 0x51554555U /* "QUEU" */
 
 typedef struct baremetal_queue {
@@ -719,6 +724,10 @@ static int32_t queue_recv_wrapper(void *queue, void *item, uint32_t block_time_t
     uint64_t start_ms = systimer_get_ms();
     while (1)
     {
+        if (task_get_current() == s_wifi_task)
+        {
+            s_wifi_task_passes++;
+        }
         wifi_os_adapter_poll();
 
         uint32_t prev = interrupt_global_save_and_disable();
@@ -898,12 +907,12 @@ typedef struct {
     void         *timer_handle;  /* Opaque handle passed by caller */
     ETSTimerFunc  fn;            /* Validated callback function pointer */
     void         *arg;           /* Callback argument */
+    uint32_t      fires;         /* Callback invocations (diagnostics) */
     uint64_t      expire_us;     /* Expiration timestamp in microseconds */
-    uint32_t      period_us;     /* Period in microseconds */
+    uint64_t      period_us;     /* Period in microseconds: 32 bits end at 71 minutes */
+    uint32_t      max_us;        /* Longest callback run time (diagnostics) */
     bool          repeat;        /* Periodic timer */
     bool          active;        /* Arm status */
-    uint32_t      fires;         /* Callback invocations (diagnostics) */
-    uint32_t      max_us;        /* Longest callback run time (diagnostics) */
 } wifi_timer_tracker_t;
 
 /* Longest wifi_poll_rx_traffic() call made from the adapter poll (diagnostics) */
@@ -972,14 +981,14 @@ static void timer_setfn_wrapper(void *ptimer, void *pfunction, void *parg)
         slot->arg = parg;
         slot->active = false;
         slot->repeat = false;
-        slot->period_us = 0U;
+        slot->period_us = 0ULL;
         slot->expire_us = 0ULL;
     }
     interrupt_global_restore(prev);
     timer_slot_account(slot == NULL);
 }
 
-static void timer_arm_us_wrapper(void *ptimer, uint32_t us, bool repeat)
+static void timer_arm_us(void *ptimer, uint64_t us, bool repeat)
 {
     if (ptimer == NULL) return;
 
@@ -1030,7 +1039,7 @@ static void timer_arm_us_wrapper(void *ptimer, uint32_t us, bool repeat)
 
         if (slot->fn != NULL && is_valid_instruction_address((uintptr_t)slot->fn))
         {
-            slot->expire_us = systimer_get_us() + (uint64_t)us;
+            slot->expire_us = systimer_get_us() + us;
             slot->period_us = us;
             slot->repeat = repeat;
             slot->active = true;
@@ -1040,9 +1049,14 @@ static void timer_arm_us_wrapper(void *ptimer, uint32_t us, bool repeat)
     timer_slot_account(full);
 }
 
+static void timer_arm_us_wrapper(void *timer, uint32_t us, bool repeat)
+{
+    timer_arm_us(timer, us, repeat);
+}
+
 static void timer_arm_wrapper(void *timer, uint32_t tmout_ms, bool repeat)
 {
-    timer_arm_us_wrapper(timer, tmout_ms * 1000U, repeat);
+    timer_arm_us(timer, tmout_ms * US_PER_MS, repeat);
 }
 
 static void timer_disarm_wrapper(void *timer)
@@ -1074,7 +1088,7 @@ static void timer_done_wrapper(void *ptimer)
             s_timer_trackers[i].fn = NULL;
             s_timer_trackers[i].arg = NULL;
             s_timer_trackers[i].expire_us = 0ULL;
-            s_timer_trackers[i].period_us = 0U;
+            s_timer_trackers[i].period_us = 0ULL;
             s_timer_trackers[i].repeat = false;
         }
     }
@@ -1094,7 +1108,7 @@ static void wifi_timer_invalidate_handle(void *ptr)
             s_timer_trackers[i].fn = NULL;
             s_timer_trackers[i].arg = NULL;
             s_timer_trackers[i].expire_us = 0ULL;
-            s_timer_trackers[i].period_us = 0U;
+            s_timer_trackers[i].period_us = 0ULL;
             s_timer_trackers[i].repeat = false;
         }
     }
@@ -1122,7 +1136,7 @@ void wifi_os_adapter_print_timers(void)
         console_puts("    ");
         put_hex((uint32_t)(uintptr_t)t->fn);
         console_puts(" ");
-        put_dec(t->period_us);
+        put_dec((t->period_us > UINT32_MAX) ? UINT32_MAX : (uint32_t)t->period_us);
         console_puts(t->repeat ? " R" : " -");
         console_puts(t->active ? " A " : " - ");
         put_dec(t->fires);
@@ -1176,9 +1190,9 @@ void wifi_os_adapter_poll(void)
             ETSTimerFunc fn = s_timer_trackers[i].fn;
             void *arg = s_timer_trackers[i].arg;
 
-            if (s_timer_trackers[i].repeat && s_timer_trackers[i].period_us > 0U)
+            if (s_timer_trackers[i].repeat && s_timer_trackers[i].period_us > 0ULL)
             {
-                s_timer_trackers[i].expire_us += (uint64_t)s_timer_trackers[i].period_us;
+                s_timer_trackers[i].expire_us += s_timer_trackers[i].period_us;
             }
             else
             {
@@ -1256,6 +1270,7 @@ static int32_t task_create_pinned_to_core_wrapper(void *task_func, const char *n
     int rc = task_create(name, (task_entry_t)task_func, param, prio, stack, stack_sz);
     if (rc >= 0)
     {
+        s_wifi_task = task_get_by_id((uint32_t)rc);
         if (task_handle != NULL)
         {
             *(void **)task_handle = (void *)task_get_by_id((uint32_t)rc);
@@ -1263,6 +1278,22 @@ static int32_t task_create_pinned_to_core_wrapper(void *task_func, const char *n
         return 1;
     }
     return 0;
+}
+
+void wifi_os_adapter_watch_task(void)
+{
+    static wdt_task_watch_t watch;
+    /* Not created, or ended by the blob after a failed init: nothing to watch */
+    if (s_wifi_task == NULL || s_wifi_task->state == TASK_STATE_TERMINATED || s_wifi_task->state == TASK_STATE_UNUSED)
+    {
+        return;
+    }
+    if (wdt_task_blocked(&watch, s_wifi_task_passes, systimer_get_us()))
+    {
+        console_puts("[wifi_os] ERROR: the Wi-Fi task is blocked; restarting\r\n");
+        console_flush();
+        wdt_restart_system();
+    }
 }
 
 static int32_t task_create_wrapper(void *task_func, const char *name, uint32_t stack_depth, void *param, uint32_t prio, void *task_handle)
@@ -2120,8 +2151,9 @@ void wifi_os_adapter_register_wpa_stubs(void)
 #else
 
 /* Host Test Emulation Stubs */
-uint32_t interrupt_global_save_and_disable(void) { return 0; }
-void interrupt_global_restore(uint32_t prev_mstatus) { (void)prev_mstatus; }
+uint32_t g_host_irqs_off = 0U;
+uint32_t interrupt_global_save_and_disable(void) { uint32_t prev = g_host_irqs_off; g_host_irqs_off = 1U; return prev; }
+void interrupt_global_restore(uint32_t prev_mstatus) { g_host_irqs_off = prev_mstatus; }
 void (*g_host_console_hook)(const char *s) = NULL;   /* tests read what the console would show */
 void console_puts(const char *s) { if (g_host_console_hook != NULL) g_host_console_hook(s); }
 void put_hex(uint32_t val) { (void)val; }
@@ -2175,7 +2207,7 @@ void wpa_drv_deauthenticate(uint8_t reason) { g_wpa_drv_host.deauth_calls++; g_w
 int wpa_drv_tx_eapol(const uint8_t *eth_frame, uint16_t len)
 {
     g_wpa_drv_host.tx_calls++;
-    if (len > sizeof(g_wpa_drv_host.last_tx)) return -1;
+    if (g_wpa_drv_host.fail_tx || len > sizeof(g_wpa_drv_host.last_tx)) return -1;
     memcpy(g_wpa_drv_host.last_tx, eth_frame, len);
     g_wpa_drv_host.last_tx_len = len;
     return 0;
@@ -2218,7 +2250,7 @@ void wifi_os_adapter_init(void)
         s_timer_trackers[i].arg = NULL;
         s_timer_trackers[i].active = false;
         s_timer_trackers[i].expire_us = 0ULL;
-        s_timer_trackers[i].period_us = 0U;
+        s_timer_trackers[i].period_us = 0ULL;
         s_timer_trackers[i].repeat = false;
     }
 

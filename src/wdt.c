@@ -1,6 +1,8 @@
 #include "wdt.h"
 #include "io_constants.h"
 #include "utils.h"
+#include "interrupt.h"
+#include "regs/lp_aon.h"
 
 static wdt_supervisor_t g_wdt_supervisor = {
     .feed_interval_ms = 0,
@@ -251,6 +253,16 @@ void lp_wdt_enable(void)
     FENCE();
     *RTC_WDT_WPROTECT_REG = 0;
     FENCE();
+}
+
+void wdt_restart_system(void)
+{
+    (void)interrupt_global_save_and_disable();
+    *LP_AON_SYS_CFG_REG |= LP_AON_SYS_CFG_HPSYS_SW_RESET_M;
+    while (1)
+    {
+        asm volatile("wfi");
+    }
 }
 
 void wdt_get_status(wdt_supervisor_t *status)

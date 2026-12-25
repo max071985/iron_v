@@ -507,14 +507,14 @@ static void regress_web_evict(void)
     /* The oldest of the same source goes first, although another is older */
     rw_connect(&a, RW_PEER_IP + 1U, 44001U);
     rw_send(&a, 0x18U, "G");
-    regress_advance_clock(1000U);
+    host_clock_advance_us(1000U);
     rw_connect(&b, RW_PEER_IP, 44002U);
     rw_send(&b, 0x18U, "G");
     rw_connect(&c, RW_PEER_IP, 44003U);
-    regress_advance_clock(HTTP_REQUEST_EVICT_AGE_US - 1001U);
+    host_clock_advance_us(HTTP_REQUEST_EVICT_AGE_US - 1001U);
     rw_send(&c, 0x18U, RW_GET_DEVICE);
     REGRESS_ASSERT(c.rx == 0U && !a.rst && !b.rst, "fresh incomplete requests keep their slots");
-    regress_advance_clock(1001U);
+    host_clock_advance_us(1001U);
     c.seq -= (uint32_t)strlen(RW_GET_DEVICE);   /* the client resends */
     rw_send(&c, 0x18U, RW_GET_DEVICE);
     REGRESS_ASSERT(b.rst && !a.rst && c.rx > 0U, "stalled request of the same source gives way");
@@ -522,7 +522,7 @@ static void regress_web_evict(void)
     /* None of the same source: the oldest */
     rw_connect(&d, RW_PEER_IP, 44004U);
     rw_send(&d, 0x18U, "G");
-    regress_advance_clock(HTTP_REQUEST_EVICT_AGE_US);
+    host_clock_advance_us(HTTP_REQUEST_EVICT_AGE_US);
     rw_connect(&e, RW_PEER_IP + 2U, 44005U);
     rw_send(&e, 0x18U, RW_GET_DEVICE);
     REGRESS_ASSERT(a.rst && !d.rst && e.rx > 0U, "else the oldest one");

@@ -642,6 +642,7 @@ provisioning_status_t provisioning_clear_credentials(void)
     memset(&s_prov_creds, 0, sizeof(s_prov_creds));
     s_prov_creds.provisioned = false;
     s_prov_join.unproven = false;
+    wpa2_client_forget_pmk();
 
     s_prov_state = PROV_STATE_UNPROVISIONED;
     s_prov_telemetry.state = s_prov_state;

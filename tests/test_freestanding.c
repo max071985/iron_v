@@ -171,7 +171,7 @@ uint64_t systimer_get_us(void)
     return s_host_now_us;
 }
 
-void regress_advance_clock(uint64_t us)
+void host_clock_advance_us(uint64_t us)     /* also for tests/regress/ */
 {
     s_host_now_us += us;
 }

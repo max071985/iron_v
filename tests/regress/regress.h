@@ -20,7 +20,7 @@ void regress_fail(const char *file, int line, const char *msg);
 } while (0)
 
 /* Moves the host clock, systimer_get_us() (tests/test_freestanding.c) */
-void regress_advance_clock(uint64_t us);
+void host_clock_advance_us(uint64_t us);
 
 void regress_net(void);
 void regress_web(void);

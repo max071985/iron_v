@@ -304,8 +304,6 @@ void shell_print_help(void)
     console_puts("  tasks               - Show cooperative coroutine scheduler tasks & status\r\n");
     console_puts("  loop [reset|pbkdf2] - Main-loop latency, per-client budgets, flash IRQ-off windows\r\n");
     console_puts("  pmp                 - Show RISC-V PMP & HP_APM memory protection status\r\n");
-    console_puts("  peek <hex_addr>     - Read 32-bit word from hex address\r\n");
-    console_puts("  poke <addr> <val>   - Write 32-bit hex value to address\r\n");
     console_puts("  ecall               - Trigger controlled M-mode software trap (ECALL)\r\n");
     console_puts("  panic               - Trigger illegal instruction exception to test panic dump\r\n");
     console_puts("  timer [start|stop]  - Show or control periodic timer telemetry\r\n");
@@ -1120,77 +1118,6 @@ void shell_execute(char *input_buffer)
     else if (strncmp(input_buffer, "seal", 4) == 0 || strncmp(input_buffer, "golden", 6) == 0)
     {
         golden_master_print_report();
-    }
-    else if (strncmp(input_buffer, "peek", 4) == 0 && (input_buffer[4] == ' ' || input_buffer[4] == '\0'))
-    {
-        uint32_t addr = 0;
-        char *arg = input_buffer + 4;
-        if (s_htoi(&arg, &addr))
-        {
-            mem_access_t access = check_mem_access(addr);
-            if (access == MEM_ACCESS_INVALID)
-            {
-                console_puts("ERROR: Address ");
-                put_hex(addr);
-                console_puts(" is out of bounds or not 4-byte aligned. Read rejected.\r\n");
-            }
-            else
-            {
-                uint32_t val = *(volatile uint32_t *)(uintptr_t)addr;
-                console_puts("[");
-                put_hex(addr);
-                console_puts("] = ");
-                put_hex(val);
-                if (access == MEM_ACCESS_READONLY)
-                {
-                    console_puts(" (READ-ONLY)");
-                }
-                else if (access == MEM_ACCESS_MMIO)
-                {
-                    console_puts(" (MMIO)");
-                }
-                console_puts("\r\n");
-            }
-        }
-        else
-        {
-            console_puts("Usage: peek <hex_address>\r\n");
-        }
-    }
-    else if (strncmp(input_buffer, "poke", 4) == 0 && (input_buffer[4] == ' ' || input_buffer[4] == '\0'))
-    {
-        uint32_t addr = 0, val = 0;
-        char *arg = input_buffer + 4;
-        if (s_htoi(&arg, &addr) && s_htoi(&arg, &val))
-        {
-            mem_access_t access = check_mem_access(addr);
-            if (access == MEM_ACCESS_INVALID)
-            {
-                console_puts("ERROR: Address ");
-                put_hex(addr);
-                console_puts(" is out of bounds or not 4-byte aligned. Write rejected.\r\n");
-            }
-            else if (access == MEM_ACCESS_READONLY)
-            {
-                console_puts("ERROR: Address ");
-                put_hex(addr);
-                console_puts(" is in READ-ONLY memory. Write prohibited to prevent crash/corruption.\r\n");
-            }
-            else
-            {
-                *(volatile uint32_t *)(uintptr_t)addr = val;
-                FENCE();
-                console_puts("Written [");
-                put_hex(addr);
-                console_puts("] = ");
-                put_hex(val);
-                console_puts("\r\n");
-            }
-        }
-        else
-        {
-            console_puts("Usage: poke <hex_address> <hex_value>\r\n");
-        }
     }
     else if (strcmp(input_buffer, "ecall") == 0)
     {

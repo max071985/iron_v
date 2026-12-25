@@ -3,7 +3,7 @@
  *
  * LAN speed test (speedtest.c, UDP port SPEEDTEST_DEFAULT_PORT), stability soak (soak.c), the
  * diagnostic routes /api/telemetry, /api/health and /api/speedtest, and their `info` lines and
- * commands. do-test and `soak` live in test.c (on-target only).
+ * commands. do-test and `soak` live in test.c (on-target only), `peek` and `poke` in mem_cmd.c.
  */
 #include "speedtest.h"
 #include "soak.h"

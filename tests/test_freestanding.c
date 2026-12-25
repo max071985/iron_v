@@ -7826,10 +7826,10 @@ static void test_module_registry(void)
     TEST_ASSERT(module_find("mqtt")->device_json != NULL && module_find("light")->event != NULL &&
                 module_find("ieee802154")->init == NULL, "hooks as declared (802.15.4 has no boot init)");
 
-    /* Shell commands: the host build has the light, mqtt, 15.4 and speedtest commands (do-test and
+    /* Shell commands: the host build has the light, mqtt, 15.4 and dev module commands (do-test and
      * soak live in test.c, on-target only) */
-    static const char *const cmds[] = {"light", "mqtt", "15.4", "speedtest"};
-    TEST_ASSERT(shell_command_count() == sizeof(cmds) / sizeof(cmds[0]), "four module commands on the host");
+    static const char *const cmds[] = {"light", "mqtt", "15.4", "speedtest", "peek", "poke"};
+    TEST_ASSERT(shell_command_count() == sizeof(cmds) / sizeof(cmds[0]), "every module command of the host build registered once");
     for (uint32_t i = 0U; i < sizeof(cmds) / sizeof(cmds[0]); i++)
     {
         const shell_command_t *c = shell_command_find(cmds[i], strlen(cmds[i]));

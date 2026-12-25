@@ -171,6 +171,11 @@ uint64_t systimer_get_us(void)
     return s_host_now_us;
 }
 
+void regress_advance_clock(uint64_t us)
+{
+    s_host_now_us += us;
+}
+
 void systimer_get_telemetry(systimer_telemetry_t *t)
 {
     if (t != NULL)
@@ -2957,8 +2962,8 @@ static void test_provisioning_subsystem(void)
     TEST_ASSERT(strstr(resp_buf, "\"auth\":\"WPA3-PSK\",\"supported\":false") != NULL, "WPA3-only network marked unsupported");
     TEST_ASSERT(strstr(resp_buf, "\"scanning\":false") != NULL, "No scan pending");
 
-    /* 7b'. ?refresh=1 only queues the scan; it runs on the next tick, after the reply */
-    const char req_rescan[] = "GET /api/wifi/scan?refresh=1 HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
+    /* 7b'. POST only queues the scan; it runs on the next tick, after the reply */
+    const char req_rescan[] = "POST /api/wifi/scan HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     provisioning_telemetry_t before;
     provisioning_get_telemetry(&before);
     TEST_ASSERT(http_process_request(req_rescan, strlen(req_rescan), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK &&
@@ -6759,7 +6764,7 @@ static line_edit_event_t test_line_feed(line_edit_t *ed, const char **in, char *
     while (**in != '\0')
     {
         line_edit_event_t ev = line_edit_feed(ed, *(*in)++, out, max_len);
-        if (ev == LINE_EDIT_DONE || ev == LINE_EDIT_TOO_LONG)
+        if (ev == LINE_EDIT_DONE || ev == LINE_EDIT_TOO_LONG || ev == LINE_EDIT_NOT_ASCII)
         {
             return ev;
         }
@@ -6779,7 +6784,7 @@ static void test_console_line_edit(void)
         { "\b\b\b\babc\n",        "abc",    "backspace on an empty line" },
         { "iron\x7f\x7f_v\n",     "ir_v",   "DEL erases" },
         { "abcde\b\x7f" "f\n",    "abcf",   "backspace and DEL" },
-        { "a\x01\x1b\tb\xc3\n",   "ab",     "control and non-ASCII characters are dropped" },
+        { "a\x01\x1b\tb\n",       "ab",     "control characters are dropped" },
         { "\n",                   "",       "empty line" },
     };
     char out[LINE_EDIT_MAX_LEN];

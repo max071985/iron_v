@@ -196,18 +196,22 @@ make monitor
 
 ### 5. Wi-Fi Setup and the Web API
 A board without Wi-Fi credentials opens the access point `IronV-AP`; join it and open `http://192.168.1.1/setup`.
-On a provisioned board, hold the BOOT button (long press) to open it again.
+On a provisioned board, hold the BOOT button (long press) to open it again. On the serial console,
+`prov set <ssid> <pass>` does the same without it; put a name or passphrase with spaces in double quotes.
 
 > **The setup access point is open (no password) and the page is plain HTTP**, so the passphrase of your home
 > network crosses the air unencrypted while you save it. Run setup when nobody untrusted is in radio range.
 
+- `GET /api/wifi/scan` lists the networks of the last scan; `POST` starts a new one (at most one per 10 s).
 - `POST /api/wifi/configure` is accepted from the setup access point only (403 otherwise). The passphrase is 8 to
   63 characters. If the new network cannot be joined, the previous
   credentials come back (they are held in RAM: a power cut during that first join leaves the new ones saved).
 - The API has no login: anyone on the same network can use it. It sends no CORS headers, refuses requests from
   other web origins, and `/api/` answers only when `Host` is the board's address, `iron-v` or `iron-v.local`
   (or is absent). A name your router gives the board, such as `iron-v.lan`, is refused (`forbidden_host`).
-- A request must be complete within 10 seconds, and a POST body is at most 255 bytes (413).
+  On the setup access point, `/` and `/setup` asked for under any other name redirect to the board's address.
+- A request must be complete within 10 seconds, and a POST body is at most 255 bytes (413). Two requests can be
+  assembled at a time; an incomplete one older than 2 seconds gives way to a new client.
 
 ---
 

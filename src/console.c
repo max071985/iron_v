@@ -234,7 +234,7 @@ int console_read_line_nonblocking(char *out_buffer, size_t max_len)
         bool echo = g_console_manager.echo_enabled != 0U;
         line_edit_event_t ev = line_edit_feed(&s_line, c, out_buffer, max_len);
 
-        if (ev == LINE_EDIT_DONE || ev == LINE_EDIT_TOO_LONG)
+        if (ev == LINE_EDIT_DONE || ev == LINE_EDIT_TOO_LONG || ev == LINE_EDIT_NOT_ASCII)
         {
             if (echo)
             {
@@ -243,6 +243,10 @@ int console_read_line_nonblocking(char *out_buffer, size_t max_len)
             if (ev == LINE_EDIT_TOO_LONG)
             {
                 console_puts("Input line too long: not executed\r\n");
+            }
+            else if (ev == LINE_EDIT_NOT_ASCII)
+            {
+                console_puts("Input line has non-ASCII characters: not executed\r\n");
             }
             return 1;
         }

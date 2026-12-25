@@ -151,6 +151,13 @@ static void dev_http_speedtest(const char *query_params, char *response_body, si
 }
 
 
+/* GET only reports: another web page can send it, so it must not start a benchmark */
+static void dev_http_speedtest_get(const char *query_params, char *response_body, size_t max_len)
+{
+    (void)query_params;
+    dev_http_speedtest(NULL, response_body, max_len);
+}
+
 static void dev_speedtest_udp(const uint8_t *frame, const uint8_t *payload, uint16_t payload_len)
 {
     (void)speedtest_process_udp_packet(frame, payload, payload_len);
@@ -168,7 +175,7 @@ static void dev_module_routes(void)
 {
     (void)http_route_register("/api/telemetry", HTTP_METHOD_GET, dev_http_telemetry);
     (void)http_route_register("/api/health", HTTP_METHOD_GET, dev_http_health);
-    (void)http_route_register("/api/speedtest", HTTP_METHOD_GET, dev_http_speedtest);
+    (void)http_route_register("/api/speedtest", HTTP_METHOD_GET, dev_http_speedtest_get);
     (void)http_route_register("/api/speedtest", HTTP_METHOD_POST, dev_http_speedtest);
 }
 

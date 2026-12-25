@@ -18,6 +18,7 @@ typedef struct {
     size_t len;
     bool   prev_was_cr;
     bool   overflow;                /* characters were dropped: the line must not run */
+    bool   non_ascii;               /* likewise, for bytes of another character set */
 } line_edit_t;
 
 typedef enum {
@@ -25,10 +26,11 @@ typedef enum {
     LINE_EDIT_ADDED,                /* the character was stored */
     LINE_EDIT_ERASED,               /* the last character was removed */
     LINE_EDIT_DONE,                 /* out holds the line */
-    LINE_EDIT_TOO_LONG              /* line ended but did not fit: out is empty */
+    LINE_EDIT_TOO_LONG,             /* line ended but did not fit: out is empty */
+    LINE_EDIT_NOT_ASCII             /* line ended but had non-ASCII characters: out is empty */
 } line_edit_event_t;
 
-/* Feeds one character; on DONE and TOO_LONG out (max_len > 0 bytes) is written and the editor is empty */
+/* Feeds one character; on DONE, TOO_LONG and NOT_ASCII out (max_len > 0 bytes) is written and the editor is empty */
 line_edit_event_t line_edit_feed(line_edit_t *ed, char c, char *out, size_t max_len);
 
 #endif /* LINE_EDIT_H */

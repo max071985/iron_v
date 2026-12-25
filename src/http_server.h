@@ -27,6 +27,7 @@
 #define HTTP_REQUEST_BUF_SIZE            1536U   /* one assembled request: phone headers + JSON body */
 #define HTTP_REQUEST_SLOTS               2U      /* requests being assembled at the same time */
 #define HTTP_REQUEST_DEADLINE_US         10000000ULL   /* first byte to complete request, else aborted */
+#define HTTP_REQUEST_EVICT_AGE_US        2000000ULL    /* from then on an incomplete one yields its slot */
 #define HTTP_HEADER_END                  "\r\n\r\n"
 #define HTTP_CONTENT_LENGTH_HEADER       "content-length:"
 /* Request origin: header names (lower case) and the URL parts they are compared with */

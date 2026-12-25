@@ -2216,7 +2216,7 @@ static void test_http_server_subsystem(void)
     TEST_ASSERT(http_route_find("/nonexistent", HTTP_METHOD_GET, &path_match) == NULL && path_match == false, "Non-existent route returns NULL");
 
     /* 4. Request Processing: Valid GET /api/v1/device (/api/status and /api/info removed in REV-33) */
-    const char req_status[] = "GET /api/v1/device HTTP/1.1\r\nHost: 192.168.1.100\r\n\r\n";
+    const char req_status[] = "GET /api/v1/device HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     char resp[1536] = {0};
     size_t resp_len = 0U;
     TEST_ASSERT(http_process_request(req_status, strlen(req_status), resp, sizeof(resp), &resp_len) == HTTP_OK, "Process GET /api/v1/device succeeds");
@@ -2230,7 +2230,7 @@ static void test_http_server_subsystem(void)
     resp[0] = '\0';
     TEST_ASSERT(http_process_request(req_status, strlen(req_status), resp, sizeof(resp), &resp_len) == HTTP_OK, "GET /api/v1/device again");
     TEST_ASSERT(strstr(resp, "Content-Type: application/json") != NULL, "Content-Type is JSON");
-    TEST_ASSERT(strstr(resp, "Access-Control-Allow-Origin: *") != NULL, "CORS header present");
+    TEST_ASSERT(strstr(resp, "Access-Control-Allow-") == NULL, "no CORS headers");
 
     /* 4b. Request Processing: Valid GET /api/health */
     const char req_health[] = "GET /api/health HTTP/1.1\r\n\r\n";
@@ -2273,13 +2273,11 @@ static void test_http_server_subsystem(void)
     TEST_ASSERT(http_process_request(req_wdt, strlen(req_wdt), resp, sizeof(resp), &resp_len) == HTTP_ERR_NOT_FOUND,
                 "POST /api/wdt/feed returns 404 (REV-23)");
 
-    /* 4f. Request Processing: OPTIONS CORS Preflight */
+    /* 4f. Request Processing: OPTIONS (no CORS preflight is offered) */
     const char req_options[] = "OPTIONS /api/status HTTP/1.1\r\nOrigin: http://localhost:8080\r\n\r\n";
     resp[0] = '\0';
-    TEST_ASSERT(http_process_request(req_options, strlen(req_options), resp, sizeof(resp), &resp_len) == HTTP_OK, "Process OPTIONS preflight succeeds");
-    TEST_ASSERT(strstr(resp, "HTTP/1.1 204 No Content") != NULL, "OPTIONS returns 204 No Content");
-    TEST_ASSERT(strstr(resp, "Access-Control-Allow-Methods: GET, POST, OPTIONS") != NULL, "CORS Allow-Methods present");
-    TEST_ASSERT(strstr(resp, "Access-Control-Allow-Headers: Content-Type, Authorization") != NULL, "CORS Allow-Headers present");
+    TEST_ASSERT(http_process_request(req_options, strlen(req_options), resp, sizeof(resp), &resp_len) != HTTP_OK, "OPTIONS is refused");
+    TEST_ASSERT(strstr(resp, "Access-Control-Allow-") == NULL, "no preflight permission");
 
     /* 4g. Connectivity probes never report "connected": captive mode redirects to the
      *     setup page, the default "no internet" mode answers 404 */
@@ -3187,7 +3185,7 @@ static void test_provisioning_subsystem(void)
     size_t resp_len = 0U;
 
     /* 7a. GET /setup */
-    const char req_setup[] = "GET /setup HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_setup[] = "GET /setup HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     TEST_ASSERT(http_process_request(req_setup, strlen(req_setup), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK, "GET /setup succeeds");
     TEST_ASSERT(strstr(resp_buf, "200 OK") != NULL, "GET /setup returns 200 OK");
     TEST_ASSERT(strstr(resp_buf, "text/html") != NULL, "GET /setup returns text/html");
@@ -3196,7 +3194,7 @@ static void test_provisioning_subsystem(void)
     TEST_ASSERT(strstr(resp_buf, "sc(0)</script></body></html>") != NULL, "GET /setup delivers the whole page");
 
     /* 7b. GET /api/wifi/scan */
-    const char req_scan[] = "GET /api/wifi/scan HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_scan[] = "GET /api/wifi/scan HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     TEST_ASSERT(http_process_request(req_scan, strlen(req_scan), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK, "GET /api/wifi/scan succeeds");
     TEST_ASSERT(strstr(resp_buf, "200 OK") != NULL, "GET /api/wifi/scan returns 200 OK");
     TEST_ASSERT(strstr(resp_buf, "application/json") != NULL, "GET /api/wifi/scan returns JSON");
@@ -3208,7 +3206,7 @@ static void test_provisioning_subsystem(void)
     TEST_ASSERT(strstr(resp_buf, "\"scanning\":false") != NULL, "No scan pending");
 
     /* 7b'. ?refresh=1 only queues the scan; it runs on the next tick, after the reply */
-    const char req_rescan[] = "GET /api/wifi/scan?refresh=1 HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_rescan[] = "GET /api/wifi/scan?refresh=1 HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     provisioning_telemetry_t before;
     provisioning_get_telemetry(&before);
     TEST_ASSERT(http_process_request(req_rescan, strlen(req_rescan), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK &&
@@ -3224,7 +3222,7 @@ static void test_provisioning_subsystem(void)
     /* 7c. POST /api/wifi/configure with JSON payload */
     const char req_cfg_json[] =
         "POST /api/wifi/configure HTTP/1.1\r\n"
-        "Host: 192.168.4.1\r\n"
+        "Host: 192.168.1.1\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: 48\r\n"
         "\r\n"
@@ -3236,14 +3234,14 @@ static void test_provisioning_subsystem(void)
     TEST_ASSERT(strcmp(creds.ssid, "JsonHomeWiFi") == 0, "SSID matches JSON input");
 
     /* 7d. GET /api/wifi/status */
-    const char req_status[] = "GET /api/wifi/status HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_status[] = "GET /api/wifi/status HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     TEST_ASSERT(http_process_request(req_status, strlen(req_status), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK, "GET /api/wifi/status succeeds");
     TEST_ASSERT(strstr(resp_buf, "200 OK") != NULL, "Status returns 200 OK");
     TEST_ASSERT(strstr(resp_buf, "\"provisioned\":true") != NULL, "Status reports provisioned:true");
     TEST_ASSERT(strstr(resp_buf, "JsonHomeWiFi") != NULL, "Status contains active SSID");
 
     /* 7e. GET /api/wifi/credentials */
-    const char req_creds[] = "GET /api/wifi/credentials HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_creds[] = "GET /api/wifi/credentials HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     TEST_ASSERT(http_process_request(req_creds, strlen(req_creds), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK, "GET /api/wifi/credentials succeeds");
     TEST_ASSERT(strstr(resp_buf, "200 OK") != NULL, "Credentials endpoint returns 200 OK");
     TEST_ASSERT(strstr(resp_buf, "JsonHomeWiFi") != NULL, "Credentials endpoint returns active SSID");
@@ -3982,31 +3980,32 @@ static void test_http_overload(void)
     /* Mixed load: page requests waiting for send space give their slot back, so a small request that fits the
      * free space is answered at once instead of waiting behind them */
     memset(s_ho, 0, sizeof(s_ho));
-    for (uint32_t i = 0U; i < 5U; i++)
+    for (uint32_t i = 0U; i < 6U; i++)
     {
         ho_conn_t *c = &s_ho[i];
         c->port = (uint16_t)(HO_PORT_BASE + i);
-        c->req = (i == 1U || i == 4U) ? s_ho_req_light : NULL;
+        c->req = (i == 2U || i == 5U) ? s_ho_req_light : NULL;
         ho_send(c, HO_CLIENT_ISN, TCP_FLAG_SYN, NULL, 0U);
         ho_send(c, HO_CLIENT_ISN + 1U, TCP_FLAG_ACK, NULL, 0U);
     }
-    for (uint32_t i = 0U; i < 4U; i++)   /* page, light, page, page; nobody acknowledges yet */
+    for (uint32_t i = 0U; i < 5U; i++)   /* page, page, light, page, page; nobody acknowledges yet */
     {
         ho_conn_t *c = &s_ho[i];
         c->last_req_ms = s_tt_now;
         c->req_sends = 1U;
         ho_send(c, HO_CLIENT_ISN + 1U, TCP_FLAG_ACK | TCP_FLAG_PSH, ho_req(c), (uint16_t)strlen(ho_req(c)));
     }
-    TEST_ASSERT(s_ho[0].rx_len > 0U && s_ho[1].rx_len > 0U && s_ho[2].rx_len == 0U && s_ho[3].rx_len == 0U,
-                "one page and one light answer in flight, two page requests waiting for send space");
-    s_ho[4].last_req_ms = s_tt_now;
-    s_ho[4].req_sends = 1U;
-    ho_send(&s_ho[4], HO_CLIENT_ISN + 1U, TCP_FLAG_ACK | TCP_FLAG_PSH, s_ho_req_light, (uint16_t)strlen(s_ho_req_light));
-    TEST_ASSERT(s_ho[4].rx_len > 0U && memcmp(s_ho[4].rx, "HTTP/1.1 200 OK", 15U) == 0,
+    TEST_ASSERT(s_ho[0].rx_len > 0U && s_ho[1].rx_len > 0U && s_ho[2].rx_len > 0U && s_ho[3].rx_len == 0U &&
+                s_ho[4].rx_len == 0U,
+                "two pages and one light answer in flight, two page requests waiting for send space");
+    s_ho[5].last_req_ms = s_tt_now;
+    s_ho[5].req_sends = 1U;
+    ho_send(&s_ho[5], HO_CLIENT_ISN + 1U, TCP_FLAG_ACK | TCP_FLAG_PSH, s_ho_req_light, (uint16_t)strlen(s_ho_req_light));
+    TEST_ASSERT(s_ho[5].rx_len > 0U && memcmp(s_ho[5].rx, "HTTP/1.1 200 OK", 15U) == 0,
                 "small request answered at once although two requests wait (their slots were freed)");
-    ho_pump(0U, 5U, HO_RUN_MS);
-    TEST_ASSERT(ho_complete(0U, expect, expect_len) && ho_complete(2U, expect, expect_len) &&
-                ho_complete(3U, expect, expect_len) && s_ho[1].fin && s_ho[4].fin, "everything completes");
+    ho_pump(0U, 6U, HO_RUN_MS);
+    TEST_ASSERT(ho_complete(0U, expect, expect_len) && ho_complete(1U, expect, expect_len) &&
+                ho_complete(3U, expect, expect_len) && ho_complete(4U, expect, expect_len) && s_ho[2].fin && s_ho[5].fin, "everything completes");
 
     wifi_host_set_tx_hook(NULL);
     TEST_ASSERT(tcp_init() == TCP_OK, "stack reset for later tests");
@@ -4103,7 +4102,7 @@ static void test_provisioning_join(void)
     prov_join_info_t join;
     char resp_buf[HTTP_RESPONSE_BUF_SIZE];
     size_t resp_len = 0U;
-    const char req_status[] = "GET /api/wifi/status HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_status[] = "GET /api/wifi/status HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     const uint64_t t0 = 1000000ULL;
 
     /* No credentials: no join, boot opens the setup SoftAP */
@@ -4288,7 +4287,7 @@ static void test_provisioning_join(void)
 
     /* 7. Portal save with a wrong passphrase: credentials are forgotten again */
     const char req_cfg[] =
-        "POST /api/wifi/configure HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Type: application/json\r\n\r\n"
+        "POST /api/wifi/configure HTTP/1.1\r\nHost: 192.168.1.1\r\nContent-Type: application/json\r\n\r\n"
         "{\"ssid\":\"ironhotspot\",\"password\":\"wrongpass99\"}";
     wifi_start_ap("IronV-AP", NULL, 1U);
     http_process_request(req_cfg, strlen(req_cfg), resp_buf, sizeof(resp_buf), &resp_len);

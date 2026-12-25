@@ -28,6 +28,13 @@
 #define HTTP_REQUEST_SLOTS               2U      /* requests being assembled at the same time */
 #define HTTP_HEADER_END                  "\r\n\r\n"
 #define HTTP_CONTENT_LENGTH_HEADER       "content-length:"
+/* Request origin: header names (lower case) and the URL parts they are compared with */
+#define HTTP_HOST_HEADER                 "host"
+#define HTTP_ORIGIN_HEADER               "origin"
+#define HTTP_ORIGIN_SCHEME               "http://"
+#define HTTP_DEFAULT_PORT_SUFFIX         ":80"
+#define HTTP_MDNS_DOMAIN_SUFFIX          ".local"
+#define HTTP_API_PATH_PREFIX             "/api/"
 #define HTTP_RESPONSE_BUF_SIZE           4096U   /* headers + body; from the scratch arena */
 #define HTTP_BODY_MAX_LEN                3584U   /* largest page: /setup (REV-29) */
 #define HTTP_HEADER_RESERVE              512U    /* upper bound of the response headers we write */
@@ -42,6 +49,7 @@
  * report "sign in to network" instead of believing the SoftAP has internet access. */
 #define HTTP_STATUS_LINE_302             "HTTP/1.1 302 Found\r\n"
 #define HTTP_STATUS_LINE_400             "HTTP/1.1 400 Bad Request\r\n"
+#define HTTP_STATUS_LINE_403             "HTTP/1.1 403 Forbidden\r\n"
 #define HTTP_STATUS_LINE_404             "HTTP/1.1 404 Not Found\r\n"
 #define HTTP_STATUS_LINE_500             "HTTP/1.1 500 Internal Server Error\r\n"
 #define HTTP_CAPTIVE_PORTAL_PATH         "/setup"
@@ -64,6 +72,7 @@ typedef enum {
     HTTP_STATUS_200_OK               = 200,
     HTTP_STATUS_204_NO_CONTENT       = 204,
     HTTP_STATUS_400_BAD_REQUEST      = 400,
+    HTTP_STATUS_403_FORBIDDEN        = 403,
     HTTP_STATUS_404_NOT_FOUND        = 404,
     HTTP_STATUS_405_METHOD_NOT_ALLOWED = 405,
     HTTP_STATUS_500_INTERNAL_ERROR   = 500
@@ -78,7 +87,8 @@ typedef enum {
     HTTP_ERR_MALFORMED               = -5,
     HTTP_ERR_ROUTE_TABLE_FULL        = -6,
     HTTP_ERR_NOT_INITIALIZED         = -7,
-    HTTP_ERR_SOCKET                  = -8
+    HTTP_ERR_SOCKET                  = -8,
+    HTTP_ERR_FORBIDDEN               = -9
 } http_status_t;
 
 /* ========================================================================= */

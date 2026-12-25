@@ -64,6 +64,49 @@ static void rn_mdns_compression(void)
     mdns_init();
 }
 
+static uint8_t s_rn_mdns_dst;      /* first octet of the destination address of the last IPv4 frame */
+static uint32_t s_rn_mdns_sent;
+
+static bool rn_mdns_hook(const uint8_t *frame, uint16_t len)
+{
+    (void)len;
+    s_rn_mdns_dst = frame[ETH_HDR_LEN + 16U];
+    s_rn_mdns_sent++;
+    return true;
+}
+
+/* Unicast answers go to hosts of our own subnet only */
+static void rn_mdns_sources(void)
+{
+    static uint8_t q[64];
+    const char *host = mdns_get_hostname();
+    size_t hlen = strlen(host);
+    size_t n = 12U;
+    q[5] = 1U;
+    q[n++] = (uint8_t)hlen;
+    memcpy(&q[n], host, hlen);
+    n += hlen;
+    memcpy(&q[n], "\x05local\0\0\x01\0\x01", 11U);
+    n += 11U;
+
+    mdns_init();
+    (void)net_set_ip(NET_IP4_ADDR(10, 0, 0, 41), 0xFFFFFF00U, NET_IP4_ADDR(10, 0, 0, 1));
+    wifi_host_set_tx_hook(rn_mdns_hook);
+    s_rn_mdns_sent = 0U;
+    (void)mdns_process_query(q, (uint16_t)n, NET_IP4_ADDR(10, 0, 0, 50), 40000U);
+    REGRESS_ASSERT(s_rn_mdns_sent == 1U && s_rn_mdns_dst == 10U, "one-shot query from our subnet answered");
+    (void)mdns_process_query(q, (uint16_t)n, NET_IP4_ADDR(8, 8, 8, 8), 40000U);
+    REGRESS_ASSERT(s_rn_mdns_sent == 1U, "one-shot query from elsewhere dropped");
+
+    (void)mdns_process_query(q, (uint16_t)n, NET_IP4_ADDR(10, 0, 0, 50), MDNS_PORT);
+    q[n - 2U] = 0x80U;   /* unicast answer requested */
+    host_advance_us(2U * MDNS_MULTICAST_MIN_INTERVAL_US);
+    (void)mdns_process_query(q, (uint16_t)n, NET_IP4_ADDR(8, 8, 8, 8), MDNS_PORT);
+    REGRESS_ASSERT(s_rn_mdns_sent == 3U && s_rn_mdns_dst == 224U, "QU question from elsewhere answered by multicast");
+    wifi_host_set_tx_hook(NULL);
+    mdns_init();
+}
+
 /* ---------------------------------------------------------------- TCP ---- */
 #define RN_OUR_IP    NET_IP4_ADDR(192, 168, 1, 77)
 #define RN_PEER_IP   NET_IP4_ADDR(192, 168, 1, 50)
@@ -1303,6 +1346,7 @@ void regress_net(void)
 
     net_config_t saved;
     (void)net_get_config(&saved);
+    rn_mdns_sources();
     wifi_host_set_tx_hook(rn_tx_hook);
     rn_syn_flood();
     rn_rst();

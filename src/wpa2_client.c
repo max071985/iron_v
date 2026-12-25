@@ -1065,7 +1065,13 @@ static wpa2_status_t wpa2_process_m3(const eapol_key_header_t *key, uint16_t key
 
     /* The RSN IE in M3 must match the one the AP advertised (downgrade check) */
     const uint8_t *ap_ie = wpa_drv_get_ap_rsn_ie(s_ap_bssid);
-    if (ap_ie != NULL)
+    if (ap_ie == NULL)
+    {
+        /* Not refused: that could break every join if the blob keeps no IE */
+        s_wpa2_telem.rsn_ie_unchecked++;
+        WPA2_LOG("[WPA] WARNING: no beacon RSN IE, downgrade check skipped\r\n");
+    }
+    else
     {
         size_t ap_len = (size_t)ap_ie[1] + WPA_IE_HDR_LEN;
         if (kde.rsn_ie == NULL || kde.rsn_ie_len != ap_len || memcmp(kde.rsn_ie, ap_ie, ap_len) != 0)
@@ -1403,6 +1409,7 @@ wpa2_status_t wpa2_client_configure(const char *ssid, const char *passphrase)
     s_wpa2_telem.m4_tx_count = 0U;
     s_wpa2_telem.mic_failures = 0U;
     s_wpa2_telem.replay_errors = 0U;
+    s_wpa2_telem.rsn_ie_unchecked = 0U;
 
     /* Derive the PMK now, outside the blob's callbacks (PBKDF2 takes seconds).
      * A 64-character passphrase would be a raw hex PSK; not supported. */
@@ -1547,6 +1554,8 @@ void wpa2_client_print_status(void)
     put_dec(s_wpa2_telem.mic_failures);
     console_puts(", Replay_Err=");
     put_dec(s_wpa2_telem.replay_errors);
+    console_puts(", RSN_IE_Unchecked=");
+    put_dec(s_wpa2_telem.rsn_ie_unchecked);
     console_puts("\r\n=======================================================\r\n");
 #endif
 }

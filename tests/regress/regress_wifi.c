@@ -267,6 +267,24 @@ static void test_wait_feed_decision(void)
     REGRESS_ASSERT(WDT_PROGRESS_LIMIT_US >= 60000000ULL, "limit leaves room for long operations");
 }
 
+/* A join without a beacon RSN IE still works and is counted */
+static void test_missing_beacon_ie(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    wpa2_ptk_t ptk;
+    wpa2_telemetry_t t;
+    memset(an, 0x55, sizeof(an));
+    ap_setup();
+    g_wpa_drv_host.ap_rsn_ie = NULL;
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &ptk);
+    REGRESS_ASSERT(ap_m3(an, &ptk, 0x11U, 1U) == WPA2_OK && wpa2_client_is_authenticated(), "join still works");
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.rsn_ie_unchecked == 1U, "skipped downgrade check is counted");
+    wpa2_client_on_disconnected(3U);
+}
+
 void regress_wifi(void)
 {
     printf("  [TEST] regressions: wifi...\n");
@@ -274,6 +292,7 @@ void regress_wifi(void)
     test_full_length_credentials();
     test_world_safe_channels();
     test_wait_feed_decision();
+    test_missing_beacon_ie();
     wpa2_client_init();
     wpa_drv_host_reset();
 }

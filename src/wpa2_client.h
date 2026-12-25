@@ -194,6 +194,7 @@ typedef struct {
     uint32_t     group_rekeys;
     uint32_t     mic_failures;
     uint32_t     replay_errors;
+    uint32_t     rsn_ie_unchecked;  /* M3 accepted without a beacon RSN IE to compare against */
     uint32_t     m1_rx_count;
     uint32_t     m2_tx_count;
     uint32_t     m3_rx_count;

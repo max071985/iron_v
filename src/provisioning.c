@@ -761,7 +761,9 @@ static void prov_join_attempt_failed(uint64_t now_us, uint16_t reason)
 static bool prov_supplicant_failed(void)
 {
     wpa2_telemetry_t wtel;
-    return (wpa2_client_get_telemetry(&wtel) == WPA2_OK) && (wtel.last_fail != WPA2_FAIL_NONE);
+    /* A failed M4 transmission is not a verdict: the AP sends M3 again, else the join times out */
+    return (wpa2_client_get_telemetry(&wtel) == WPA2_OK) && (wtel.last_fail != WPA2_FAIL_NONE) &&
+           (wtel.last_fail != WPA2_FAIL_M4_TX);
 }
 
 /* Channel of the SSID in the last scan (0: unknown, the blob scans all channels) */

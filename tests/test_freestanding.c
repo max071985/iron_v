@@ -4418,7 +4418,7 @@ static void test_softap_dns_modes(void)
 /* WPA2 supplicant: frames as the AP would send them (802.1X header first,   */
 /* as the blob delivers them), checked against the recorded driver calls.    */
 /* ------------------------------------------------------------------------- */
-static uint16_t ap_key_frame(uint8_t *buf, uint16_t key_info, uint8_t replay, const uint8_t *nonce,
+uint16_t ap_key_frame(uint8_t *buf, uint16_t key_info, uint8_t replay, const uint8_t *nonce,
                              const uint8_t *key_data, uint16_t key_data_len, const uint8_t *kck)
 {
     memset(buf, 0, WPA2_EAPOL_KEY_FRAME_MIN_LEN + key_data_len);
@@ -4451,7 +4451,7 @@ static uint16_t ap_key_frame(uint8_t *buf, uint16_t key_info, uint8_t replay, co
 }
 
 /* Encrypted key data: [RSN IE] + GTK KDE + 0xDD padding, AES-wrapped with kek */
-static uint16_t ap_key_data(uint8_t *out, const uint8_t *kek, const uint8_t *rsn_ie, size_t rsn_len,
+uint16_t ap_key_data(uint8_t *out, const uint8_t *kek, const uint8_t *rsn_ie, size_t rsn_len,
                             const uint8_t *gtk, uint8_t keyidx)
 {
     uint8_t plain[96];

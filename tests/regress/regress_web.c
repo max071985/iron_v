@@ -8,6 +8,9 @@
 #include "tcp.h"
 #include "net.h"
 #include "systimer.h"
+#include "wpa2_client.h"
+#include "wpa_driver.h"
+#include "wpa_ie.h"
 #include "string.h"
 
 static char s_resp[HTTP_RESPONSE_BUF_SIZE];
@@ -402,6 +405,71 @@ static void regress_web_credentials(void)
     rw_fresh();
 }
 
+/* Authenticator side of the handshake (tests/test_freestanding.c) */
+uint16_t ap_key_frame(uint8_t *buf, uint16_t key_info, uint8_t replay, const uint8_t *nonce,
+                      const uint8_t *key_data, uint16_t key_data_len, const uint8_t *kck);
+uint16_t ap_key_data(uint8_t *out, const uint8_t *kek, const uint8_t *rsn_ie, size_t rsn_len,
+                     const uint8_t *gtk, uint8_t keyidx);
+
+/* The blob reports how the station's last EAPOL frame went */
+static void rw_txdone(bool failed)
+{
+    static uint8_t m[256];
+    uint16_t n = (uint16_t)(g_wpa_drv_host.last_tx_len - sizeof(eapol_eth_hdr_t));
+    memcpy(m, g_wpa_drv_host.last_tx + sizeof(eapol_eth_hdr_t), n);
+    wpa2_client_eapol_txdone(m, n, failed);
+}
+
+static void regress_web_m4(void)
+{
+    static const uint8_t ap[6] = {0x10, 2, 3, 4, 5, 6};
+    static uint8_t anonce[32], snonce[32], pmk[32], ie[64], kd[128], f[256], gtk[16];
+    wpa2_telemetry_t w;
+    wpa2_ptk_t ptk;
+    prov_join_info_t j;
+    uint64_t t = 90000ULL * RW_US_PER_S;
+
+    rw_fresh();
+    wpa_drv_host_reset();
+    g_wpa_drv_host.random_fill = 0x5AU;
+    strcpy(g_wpa_drv_host.profile.ssid, "IEEE");
+    (void)wpa2_client_init();
+    (void)wifi_start_ap("IronV-AP", NULL, 1U);
+    (void)rw_status(RW_CONFIGURE("{\"ssid\":\"IEEE\",\"password\":\"password\"}"), "200");
+    provisioning_tick(t);
+    provisioning_tick(t + 2U * RW_US_PER_S);
+
+    memset(anonce, 0x33, sizeof(anonce));
+    memset(snonce, 0x5A, sizeof(snonce));
+    memset(gtk, 0x11, sizeof(gtk));
+    (void)wpa2_crypto_pbkdf2_sha1("password", "IEEE", 4096U, pmk);
+    (void)wpa2_client_get_telemetry(&w);
+    (void)wpa2_crypto_prf512(pmk, ap, w.local_mac, anonce, snonce, &ptk);
+    size_t il = wpa_ie_build_rsn(ie, sizeof(ie), WPA_CIPHER_CCMP, WPA_CIPHER_CCMP, WPA_KEY_MGMT_PSK, 0U);
+    g_wpa_drv_host.ap_rsn_ie = ie;
+    (void)wpa2_client_sta_connect(ap);
+    uint16_t n = ap_key_frame(f, WPA2_MSG1_KEY_INFO_NOMINAL, 1U, anonce, NULL, 0U, NULL);
+    (void)wpa2_client_rx_eapol(ap, f, n);
+    uint16_t k = ap_key_data(kd, ptk.kek, ie, il, gtk, 1U);
+    n = ap_key_frame(f, WPA2_MSG3_KEY_INFO_NOMINAL, 2U, anonce, kd, k, ptk.kck);
+    (void)wpa2_client_rx_eapol(ap, f, n);
+
+    rw_txdone(true);
+    (void)wpa2_client_get_telemetry(&w);
+    REGRESS_ASSERT(w.last_fail == WPA2_FAIL_M4_TX, "scenario reached: M4 not transmitted");
+    provisioning_tick(t + 3U * RW_US_PER_S);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_JOINING && rw_saved("IEEE", "password"),
+                   "one failed M4 neither fails the join nor erases the credentials");
+    provisioning_tick(t + 2U * RW_US_PER_S + PROV_JOIN_TIMEOUT_US);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_FAILED, "the join timeout still ends it");
+
+    wpa_drv_host_reset();
+    (void)wpa2_client_init();
+    rw_fresh();
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
@@ -413,4 +481,5 @@ void regress_web(void)
     regress_web_stalled();
     regress_web_body();
     regress_web_credentials();
+    regress_web_m4();
 }

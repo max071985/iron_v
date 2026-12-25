@@ -114,7 +114,7 @@ ALL_MODULES = $(sort $(notdir $(patsubst %/module.mk,%,$(wildcard src/modules/*/
 include $(wildcard src/modules/*/module.mk)
 
 # Goals that need no profile configuration; every other goal builds $(PROFILE)
-NO_PROFILE_GOALS = clean host-test test profiles monitor erase_flash
+NO_PROFILE_GOALS = clean host-test host-test-asan test profiles monitor erase_flash
 ifneq ($(filter-out $(NO_PROFILE_GOALS),$(or $(MAKECMDGOALS),all)),)
   ifeq ($(wildcard $(PROFILE_FILE)),)
     $(error PROFILE=$(PROFILE): no $(PROFILE_FILE) (profiles: $(PROFILES)))
@@ -198,7 +198,7 @@ else
 endif
 endif
 
-.PHONY: all flash erase_flash monitor clean test host-test elf-test profiles
+.PHONY: all flash erase_flash monitor clean test host-test host-test-asan elf-test profiles
 all: $(BIN)
 
 # The LP image header is generated into $(LP_DIR) (shared by all profiles); a leftover copy in src/ would shadow it
@@ -307,6 +307,11 @@ host-test: $(HOST_TEST_BIN)
 	@$(PYTHON) scripts/gen_config.py --self-test
 	@$(PYTHON) scripts/gen_web.py --self-test $(WEB_SRC)
 	@./$(HOST_TEST_BIN)
+
+# The host tests under AddressSanitizer and UBSan (not with MinGW); the first report stops the run
+host-test-asan:
+	@$(Q)$(MAKE)$(Q) --no-print-directory host-test HOST_DIR=$(BUILD)/host-asan \
+		HOST_CC="$(HOST_CC) -fsanitize=address,undefined -fno-sanitize-recover=all -g"
 
 # ELF/BIN checks of one profile's image (layout, budgets, which modules are linked)
 elf-test: $(ELF) $(MAP) $(BIN) $(HOST_TEST_BIN)

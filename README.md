@@ -161,7 +161,7 @@ make PROFILE=dev
 # Every profile
 make profiles
 ```
-All outputs go to `build/<profile>/` (`build/host/` for host tests); `make clean` removes `build/`.
+All outputs go to `build/<profile>/` (`build/host/` and `build/host-asan/` for host tests); `make clean` removes `build/`.
 A module that a profile does not select is not compiled or linked. Header, linker-script and
 profile edits trigger the right rebuilds (`-MMD -MP` dependency tracking).
 
@@ -170,6 +170,9 @@ Neither target needs connected hardware:
 ```bash
 # Host C unit tests of the core and every module (native gcc only, no RISC-V toolchain needed)
 make host-test
+
+# The same under AddressSanitizer and UBSan (Linux), built in build/host-asan/
+make host-test-asan
 
 # host-test, then every profile built and its ELF/BIN checked (modules linked, budgets)
 make test

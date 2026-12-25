@@ -22,6 +22,8 @@ confidence and masks memory corruption, bus faults and cache coherency bugs.
 - `make host-test` compiles `tests/test_freestanding.c` with every portable source of the core and of every
   module (the Makefile's `HOST_SRCS`; `tests/host/config_gen.h` selects all modules) using the native
   compiler, into `build/host/test_freestanding`.
+- `make host-test-asan` runs the same tests built with AddressSanitizer and UBSan (`build/host-asan/`; Linux,
+  MinGW has neither) and stops at the first report. The Linux CI job runs it.
 - `tests/host/lp_firmware_image.h` stands in for the generated LP core image so the host build needs no
   RISC-V toolchain; host tests check only the image header fields.
 - `make test` then builds every profile and runs `tests/test_runner.py` on each image (ELF/BIN analysis of

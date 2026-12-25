@@ -1582,8 +1582,6 @@ static void wifi_sta_leave_current(void)
 }
 #endif
 
-/* keep_ap: join in APSTA mode and leave the IP stack on the SoftAP (portal hand-over) */
-FLASH_TEXT_ATTR
 /* SSID and password are fixed-size fields: a value that fills one has no terminator.
  * cfg must be zeroed. */
 static void wifi_copy_field(uint8_t *field, size_t field_len, const char *value)
@@ -1601,6 +1599,8 @@ static void wifi_sta_set_credentials(wifi_config_t *cfg, const char *ssid, const
     }
 }
 
+/* keep_ap: join in APSTA mode and leave the IP stack on the SoftAP (portal hand-over) */
+FLASH_TEXT_ATTR
 static wifi_status_t wifi_sta_begin(const char *ssid, const char *password, uint8_t channel,
                                     const uint8_t *bssid, bool keep_ap)
 {

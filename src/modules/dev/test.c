@@ -116,6 +116,7 @@ static int s_test_number = 0;
 static void print_test_header(const char *title, const char *desc)
 {
     int num = ++s_test_number;
+    wdt_report_progress();   /* the suite and soak run inside one main-loop iteration */
     wdt_feed();
     uart_puts("\r\n[TEST ");
     if (num < 10) uart_putc('0');

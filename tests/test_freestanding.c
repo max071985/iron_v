@@ -8406,6 +8406,7 @@ int main(void)
     regress_storage();
     regress_wifi();
     regress_misc();
+    regress_format();
 
     printf("======================================================================\n");
     if (g_assert_failures == 0)

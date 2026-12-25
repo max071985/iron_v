@@ -24,5 +24,6 @@ void regress_web(void);
 void regress_storage(void);
 void regress_wifi(void);
 void regress_misc(void);
+void regress_format(void);
 
 #endif

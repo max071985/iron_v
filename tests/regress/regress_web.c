@@ -37,7 +37,7 @@ static void regress_web_origin(void)
                    "Origin null refused");
     REGRESS_ASSERT(rw_status("POST /api/v1/light HTTP/1.1\r\nOrigin: http://192.168.1.1\r\n\r\n{\"state\":\"OFF\"}", "403"),
                    "Origin without Host refused");
-    REGRESS_ASSERT(rw_status("GET /api/wifi/scan?refresh=1 HTTP/1.1\r\nHost: 192.168.1.1\r\nOrigin: http://evil.example\r\n\r\n", "403"),
+    REGRESS_ASSERT(rw_status("POST /api/wifi/scan HTTP/1.1\r\nHost: 192.168.1.1\r\nOrigin: http://evil.example\r\n\r\n", "403"),
                    "cross-origin rescan refused");
 
     REGRESS_ASSERT(rw_status("GET /api/v1/device HTTP/1.1\r\nHost: evil.example\r\n\r\n", "403") &&
@@ -138,6 +138,39 @@ static void regress_web_takeover(void)
     rw_join_refused(t += 100U * RW_US_PER_S);
     REGRESS_ASSERT(!provisioning_has_credentials(), "failed first setup stores nothing");
 
+    rw_fresh();
+}
+
+static uint32_t rw_scans(void)
+{
+    provisioning_telemetry_t tl;
+    (void)provisioning_get_telemetry(&tl);
+    return tl.scans_completed;
+}
+
+/* A GET (an <img> on any page) starts no scan, and POSTs cannot keep the loop scanning */
+static void regress_web_rescan(void)
+{
+    const char get[] = "GET /api/wifi/scan?refresh=1 HTTP/1.1\r\nHost: iron-v.local\r\n\r\n";
+    const char post[] = "POST /api/wifi/scan HTTP/1.1\r\nHost: 192.168.1.1\r\nOrigin: http://192.168.1.1\r\n\r\n";
+    uint64_t t = 3000ULL * RW_US_PER_S;
+    rw_fresh();
+    uint32_t n = rw_scans();
+
+    REGRESS_ASSERT(rw_status(get, "200") && strstr(s_resp, "\"scanning\":false") != NULL, "GET returns the cached list");
+    provisioning_tick(t);
+    REGRESS_ASSERT(rw_scans() == n, "and starts no scan");
+
+    REGRESS_ASSERT(rw_status(post, "200") && strstr(s_resp, "\"scanning\":true") != NULL, "POST queues one");
+    provisioning_tick(t);
+    REGRESS_ASSERT(rw_scans() == n + 1U, "which the next tick runs");
+    (void)rw_status(post, "200");
+    provisioning_tick(t + PROV_SCAN_MIN_INTERVAL_US - 1U);
+    REGRESS_ASSERT(rw_scans() == n + 1U, "none within the minimum interval");
+    REGRESS_ASSERT(rw_status(get, "200") && strstr(s_resp, "\"scanning\":false") != NULL, "and the page is not left waiting");
+    (void)rw_status(post, "200");
+    provisioning_tick(t + PROV_SCAN_MIN_INTERVAL_US);
+    REGRESS_ASSERT(rw_scans() == n + 2U, "again after it");
     rw_fresh();
 }
 
@@ -635,6 +668,7 @@ void regress_web(void)
     (void)provisioning_init();
     regress_web_origin();
     regress_web_takeover();
+    regress_web_rescan();
     regress_web_mqtt();
     regress_web_mqtt_rearp();
     regress_web_stalled();

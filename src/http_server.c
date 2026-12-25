@@ -318,7 +318,7 @@ static bool http_host_is_own(const char *host, size_t len)
 /* NULL when the request may be served, else the error code for the 403 reply.
  * A request without Host (old non-browser clients) or without Origin is accepted. */
 static const char *http_origin_check(const char *req, size_t req_len, http_method_t method,
-                                     const char *path, const char *query)
+                                     const char *path)
 {
     const char *host = NULL;
     const char *origin = NULL;
@@ -334,8 +334,7 @@ static const char *http_origin_check(const char *req, size_t req_len, http_metho
         return "forbidden_host";
     }
 
-    bool changes_state = (method != HTTP_METHOD_GET && method != HTTP_METHOD_HEAD) ||
-                         (strcmp(path, "/api/wifi/scan") == 0 && strstr(query, PROV_SCAN_REFRESH_PARAM) != NULL);
+    bool changes_state = method != HTTP_METHOD_GET && method != HTTP_METHOD_HEAD;
     if (!changes_state || origins == 0U)
     {
         return NULL;
@@ -630,7 +629,7 @@ static http_status_t http_serve_request(const char *raw_request, size_t req_len,
     http_status_t ret_status = HTTP_OK;
     http_response_set_gzip_body(NULL, 0U);
 
-    const char *forbidden = http_origin_check(raw_request, req_len, method, path_buf, query_buf);
+    const char *forbidden = http_origin_check(raw_request, req_len, method, path_buf);
     if (forbidden != NULL)
     {
         status_line = HTTP_STATUS_LINE_403;

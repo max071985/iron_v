@@ -2957,8 +2957,8 @@ static void test_provisioning_subsystem(void)
     TEST_ASSERT(strstr(resp_buf, "\"auth\":\"WPA3-PSK\",\"supported\":false") != NULL, "WPA3-only network marked unsupported");
     TEST_ASSERT(strstr(resp_buf, "\"scanning\":false") != NULL, "No scan pending");
 
-    /* 7b'. ?refresh=1 only queues the scan; it runs on the next tick, after the reply */
-    const char req_rescan[] = "GET /api/wifi/scan?refresh=1 HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
+    /* 7b'. POST only queues the scan; it runs on the next tick, after the reply */
+    const char req_rescan[] = "POST /api/wifi/scan HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     provisioning_telemetry_t before;
     provisioning_get_telemetry(&before);
     TEST_ASSERT(http_process_request(req_rescan, strlen(req_rescan), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK &&

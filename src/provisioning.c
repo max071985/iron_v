@@ -45,6 +45,7 @@ static bool                    s_prov_initialized = false;
 static prov_join_info_t        s_prov_join;
 static uint32_t                s_prov_join_disc_base = 0U;  /* STA disconnect count when the phase began */
 static bool                    s_prov_scan_requested = false; /* portal rescan, run from provisioning_tick() */
+static uint64_t                s_prov_scan_allowed_us = 0U;   /* earliest time of the next portal rescan */
 static prov_setup_info_t       s_prov_setup;                 /* button setup mode (REV-15) */
 static wifi_credentials_t      s_prov_prev;                  /* proven credentials before a portal save */
 
@@ -368,6 +369,7 @@ provisioning_status_t provisioning_init(void)
     /* Register HTTP provisioning routes */
     http_route_register("/setup", HTTP_METHOD_GET, provisioning_http_handler_setup);
     http_route_register("/api/wifi/scan", HTTP_METHOD_GET, provisioning_http_handler_scan);
+    http_route_register("/api/wifi/scan", HTTP_METHOD_POST, provisioning_http_handler_rescan);
     http_route_register("/api/wifi/configure", HTTP_METHOD_POST, provisioning_http_handler_configure);
     http_route_register("/api/wifi/status", HTTP_METHOD_GET, provisioning_http_handler_status);
     http_route_register("/api/wifi/credentials", HTTP_METHOD_GET, provisioning_http_handler_credentials);
@@ -964,7 +966,12 @@ void provisioning_tick(uint64_t now_us)
         s_prov_join.state != PROV_JOIN_JOINING && s_prov_join.state != PROV_JOIN_HANDOVER)
     {
         s_prov_scan_requested = false;
-        (void)provisioning_start_scan();
+        /* Asked for again too soon (each scan blocks the main loop): the last result has to do */
+        if (now_us >= s_prov_scan_allowed_us)
+        {
+            s_prov_scan_allowed_us = now_us + PROV_SCAN_MIN_INTERVAL_US;
+            (void)provisioning_start_scan();
+        }
     }
 
     switch (s_prov_join.state)
@@ -1418,9 +1425,8 @@ void provisioning_http_handler_setup(const char *query_params, char *response_bo
     response_body[asset_len] = '\0';
 }
 
-/* GET /api/wifi/scan -> JSON list of networks from the last scan. ?refresh=1 queues a new
- * scan that runs from provisioning_tick() after this reply ("scanning":true until it is done);
- * scanning inside the request would block it for seconds and the client would resend it. */
+/* GET /api/wifi/scan -> JSON list of networks from the last scan ("scanning":true while a new
+ * one is queued) */
 void provisioning_http_handler_scan(const char *query_params, char *response_body, size_t max_len)
 {
     if (response_body == NULL || max_len == 0U) return;
@@ -1429,10 +1435,7 @@ void provisioning_http_handler_scan(const char *query_params, char *response_bod
     {
         provisioning_init();
     }
-    if ((query_params != NULL) && (strstr(query_params, PROV_SCAN_REFRESH_PARAM) != NULL))
-    {
-        s_prov_scan_requested = true;
-    }
+    (void)query_params;
 
     response_body[0] = '\0';
     prov_str_append(response_body, max_len, "{\"status\":\"ok\",\"scanning\":");
@@ -1463,6 +1466,19 @@ void provisioning_http_handler_scan(const char *query_params, char *response_bod
     }
 
     prov_str_append(response_body, max_len, "]}\r\n");
+}
+
+/* POST /api/wifi/scan -> queues a new scan and replies like GET. It runs from provisioning_tick()
+ * after this reply; scanning inside the request would block it for seconds and the client would
+ * resend it. POST, so that other web pages cannot start scans (Origin check) */
+void provisioning_http_handler_rescan(const char *query_params, char *response_body, size_t max_len)
+{
+    if (!s_prov_initialized)
+    {
+        provisioning_init();
+    }
+    s_prov_scan_requested = true;
+    provisioning_http_handler_scan(query_params, response_body, max_len);
 }
 
 /* New credentials are taken from the setup network only: the SoftAP is up, carries the IP stack
@@ -1657,6 +1673,7 @@ void provisioning_mock_reset(void)
     memset(&s_prov_join, 0, sizeof(s_prov_join));
     s_prov_join_disc_base = wifi_get_sta_disconnect_count();
     s_prov_scan_requested = false;
+    s_prov_scan_allowed_us = 0U;
     memset(&s_prov_setup, 0, sizeof(s_prov_setup));
     memset(&s_prov_prev, 0, sizeof(s_prov_prev));
 }

@@ -38,7 +38,7 @@ static const char g_setup_html[] FLASH_RODATA_ATTR =
 "var $=function(i){return document.getElementById(i)},n='',t;"
 "function msg(c,x){var m=$('m');m.className=c;m.textContent=x}"
 "function sc(f){var s=$('s');$('r').disabled=1;if(f)s.innerHTML='<option value=\"\">Scanning...</option>';"
-"fetch('/api/wifi/scan'+(f?'?refresh=1':'')).then(function(r){return r.json()}).then(function(d){"
+"fetch('/api/wifi/scan',f?{method:'POST'}:{}).then(function(r){return r.json()}).then(function(d){"
 "if(d.scanning){setTimeout(function(){sc(0)},2500);return}s.innerHTML='';"
 "(d.aps||[]).forEach(function(a){var o=new Option(a.ssid+' ('+a.rssi+' dBm)'+(a.supported?'':' - not supported'),a.ssid);o.disabled=!a.supported;s.add(o)});"
 "if(!s.options.length)s.add(new Option('No networks found',''));$('r').disabled=0}).catch(function(){setTimeout(function(){sc(0)},2500)})}"

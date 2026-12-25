@@ -1904,6 +1904,11 @@ void wpa_drv_deauthenticate(uint8_t reason)
     esp_wifi_deauthenticate_internal(reason);
 }
 
+void wpa_drv_disconnect(void)
+{
+    (void)esp_wifi_disconnect();
+}
+
 int wpa_drv_tx_eapol(const uint8_t *eth_frame, uint16_t len)
 {
     return (wifi_tx_packet(WIFI_TX_IF_STA, eth_frame, len) == WIFI_OK) ? 0 : -1;
@@ -2122,9 +2127,10 @@ int wpa_drv_set_sta_key(int alg, const uint8_t *addr, int key_idx, int set_tx,
     memcpy(g_wpa_drv_host.last_key, key, key_len < sizeof(g_wpa_drv_host.last_key) ? key_len : sizeof(g_wpa_drv_host.last_key));
     memset(g_wpa_drv_host.last_seq, 0, sizeof(g_wpa_drv_host.last_seq));
     memcpy(g_wpa_drv_host.last_seq, seq, seq_len < sizeof(g_wpa_drv_host.last_seq) ? seq_len : sizeof(g_wpa_drv_host.last_seq));
-    return 0;
+    return (g_wpa_drv_host.set_key_calls == g_wpa_drv_host.fail_set_key_call) ? -1 : 0;
 }
 void wpa_drv_auth_done(void) { g_wpa_drv_host.auth_done_calls++; }
+void wpa_drv_disconnect(void) { g_wpa_drv_host.disconnect_calls++; }
 void wpa_drv_deauthenticate(uint8_t reason) { g_wpa_drv_host.deauth_calls++; g_wpa_drv_host.last_deauth_reason = reason; }
 int wpa_drv_tx_eapol(const uint8_t *eth_frame, uint16_t len)
 {

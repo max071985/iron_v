@@ -318,11 +318,125 @@ static void test_missing_beacon_ie(void)
     wpa2_client_on_disconnected(3U);
 }
 
+/* A join from the start: the blob picks the AP, four messages, M4 transmitted */
+static void ap_join(const uint8_t *an, wpa2_ptk_t *p)
+{
+    wpa2_client_on_disconnected(3U);
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, p);
+    ap_m3(an, p, 0x11U, 1U);
+}
+
+/* The join that follows a refused key: nothing is left over from the failure */
+static void expect_clean_join(const uint8_t *an, const char *why)
+{
+    wpa2_ptk_t p;
+    wpa2_telemetry_t t;
+    g_wpa_drv_host.fail_set_key_call = 0U;
+    uint32_t keys = g_wpa_drv_host.set_key_calls;
+    uint32_t done = g_wpa_drv_host.auth_done_calls;
+    uint32_t left = g_wpa_drv_host.disconnect_calls;
+    ap_join(an, &p);
+    wpa2_client_tick();
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && t.has_ptk && t.has_gtk && t.last_fail == WPA2_FAIL_NONE &&
+                   g_wpa_drv_host.set_key_calls == keys + 2U && g_wpa_drv_host.auth_done_calls == done + 1U &&
+                   g_wpa_drv_host.disconnect_calls == left, why);
+}
+
+/* The driver refuses the PTK (fail_call 1) or the GTK (2) on a join */
+static void test_key_install_failure_on_join(uint32_t fail_call)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    wpa2_ptk_t p;
+    wpa2_telemetry_t t;
+    memset(an, 0x33, sizeof(an));
+
+    ap_setup();
+    g_wpa_drv_host.fail_set_key_call = fail_call;
+    ap_join(an, &p);
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(!wpa2_client_is_authenticated() && t.state == WPA2_STATE_FAILED &&
+                   g_wpa_drv_host.auth_done_calls == 0U, "refused key: port stays closed");
+    REGRESS_ASSERT(t.last_fail == WPA2_FAIL_KEY_INSTALL && t.handshakes_completed == 0U,
+                   "refused key: failure reported, not cleared");
+    REGRESS_ASSERT(t.has_ptk == (fail_call > 1U) && !t.has_gtk && g_wpa_drv_host.set_key_calls == fail_call,
+                   "only keys the driver took count as installed; a refused PTK stops the GTK");
+    REGRESS_ASSERT(g_wpa_drv_host.disconnect_calls == 0U, "no driver teardown inside the TX-done callback");
+    wpa2_client_tick();
+    wpa2_client_tick();
+    REGRESS_ASSERT(g_wpa_drv_host.disconnect_calls == 1U, "the main loop leaves the network, once");
+
+    /* A retransmitted M3 and a late TX done change nothing */
+    REGRESS_ASSERT(ap_m3(an, &p, 0x11U, 1U) != WPA2_OK, "M3 retransmit ignored after the failure");
+    sta_tx_done();
+    REGRESS_ASSERT(g_wpa_drv_host.set_key_calls == fail_call && g_wpa_drv_host.auth_done_calls == 0U &&
+                   !wpa2_client_is_authenticated(), "no install, no open port from late frames");
+    expect_clean_join(an, "a normal join works after the failed one");
+
+    /* A new association before the main loop ran is not torn down */
+    g_wpa_drv_host.fail_set_key_call = g_wpa_drv_host.set_key_calls + 1U;
+    ap_join(an, &p);
+    expect_clean_join(an, "a pending leave does not hit the next association");
+    wpa2_client_on_disconnected(3U);
+}
+
+static void test_group_rekey_install_failure(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    wpa2_ptk_t p;
+    wpa2_telemetry_t t;
+    memset(an, 0x33, sizeof(an));
+
+    ap_setup();
+    ap_join(an, &p);
+    uint32_t tx = g_wpa_drv_host.tx_calls;
+    g_wpa_drv_host.fail_set_key_call = g_wpa_drv_host.set_key_calls + 1U;
+    REGRESS_ASSERT(ap_group(&p, 0x22U, 2U) == WPA2_ERR_KEY_INSTALL && g_wpa_drv_host.tx_calls == tx,
+                   "refused group key: no group message 2");
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.state == WPA2_STATE_FAILED && t.last_fail == WPA2_FAIL_KEY_INSTALL &&
+                   t.group_rekeys == 0U && g_wpa_drv_host.deauth_calls == 1U, "and the station deauthenticates");
+    expect_clean_join(an, "a normal join works after the failed group rekey");
+    wpa2_client_on_disconnected(3U);
+}
+
+static void test_ptk_rekey_install_failure(void)
+{
+    uint8_t an1[WPA2_NONCE_LEN];
+    uint8_t an2[WPA2_NONCE_LEN];
+    wpa2_ptk_t p1;
+    wpa2_ptk_t p2;
+    wpa2_telemetry_t t;
+    memset(an1, 0x33, sizeof(an1));
+    memset(an2, 0x44, sizeof(an2));
+
+    ap_setup();
+    ap_join(an1, &p1);
+    g_wpa_drv_host.random_fill = 0x7CU;
+    g_wpa_drv_host.fail_set_key_call = g_wpa_drv_host.set_key_calls + 1U;
+    ap_m1(an2);
+    ap_ptk(an2, &p2);
+    ap_m3(an2, &p2, 0x11U, 1U);
+    wpa2_client_tick();
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(!wpa2_client_is_authenticated() && t.last_fail == WPA2_FAIL_KEY_INSTALL &&
+                   g_wpa_drv_host.auth_done_calls == 1U && g_wpa_drv_host.disconnect_calls == 1U &&
+                   t.handshakes_completed == 1U, "refused PTK on a rekey: the session ends");
+    expect_clean_join(an1, "a normal join works after the failed PTK rekey");
+    wpa2_client_on_disconnected(3U);
+}
+
 void regress_wifi(void)
 {
     printf("  [TEST] regressions: wifi...\n");
     test_key_reinstallation();
     test_m4_tx_failure_recovers();
+    test_key_install_failure_on_join(1U);
+    test_key_install_failure_on_join(2U);
+    test_group_rekey_install_failure();
+    test_ptk_rekey_install_failure();
     test_full_length_credentials();
     test_world_safe_channels();
     test_wait_feed_decision();

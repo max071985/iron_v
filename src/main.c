@@ -167,6 +167,7 @@ void main(void)
         http_server_tick(now_us);
         looptime_mark(LOOP_CLIENT_TCP, systimer_get_us());
         dhcp_client_tick();
+        wpa2_client_tick();
         looptime_mark(LOOP_CLIENT_DHCP, systimer_get_us());
         button_event_t button_ev = button_setup_poll(now_us);
         if (button_ev == BUTTON_EVENT_LONG_PRESS)

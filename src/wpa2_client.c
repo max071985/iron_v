@@ -57,6 +57,7 @@ static uint8_t          s_installed_tk[WPA2_TK_LEN];
 static bool             s_installed_tk_valid = false;
 static uint8_t          s_installed_gtk[WPA2_GTK_KEY_SLOTS][WPA2_GTK_LEN];
 static uint8_t          s_installed_gtk_mask = 0U;
+static bool             s_leave_pending = false;  /* key install failed in TX done: wpa2_client_tick() leaves */
 static uint8_t          s_last_replay[WPA2_REPLAY_LEN];
 static bool             s_replay_set = false;     /* set by the first frame with a valid MIC */
 static bool             s_m4_pending = false;     /* M4 handed to the blob, waiting for TX done */
@@ -928,7 +929,14 @@ static void wpa2_store_gtk(const wpa_kde_t *kde, const eapol_key_header_t *key)
     s_gtk_tx = kde->gtk_tx;
 }
 
-static void wpa2_install_gtk(void)
+/* Outcome of a key install: a key that is already in the MAC is skipped, never installed again */
+typedef enum {
+    WPA2_KEY_INSTALLED = 0,
+    WPA2_KEY_PRESENT,
+    WPA2_KEY_FAILED
+} wpa2_key_result_t;
+
+static wpa2_key_result_t wpa2_install_gtk(void)
 {
     uint32_t slot = (uint32_t)s_gtk_keyidx % WPA2_GTK_KEY_SLOTS;
     if ((s_installed_gtk_mask & (1U << slot)) != 0U &&
@@ -936,7 +944,7 @@ static void wpa2_install_gtk(void)
     {
         s_wpa2_telem.has_gtk = true;
         s_wpa2_telem.gtk_keyidx = s_gtk_keyidx;
-        return;
+        return WPA2_KEY_PRESENT;
     }
     int rc = wpa_drv_set_sta_key(WPA_DRV_ALG_CCMP, s_ap_bssid, (int)s_gtk_keyidx, s_gtk_tx ? 1 : 0,
                         s_gtk_rsc, WPA2_GTK_RSC_LEN, s_gtk, WPA2_GTK_LEN,
@@ -946,22 +954,22 @@ static void wpa2_install_gtk(void)
         WPA2_LOG("[WPA] GTK install failed, rc=");
         WPA2_LOG_DEC(rc);
         WPA2_LOG("\r\n");
-        return;
+        return WPA2_KEY_FAILED;
     }
     memcpy(s_installed_gtk[slot], s_gtk, WPA2_GTK_LEN);
     s_installed_gtk_mask |= (uint8_t)(1U << slot);
     s_wpa2_telem.has_gtk = true;
     s_wpa2_telem.gtk_keyidx = s_gtk_keyidx;
+    return WPA2_KEY_INSTALLED;
 }
 
-/* True if a new TK went into the MAC */
-static bool wpa2_install_ptk(void)
+static wpa2_key_result_t wpa2_install_ptk(void)
 {
     static const uint8_t zero_seq[WPA2_KEY_RSC_LEN] = {0};
     if (s_installed_tk_valid && memcmp(s_installed_tk, s_ptk.tk, WPA2_TK_LEN) == 0)
     {
         s_wpa2_telem.has_ptk = true;
-        return false;
+        return WPA2_KEY_PRESENT;
     }
     int rc = wpa_drv_set_sta_key(WPA_DRV_ALG_CCMP, s_ap_bssid, 0, 1, zero_seq, WPA2_KEY_RSC_LEN,
                         s_ptk.tk, WPA2_TK_LEN,
@@ -971,12 +979,12 @@ static bool wpa2_install_ptk(void)
         WPA2_LOG("[WPA] PTK install failed, rc=");
         WPA2_LOG_DEC(rc);
         WPA2_LOG("\r\n");
-        return false;
+        return WPA2_KEY_FAILED;
     }
     memcpy(s_installed_tk, s_ptk.tk, WPA2_TK_LEN);
     s_installed_tk_valid = true;
     s_wpa2_telem.has_ptk = true;
-    return true;
+    return WPA2_KEY_INSTALLED;
 }
 
 /* Message 1/4: AP -> STA, ANonce. Reply with M2 = SNonce + our RSN IE. */
@@ -1121,7 +1129,12 @@ static wpa2_status_t wpa2_process_group1(const eapol_key_header_t *key, uint16_t
 
     /* Install before replying (ESP-IDF process_1_of_2); a key already in use is skipped */
     wpa2_store_gtk(&kde, key);
-    wpa2_install_gtk();
+    if (wpa2_install_gtk() == WPA2_KEY_FAILED)
+    {
+        /* No group 2/2: the AP must not switch to a key we do not hold */
+        wpa2_fail_deauth(WPA2_FAIL_KEY_INSTALL, WPA_DRV_REASON_UNSPECIFIED);
+        return WPA2_ERR_KEY_INSTALL;
+    }
 
     wpa2_status_t st = wpa2_send_key_frame(WPA2_GROUP2_KEY_INFO_NOMINAL, key->replay_counter,
                                            NULL, NULL, 0U, s_ptk.kck);
@@ -1250,10 +1263,17 @@ void wpa2_client_eapol_txdone(uint8_t *eapol, size_t len, bool tx_failure)
     }
     s_install_pending = false;
 
-    bool new_tk = wpa2_install_ptk();
-    wpa2_install_gtk();
+    wpa2_key_result_t tk = wpa2_install_ptk();
+    if (tk == WPA2_KEY_FAILED || wpa2_install_gtk() == WPA2_KEY_FAILED)
+    {
+        /* Port stays closed. This is the blob's TX path: the connection is left from the main loop */
+        wpa2_fail(WPA2_FAIL_KEY_INSTALL);
+        wpa2_set_state(WPA2_STATE_FAILED);
+        s_leave_pending = true;
+        return;
+    }
     s_wpa2_telem.last_fail = WPA2_FAIL_NONE;
-    if (s_wpa2_state == WPA2_STATE_AUTHENTICATED && !new_tk)
+    if (s_wpa2_state == WPA2_STATE_AUTHENTICATED && tk != WPA2_KEY_INSTALLED)
     {
         return;     /* M4 for a retransmitted M3 */
     }
@@ -1265,6 +1285,15 @@ void wpa2_client_eapol_txdone(uint8_t *eapol, size_t len, bool tx_failure)
     WPA2_LOG(")\r\n");
     /* Port open: the blob posts WIFI_EVENT_STA_CONNECTED, which starts DHCP */
     wpa_drv_auth_done();
+}
+
+void wpa2_client_tick(void)
+{
+    if (s_leave_pending)
+    {
+        s_leave_pending = false;
+        wpa_drv_disconnect();
+    }
 }
 
 /*
@@ -1328,6 +1357,7 @@ static void wpa2_reset_session(void)
     s_ptk_valid = false;
     s_m4_pending = false;
     s_install_pending = false;
+    s_leave_pending = false;
     s_wpa2_telem.has_ptk = false;
     s_wpa2_telem.has_gtk = false;
     memset(&s_ptk, 0, sizeof(s_ptk));
@@ -1395,6 +1425,7 @@ wpa2_status_t wpa2_client_configure(const char *ssid, const char *passphrase)
     strncpy(s_wpa2_telem.target_ssid, ssid, WPA2_MAX_SSID_LEN);
 
     /* Reset handshake telemetry & keys for clean connection attempt */
+    s_leave_pending = false;
     memset(s_wpa2_telem.target_bssid, 0, sizeof(s_wpa2_telem.target_bssid));
     s_wpa2_telem.has_pmk = false;
     s_wpa2_telem.has_ptk = false;
@@ -1588,6 +1619,7 @@ const char *wpa2_fail_to_str(wpa2_fail_t fail)
         case WPA2_FAIL_IE_MISMATCH:          return "RSN IE in message 3 differs from the AP beacon";
         case WPA2_FAIL_BAD_KEY_DATA:         return "message 3 key data invalid (no CCMP group key)";
         case WPA2_FAIL_M4_TX:                return "message 4 transmit failed";
+        case WPA2_FAIL_KEY_INSTALL:          return "the Wi-Fi driver did not accept a key";
         default:                             return "unknown";
     }
 }
@@ -1640,6 +1672,7 @@ wpa2_status_t wpa2_client_start(void)
 
 wpa2_status_t wpa2_client_stop(void)
 {
+    s_leave_pending = false;
     wpa2_set_state(WPA2_STATE_DISCONNECTED);
     return WPA2_OK;
 }

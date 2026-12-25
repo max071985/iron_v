@@ -17,9 +17,9 @@
 #include "module.h"
 #include "mdns.h"
 #include "provisioning.h"
+#include "systimer.h"
 
 #if defined(__riscv)
-#include "systimer.h"
 #include "console.h"
 #include "utils.h"
 #endif
@@ -752,6 +752,9 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
 /* A request being assembled from TCP segments; one per connection */
 typedef struct {
     tcp_pcb_t *pcb;            /* NULL: free */
+    uint32_t   remote_ip;      /* with remote_port: a reused PCB is another connection */
+    uint16_t   remote_port;
+    uint64_t   deadline_us;    /* set by the first byte */
     size_t     len;
     char       buf[HTTP_REQUEST_BUF_SIZE];
 } http_req_slot_t;
@@ -814,6 +817,16 @@ http_req_state_t http_request_state(const char *buf, size_t len)
     return (len >= body_start + content_len) ? HTTP_REQ_COMPLETE : HTTP_REQ_INCOMPLETE;
 }
 
+static net_status_t http_tcp_recv_cb(void *arg, tcp_pcb_t *pcb, const uint8_t *data, uint16_t len);
+
+/* The slot's connection still exists: not closed, and its PCB not taken by a new one */
+static bool http_req_slot_alive(const http_req_slot_t *slot)
+{
+    const tcp_pcb_t *pcb = slot->pcb;
+    return pcb->in_use && pcb->state == TCP_STATE_ESTABLISHED && pcb->recv_cb == http_tcp_recv_cb &&
+           pcb->remote_ip == slot->remote_ip && pcb->remote_port == slot->remote_port;
+}
+
 /* Slot of this connection, or a free one (slots of closed connections are reclaimed) */
 static http_req_slot_t *http_req_slot_get(tcp_pcb_t *pcb)
 {
@@ -821,13 +834,13 @@ static http_req_slot_t *http_req_slot_get(tcp_pcb_t *pcb)
     for (uint32_t i = 0U; i < HTTP_REQUEST_SLOTS; i++)
     {
         http_req_slot_t *slot = &s_http_req_slots[i];
+        if (slot->pcb != NULL && !http_req_slot_alive(slot))
+        {
+            slot->pcb = NULL;
+        }
         if (slot->pcb == pcb)
         {
             return slot;
-        }
-        if (slot->pcb != NULL && (!slot->pcb->in_use || slot->pcb->state != TCP_STATE_ESTABLISHED))
-        {
-            slot->pcb = NULL;
         }
         if (slot->pcb == NULL && free_slot == NULL)
         {
@@ -837,6 +850,9 @@ static http_req_slot_t *http_req_slot_get(tcp_pcb_t *pcb)
     if (free_slot != NULL)
     {
         free_slot->pcb = pcb;
+        free_slot->remote_ip = pcb->remote_ip;
+        free_slot->remote_port = pcb->remote_port;
+        free_slot->deadline_us = systimer_get_us() + HTTP_REQUEST_DEADLINE_US;
         free_slot->len = 0U;
         free_slot->buf[0] = '\0';
     }
@@ -851,6 +867,30 @@ static void http_req_slot_release(tcp_pcb_t *pcb)
         {
             s_http_req_slots[i].pcb = NULL;
             s_http_req_slots[i].len = 0U;
+        }
+    }
+}
+
+void http_server_tick(uint64_t now_us)
+{
+    for (uint32_t i = 0U; i < HTTP_REQUEST_SLOTS; i++)
+    {
+        http_req_slot_t *slot = &s_http_req_slots[i];
+        tcp_pcb_t *pcb = slot->pcb;
+        if (pcb == NULL)
+        {
+            continue;
+        }
+        bool alive = http_req_slot_alive(slot);
+        if (alive && now_us < slot->deadline_us)
+        {
+            continue;
+        }
+        slot->pcb = NULL;
+        slot->len = 0U;
+        if (alive)
+        {
+            tcp_abort(pcb);
         }
     }
 }

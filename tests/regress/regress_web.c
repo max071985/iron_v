@@ -5,6 +5,9 @@
 #include "nvs.h"
 #include "wifi.h"
 #include "mqtt.h"
+#include "tcp.h"
+#include "net.h"
+#include "systimer.h"
 #include "string.h"
 
 static char s_resp[HTTP_RESPONSE_BUF_SIZE];
@@ -158,6 +161,180 @@ static void regress_web_mqtt(void)
     (void)mqtt_set_config(&saved, 0U);
 }
 
+/* ------------------------------------------------------------------------- */
+/* A simulated client over the real stack: frames in through tcp_input()      */
+/* ------------------------------------------------------------------------- */
+#define RW_PEER_IP       0xC0A80164U   /* 192.168.1.100 */
+#define RW_HTTP_PORT     80U
+
+typedef struct {
+    uint32_t ip;
+    uint16_t port;
+    uint32_t seq;
+    uint32_t ack;       /* next byte expected from the board */
+    uint32_t rx;        /* bytes received */
+    bool     rst;
+    char     data[256]; /* start of the reply */
+} rw_peer_t;
+
+static rw_peer_t *s_rw_peers[8];
+static uint32_t s_rw_peer_count;
+
+static uint32_t rw_get32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void rw_put(uint8_t *p, uint32_t v, uint32_t bytes)
+{
+    for (uint32_t i = 0U; i < bytes; i++)
+    {
+        p[i] = (uint8_t)(v >> (8U * (bytes - 1U - i)));
+    }
+}
+
+static bool rw_tx_hook(const uint8_t *frame, uint16_t len)
+{
+    const uint8_t *ip = frame + 14;
+    const uint8_t *tcp = ip + 20;
+    if (len < 54U || frame[12] != 0x08U || frame[13] != 0x00U || ip[9] != 6U)
+    {
+        return true;
+    }
+    for (uint32_t i = 0U; i < s_rw_peer_count; i++)
+    {
+        rw_peer_t *p = s_rw_peers[i];
+        if (rw_get32(ip + 16) != p->ip || (((uint32_t)tcp[2] << 8) | tcp[3]) != p->port)
+        {
+            continue;
+        }
+        uint32_t hdr = (uint32_t)(tcp[12] >> 4) * 4U;
+        uint32_t n = (((uint32_t)ip[2] << 8) | ip[3]) - 20U - hdr;
+        uint32_t seq = rw_get32(tcp + 4);
+        p->rst = p->rst || (tcp[13] & 0x04U) != 0U;
+        if ((tcp[13] & 0x02U) != 0U)
+        {
+            p->ack = seq + 1U;
+        }
+        else if (n > 0U && seq == p->ack)
+        {
+            if (p->rx + n < sizeof(p->data))
+            {
+                memcpy(p->data + p->rx, tcp + hdr, n);
+            }
+            else if (p->rx == 0U)
+            {
+                memcpy(p->data, tcp + hdr, sizeof(p->data) - 1U);
+            }
+            p->rx += n;
+            p->ack += n;
+        }
+    }
+    return true;
+}
+
+static void rw_send(rw_peer_t *p, uint8_t flags, const char *data)
+{
+    static uint8_t f[600];
+    net_config_t cfg;
+    net_get_config(&cfg);
+    size_t n = (data != NULL) ? strlen(data) : 0U;
+    uint8_t *ip = f;
+    uint8_t *tcp = f + 20;
+    memset(f, 0, sizeof(f));
+    ip[0] = 0x45U;
+    rw_put(ip + 2, (uint32_t)(40U + n), 2U);
+    ip[8] = 64U;
+    ip[9] = 6U;
+    rw_put(ip + 12, p->ip, 4U);
+    rw_put(ip + 16, cfg.ip, 4U);
+    rw_put(tcp, p->port, 2U);
+    rw_put(tcp + 2, RW_HTTP_PORT, 2U);
+    rw_put(tcp + 4, p->seq, 4U);
+    rw_put(tcp + 8, p->ack, 4U);
+    tcp[12] = 0x50U;
+    tcp[13] = flags;
+    rw_put(tcp + 14, 8000U, 2U);
+    if (n > 0U)
+    {
+        memcpy(tcp + 20, data, n);
+    }
+    rw_put(tcp + 16, net_tcp_checksum(p->ip, cfg.ip, (const tcp_header_t *)tcp, 20U, tcp + 20, (uint16_t)n), 2U);
+    (void)tcp_input(f, (uint16_t)(40U + n));
+    p->seq += (uint32_t)n + (((flags & 0x03U) != 0U) ? 1U : 0U);
+}
+
+static void rw_connect(rw_peer_t *p, uint32_t ip, uint16_t port)
+{
+    static const uint8_t mac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    memset(p, 0, sizeof(*p));
+    p->ip = ip;
+    p->port = port;
+    p->seq = 1000U;
+    arp_insert(ip, mac);
+    s_rw_peers[s_rw_peer_count++] = p;
+    rw_send(p, 0x02U, NULL);
+    rw_send(p, 0x10U, NULL);
+}
+
+static void rw_net_up(void)
+{
+    (void)tcp_init();
+    (void)http_server_init();
+    (void)provisioning_init();
+    (void)http_server_start(RW_HTTP_PORT);
+    wifi_host_set_tx_hook(rw_tx_hook);
+    s_rw_peer_count = 0U;
+}
+
+static void rw_net_down(void)
+{
+    wifi_host_set_tx_hook(NULL);
+    (void)http_server_stop();
+    (void)tcp_init();
+}
+
+static void regress_web_stalled(void)
+{
+    static rw_peer_t a, b, c;
+    rw_net_up();
+    uint64_t t0 = systimer_get_us();
+
+    rw_connect(&a, RW_PEER_IP, 42001U);
+    rw_connect(&b, RW_PEER_IP, 42002U);
+    rw_send(&a, 0x18U, "GET /api/v1/device HTTP/1.1\r\n");
+    rw_send(&b, 0x18U, "G");
+    rw_connect(&c, RW_PEER_IP, 42003U);
+    rw_send(&c, 0x18U, "GET /api/v1/device HTTP/1.1\r\n\r\n");
+    REGRESS_ASSERT(c.rx == 0U, "both request slots busy");
+
+    /* A slow request that makes it within the deadline is served */
+    http_server_tick(t0 + HTTP_REQUEST_DEADLINE_US - 1U);
+    REGRESS_ASSERT(!a.rst && !b.rst, "no abort before the deadline");
+    rw_send(&a, 0x18U, "\r\n");
+    REGRESS_ASSERT(a.rx > 0U && strncmp(a.data, "HTTP/1.1 200", 12U) == 0, "slow but complete request served");
+
+    rw_send(&b, 0x18U, "E");   /* still trickling: the deadline runs from the first byte */
+    http_server_tick(t0 + HTTP_REQUEST_DEADLINE_US);
+    REGRESS_ASSERT(b.rst, "stalled connection aborted at the deadline");
+
+    static rw_peer_t d, e;
+    rw_connect(&d, RW_PEER_IP, 42004U);
+    rw_connect(&e, RW_PEER_IP, 42005U);
+    rw_send(&d, 0x18U, "G");
+    rw_send(&e, 0x18U, "GET /api/v1/device HTTP/1.1\r\n\r\n");
+    REGRESS_ASSERT(e.rx > 0U, "the slot is free again");
+
+    /* A reset frees the slot; the tick must not abort whoever reuses the PCB */
+    rw_send(&d, 0x14U, NULL);
+    static rw_peer_t g;
+    rw_connect(&g, RW_PEER_IP, 42006U);
+    http_server_tick(t0 + 10U * HTTP_REQUEST_DEADLINE_US);
+    REGRESS_ASSERT(!g.rst, "a new connection is not mistaken for the lost one");
+
+    rw_net_down();
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
@@ -166,4 +343,5 @@ void regress_web(void)
     regress_web_origin();
     regress_web_takeover();
     regress_web_mqtt();
+    regress_web_stalled();
 }

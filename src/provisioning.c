@@ -291,6 +291,75 @@ static void prov_json_append_str(char *dest, size_t dest_max, const char *src)
     }
 }
 
+/* Printable UTF-8, which a browser can show and send back unchanged. An SSID is any bytes */
+static bool prov_ssid_is_text(const char *ssid)
+{
+    const uint8_t *p = (const uint8_t *)ssid;
+    while (*p != 0U)
+    {
+        uint8_t c = *p++;
+        uint8_t lo = 0x80U;
+        uint8_t hi = 0xBFU;
+        uint32_t more = 0U;
+        if (c >= 0xC2U && c <= 0xDFU)
+        {
+            more = 1U;
+        }
+        else if (c >= 0xE0U && c <= 0xEFU)
+        {
+            more = 2U;
+            lo = (c == 0xE0U) ? 0xA0U : lo;
+            hi = (c == 0xEDU) ? 0x9FU : hi;
+        }
+        else if (c >= 0xF0U && c <= 0xF4U)
+        {
+            more = 3U;
+            lo = (c == 0xF0U) ? 0x90U : lo;
+            hi = (c == 0xF4U) ? 0x8FU : hi;
+        }
+        else if (c < 0x20U || c >= 0x80U)
+        {
+            return false;
+        }
+        for (; more > 0U; more--, p++)
+        {
+            if (*p < lo || *p > hi)
+            {
+                return false;
+            }
+            lo = 0x80U;
+            hi = 0xBFU;
+        }
+    }
+    return true;
+}
+
+static int prov_hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* hex to bytes and a NUL; false on an odd length, another character or a zero byte. out holds
+ * strlen(hex) / 2 + 1 bytes */
+static bool prov_hex_decode(const char *hex, char *out)
+{
+    for (; hex[0] != '\0'; hex += 2)
+    {
+        int hi = prov_hex_digit(hex[0]);
+        int lo = (hi < 0) ? -1 : prov_hex_digit(hex[1]);
+        if (lo < 0 || (hi | lo) == 0)
+        {
+            return false;
+        }
+        *out++ = (char)((hi << 4) | lo);
+    }
+    *out = '\0';
+    return true;
+}
+
 static uint8_t prov_auth_from_vendor(wifi_auth_mode_t mode)
 {
     switch (mode)
@@ -1482,6 +1551,17 @@ void provisioning_http_handler_scan(const char *query_params, char *response_bod
         if (i > 0U) prov_str_append(response_body, max_len, ",");
         prov_str_append(response_body, max_len, "{\"ssid\":\"");
         prov_json_append_str(response_body, max_len, s_prov_scan_items[i].ssid);
+        if (!prov_ssid_is_text(s_prov_scan_items[i].ssid))
+        {
+            /* "ssid" is only good to look at: the page sends these bytes back as ssid_hex */
+            static const char digits[] = "0123456789abcdef";
+            prov_str_append(response_body, max_len, "\",\"hex\":\"");
+            for (const char *p = s_prov_scan_items[i].ssid; *p != '\0'; p++)
+            {
+                char pair[3] = {digits[(uint8_t)*p >> 4], digits[(uint8_t)*p & 0x0FU], '\0'};
+                prov_str_append(response_body, max_len, pair);
+            }
+        }
         prov_str_append(response_body, max_len, "\",\"rssi\":");
         prov_i32_to_dec((int32_t)s_prov_scan_items[i].rssi, num, sizeof(num));
         prov_str_append(response_body, max_len, num);
@@ -1554,7 +1634,14 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
         found_pass = prov_extract_param(query_params, "pass", pass, sizeof(pass));
     }
 
-    if (found_ssid == PROV_PARAM_BAD || found_pass == PROV_PARAM_BAD)
+    char hex[2U * PROVISIONING_MAX_SSID_LEN + 1U];
+    prov_param_t found_hex = prov_extract_param(query_params, "ssid_hex", hex, sizeof(hex));
+    if (found_hex == PROV_PARAM_OK)
+    {
+        found_ssid = prov_hex_decode(hex, ssid) ? PROV_PARAM_OK : PROV_PARAM_BAD;
+    }
+
+    if (found_hex == PROV_PARAM_BAD || found_ssid == PROV_PARAM_BAD || found_pass == PROV_PARAM_BAD)
     {
         http_response_set_status(HTTP_STATUS_400_BAD_REQUEST);
         response_body[0] = '\0';

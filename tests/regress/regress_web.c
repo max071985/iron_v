@@ -849,6 +849,35 @@ static void regress_web_shell(void)
     rw_fresh();
 }
 
+/* A network name that is not UTF-8 can still be chosen: listed with its bytes, taken back as them */
+static void regress_web_ssid_hex(void)
+{
+    static wifi_ap_record_t recs[2];
+    static const uint8_t latin1[] = "Caf\xe9 net";
+    memset(recs, 0, sizeof(recs));
+    memcpy(recs[0].ssid, latin1, sizeof(latin1));
+    memcpy(recs[1].ssid, "Caf\xc3\xa9", sizeof("Caf\xc3\xa9"));
+    recs[0].rssi = -40;
+    recs[1].rssi = -50;
+    rw_fresh();
+    wifi_host_set_scan_records(recs, 2U);
+    (void)provisioning_start_scan();
+    (void)wifi_start_ap("IronV-AP", NULL, 1U);
+
+    REGRESS_ASSERT(rw_status("GET /api/wifi/scan HTTP/1.1\r\n\r\n", "200") &&
+                   strstr(s_resp, "\"hex\":\"436166e9206e6574\",\"rssi\":-40") != NULL, "bytes listed");
+    REGRESS_ASSERT(strstr(s_resp, "\"Caf\xc3\xa9\",\"rssi\":-50") != NULL, "not for a UTF-8 name");
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid_hex\":\"436166e9206e6574\",\"password\":\"password1\"}"), "200") &&
+                   rw_saved("Caf\xe9 net", "password1"), "saved as those bytes");
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid_hex\":\"4100\"}"), "400") &&
+                   rw_status(RW_CONFIGURE("{\"ssid_hex\":\"414\"}"), "400") &&
+                   rw_saved("Caf\xe9 net", "password1"), "bad hex refused");
+
+    wifi_host_set_scan_records(recs, 0U);
+    (void)provisioning_start_scan();
+    rw_fresh();
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
@@ -869,4 +898,5 @@ void regress_web(void)
     regress_web_reentry();
     regress_web_button();
     regress_web_shell();
+    regress_web_ssid_hex();
 }

@@ -362,7 +362,7 @@ nvs_status_t nvs_init(void)
 
     s_nvs_initialized = true;
 
-    /* Increment persistent boot counter */
+    /* Boot counter: counted in RAM, saved along with the next real change (no write per boot) */
     uint32_t boot_cnt = 0U;
     if (nvs_get_u32("boot_count", &boot_cnt) != NVS_OK)
     {
@@ -370,6 +370,8 @@ nvs_status_t nvs_init(void)
     }
     boot_cnt++;
     nvs_set_u32("boot_count", boot_cnt);
+    s_dirty = false;
+    s_flash_crc = cache_image_crc();
 
     return NVS_OK;
 }

@@ -51,6 +51,9 @@ typedef enum {
 #define NVS_FLAG_VALID          (0x01U)
 #define NVS_FLAG_DELETED        (0x00U)
 
+/* "boot_count" is counted in RAM at each nvs_init() and saved only along with a real change: it is
+ * 1 + the value in the last saved copy, not the number of boots since the board was first used. */
+
 /* Golden Master Seal Constants */
 /* Deferred commits (REV-16): a sector rewrite erases with interrupts off for ~25 ms; never while
  * the gate (provisioning: a Wi-Fi join in flight) is busy, unless a change has waited this long */

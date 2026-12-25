@@ -60,6 +60,8 @@ static uint8_t  s_host_sta_target_bssid[WIFI_MAC_ADDR_LEN];
 static bool     s_host_sta_target_bssid_set = false;
 static uint8_t  s_host_sta_target_channel = 0U;
 static uint32_t s_host_sta_disconnect_calls = 0U;
+static uint8_t  s_host_sta_ssid[sizeof(((wifi_sta_config_t *)0)->ssid)];
+static uint8_t  s_host_sta_password[sizeof(((wifi_sta_config_t *)0)->password)];
 #endif
 static uint32_t s_wifi_sta_disconnects = 0U;
 static uint16_t s_wifi_sta_last_reason = 0U;
@@ -1316,7 +1318,10 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
         wifi_config_t ap_cfg;
         memset(&ap_cfg, 0, sizeof(ap_cfg));
         memcpy(ap_cfg.ap.ssid, s_wifi_ap_ssid, ssid_len);
-        ap_cfg.ap.ssid[ssid_len] = '\0';
+        if (ssid_len < sizeof(ap_cfg.ap.ssid))
+        {
+            ap_cfg.ap.ssid[ssid_len] = '\0';
+        }
         ap_cfg.ap.ssid_len = (uint8_t)ssid_len;
         ap_cfg.ap.channel = s_wifi_ap_channel;
 
@@ -1563,6 +1568,23 @@ static void wifi_sta_leave_current(void)
 
 /* keep_ap: join in APSTA mode and leave the IP stack on the SoftAP (portal hand-over) */
 FLASH_TEXT_ATTR
+/* SSID and password are fixed-size fields: a value that fills one has no terminator.
+ * cfg must be zeroed. */
+static void wifi_copy_field(uint8_t *field, size_t field_len, const char *value)
+{
+    size_t len = strlen(value);
+    memcpy(field, value, (len < field_len) ? len : field_len);
+}
+
+static void wifi_sta_set_credentials(wifi_config_t *cfg, const char *ssid, const char *password)
+{
+    wifi_copy_field(cfg->sta.ssid, sizeof(cfg->sta.ssid), ssid);
+    if (password != NULL)
+    {
+        wifi_copy_field(cfg->sta.password, sizeof(cfg->sta.password), password);
+    }
+}
+
 static wifi_status_t wifi_sta_begin(const char *ssid, const char *password, uint8_t channel,
                                     const uint8_t *bssid, bool keep_ap)
 {
@@ -1600,7 +1622,11 @@ static wifi_status_t wifi_sta_begin(const char *ssid, const char *password, uint
     }
 
 #if !defined(__riscv)
-    (void)password;
+    wifi_config_t host_cfg;
+    memset(&host_cfg, 0, sizeof(host_cfg));
+    wifi_sta_set_credentials(&host_cfg, ssid, password);
+    memcpy(s_host_sta_ssid, host_cfg.sta.ssid, sizeof(s_host_sta_ssid));
+    memcpy(s_host_sta_password, host_cfg.sta.password, sizeof(s_host_sta_password));
     s_host_sta_target_channel = channel;
     s_host_sta_target_bssid_set = (bssid != NULL);
     if (bssid != NULL)
@@ -1620,11 +1646,7 @@ static wifi_status_t wifi_sta_begin(const char *ssid, const char *password, uint
 
         wifi_config_t sta_cfg;
         memset(&sta_cfg, 0, sizeof(sta_cfg));
-        strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
-        if (password != NULL)
-        {
-            strncpy((char *)sta_cfg.sta.password, password, sizeof(sta_cfg.sta.password) - 1);
-        }
+        wifi_sta_set_credentials(&sta_cfg, ssid, password);
         if (channel > 0U && channel <= 14U)
         {
             sta_cfg.sta.channel = channel;
@@ -1861,6 +1883,12 @@ bool wifi_host_last_sta_target(uint8_t *out_bssid, uint8_t *out_channel)
     memcpy(out_bssid, s_host_sta_target_bssid, WIFI_MAC_ADDR_LEN);
     *out_channel = s_host_sta_target_channel;
     return s_host_sta_target_bssid_set;
+}
+
+void wifi_host_last_sta_credentials(uint8_t *out_ssid, uint8_t *out_password)
+{
+    memcpy(out_ssid, s_host_sta_ssid, sizeof(s_host_sta_ssid));
+    memcpy(out_password, s_host_sta_password, sizeof(s_host_sta_password));
 }
 
 uint32_t wifi_host_sta_disconnect_calls(void)

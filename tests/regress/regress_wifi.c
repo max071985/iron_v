@@ -217,10 +217,26 @@ static void test_key_reinstallation(void)
     wpa2_client_on_disconnected(3U);
 }
 
+/* 32-byte SSIDs and 64-byte passwords fill their driver fields completely */
+static void test_full_length_credentials(void)
+{
+    static const char ssid[] = "0123456789abcdefghijklmnopqrstuv";
+    static const char pass[] = "0123456789012345678901234567890123456789012345678901234567890123";
+    uint8_t got_ssid[WIFI_MAX_SSID_LEN];
+    uint8_t got_pass[WIFI_MAX_PASSPHRASE_LEN];
+    REGRESS_ASSERT(sizeof(ssid) == WIFI_MAX_SSID_LEN + 1U && sizeof(pass) == WIFI_MAX_PASSPHRASE_LEN + 1U,
+                   "maximum lengths");
+    wifi_start_sta_chan(ssid, pass, 0U);
+    wifi_host_last_sta_credentials(got_ssid, got_pass);
+    REGRESS_ASSERT(memcmp(got_ssid, ssid, WIFI_MAX_SSID_LEN) == 0, "32-byte SSID reaches the driver whole");
+    REGRESS_ASSERT(memcmp(got_pass, pass, WIFI_MAX_PASSPHRASE_LEN) == 0, "64-byte password reaches the driver whole");
+}
+
 void regress_wifi(void)
 {
     printf("  [TEST] regressions: wifi...\n");
     test_key_reinstallation();
+    test_full_length_credentials();
     wpa2_client_init();
     wpa_drv_host_reset();
 }

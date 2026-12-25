@@ -281,6 +281,8 @@ void wifi_host_set_sta_link(const uint8_t *bssid, uint8_t channel);
 /* Target of the last STA join: returns whether a BSSID was set */
 bool wifi_host_last_sta_target(uint8_t *out_bssid, uint8_t *out_channel);
 uint32_t wifi_host_sta_disconnect_calls(void);
+/* SSID (WIFI_MAX_SSID_LEN bytes) and password (WIFI_MAX_PASSPHRASE_LEN bytes) fields of the last STA join */
+void wifi_host_last_sta_credentials(uint8_t *out_ssid, uint8_t *out_password);
 #endif
 
 #endif /* IRON_V_WIFI_H */

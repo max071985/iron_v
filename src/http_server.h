@@ -143,6 +143,9 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
                                    char *out_response, size_t max_resp_len,
                                    size_t *out_resp_len);
 
+/* Source address of the connection whose request the running handler serves (0: no connection) */
+uint32_t http_request_peer_ip(void);
+
 /* Telemetry & Queries */
 http_status_t http_server_get_telemetry(http_telemetry_t *out_telemetry);
 uint16_t http_server_get_route_count(void);

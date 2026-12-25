@@ -35,9 +35,15 @@ static bool s_http_initialized = false;
 static http_status_code_t s_http_handler_status = HTTP_STATUS_200_OK;   /* set by the running handler */
 static const uint8_t *s_http_gzip_body = NULL;                          /* set by the running handler */
 static size_t s_http_gzip_body_len = 0U;
+static uint32_t s_http_peer_ip = 0U;                                    /* connection of the running request */
 
 /* A response (e.g. a module's gzip page plus headers) goes out from one TCP backlog per connection */
 _Static_assert(HTTP_RESPONSE_BUF_SIZE <= TCP_SNDBUF_PCB_MAX_BYTES, "a response must fit one TCP backlog");
+
+uint32_t http_request_peer_ip(void)
+{
+    return s_http_peer_ip;
+}
 
 void http_response_set_status(http_status_code_t code)
 {
@@ -633,7 +639,13 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
         /* Matched route and method -> execute handler */
         s_http_handler_status = HTTP_STATUS_200_OK;
         route->handler(query_buf, body_buf, sizeof(body_buf));
-        if (s_http_handler_status == HTTP_STATUS_400_BAD_REQUEST)
+        if (s_http_handler_status == HTTP_STATUS_403_FORBIDDEN)
+        {
+            status_line = HTTP_STATUS_LINE_403;
+            s_http_telemetry.responses_err++;
+            ret_status = HTTP_ERR_FORBIDDEN;
+        }
+        else if (s_http_handler_status == HTTP_STATUS_400_BAD_REQUEST)
         {
             status_line = HTTP_STATUS_LINE_400;
             s_http_telemetry.responses_err++;
@@ -895,7 +907,9 @@ static net_status_t http_tcp_recv_cb(void *arg, tcp_pcb_t *pcb, const uint8_t *d
     size_t out_len = 0U;
     if (rst == HTTP_REQ_COMPLETE)
     {
+        s_http_peer_ip = pcb->remote_ip;
         http_process_request(slot->buf, slot->len, tx_buf, HTTP_RESPONSE_BUF_SIZE, &out_len);
+        s_http_peer_ip = 0U;
     }
     else
     {

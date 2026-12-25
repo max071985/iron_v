@@ -45,7 +45,9 @@ static prov_join_info_t        s_prov_join;
 static uint32_t                s_prov_join_disc_base = 0U;  /* STA disconnect count when the phase began */
 static bool                    s_prov_scan_requested = false; /* portal rescan, run from provisioning_tick() */
 static prov_setup_info_t       s_prov_setup;                 /* button setup mode (REV-15) */
-static wifi_credentials_t      s_prov_setup_prev;            /* credentials before setup mode */
+static wifi_credentials_t      s_prov_prev;                  /* proven credentials before a portal save */
+
+static void prov_rollback_unproven(void);
 
 static inline uint64_t prov_now_us(void)
 {
@@ -485,6 +487,7 @@ provisioning_status_t provisioning_set_credentials(const char *ssid, const char 
         prov_safe_copy(s_prov_creds.passphrase, sizeof(s_prov_creds.passphrase), passphrase);
     }
     s_prov_creds.provisioned = true;
+    s_prov_join.unproven = false;
 
     s_prov_state = PROV_STATE_CONFIGURED;
     s_prov_telemetry.state = s_prov_state;
@@ -526,6 +529,7 @@ provisioning_status_t provisioning_clear_credentials(void)
 
     memset(&s_prov_creds, 0, sizeof(s_prov_creds));
     s_prov_creds.provisioned = false;
+    s_prov_join.unproven = false;
 
     s_prov_state = PROV_STATE_UNPROVISIONED;
     s_prov_telemetry.state = s_prov_state;
@@ -561,7 +565,6 @@ static provisioning_status_t prov_join_begin(bool keep_ap)
     }
     s_prov_join.state = PROV_JOIN_PENDING;
     s_prov_join.keep_ap = keep_ap && wifi_is_ap_active();
-    s_prov_join.unproven = false;
     s_prov_join.next_event_us = 0U;
     s_prov_join.last_reason = 0U;
     s_prov_join.attempts = 0U;
@@ -595,6 +598,7 @@ void provisioning_restore_join(prov_join_state_t saved_state)
     else
     {
         /* The suite tore the link down: rejoin with the restored credentials */
+        s_prov_join.unproven = false;
         (void)provisioning_request_join(false);
     }
 }
@@ -613,6 +617,27 @@ void provisioning_cancel_join(void)
     if (s_prov_join.state == PROV_JOIN_PENDING || s_prov_join.state == PROV_JOIN_RETRY_WAIT)
     {
         s_prov_join.state = PROV_JOIN_IDLE;
+        prov_rollback_unproven();
+    }
+}
+
+/* Portal credentials that never joined are not kept: the previous ones come back, else none.
+ * Otherwise a provisioned board would retry them forever without a setup SoftAP. */
+static void prov_rollback_unproven(void)
+{
+    if (!s_prov_join.unproven)
+    {
+        return;
+    }
+    s_prov_join.unproven = false;
+    if (s_prov_prev.provisioned)
+    {
+        (void)provisioning_set_credentials(s_prov_prev.ssid, s_prov_prev.passphrase);
+        s_prov_setup.restored++;
+    }
+    else
+    {
+        (void)provisioning_clear_credentials();
     }
 }
 
@@ -687,25 +712,14 @@ static void prov_join_attempt_failed(uint64_t now_us, uint16_t reason)
     s_prov_join.last_reason = reason;
     s_prov_join.wpa2_fail = (wpa2_client_get_telemetry(&wtel) == WPA2_OK) ? (uint8_t)wtel.last_fail
                                                                           : (uint8_t)WPA2_FAIL_NONE;
-    if (s_prov_join.keep_ap)
+    bool keep_ap = s_prov_join.keep_ap;
+    if (keep_ap)
     {
         (void)wifi_sta_abort_keep_ap();
-        /* Unproven portal credentials must not survive a reboot: the board would retry them
-         * forever without a setup SoftAP (provisioned boots never start it) */
-        if (s_prov_join.unproven)
-        {
-            if (s_prov_setup.active && s_prov_setup_prev.provisioned)
-            {
-                /* Setup mode on a provisioned board: the old network worked, keep it */
-                (void)provisioning_set_credentials(s_prov_setup_prev.ssid, s_prov_setup_prev.passphrase);
-                s_prov_setup.restored++;
-            }
-            else
-            {
-                (void)provisioning_clear_credentials();
-            }
-            s_prov_join.unproven = false;
-        }
+    }
+    prov_rollback_unproven();
+    if (keep_ap || !s_prov_creds.provisioned)
+    {
         s_prov_join.state = PROV_JOIN_FAILED;
         /* Setup mode: the idle time to try again starts now */
         s_prov_setup.idle_since_us = now_us;
@@ -754,7 +768,6 @@ static void prov_setup_end(prov_setup_end_t why)
 {
     s_prov_setup.active = false;
     s_prov_setup.last_end = why;
-    memset(&s_prov_setup_prev, 0, sizeof(s_prov_setup_prev));
 }
 
 provisioning_status_t provisioning_setup_open(uint64_t now_us)
@@ -768,17 +781,16 @@ provisioning_status_t provisioning_setup_open(uint64_t now_us)
         return PROV_OK;
     }
     console_puts("[PROV] Setup mode: station paused, setup SoftAP on\r\n");
+    prov_rollback_unproven();
     s_prov_setup.active = true;
     s_prov_setup.started_us = now_us;
     s_prov_setup.idle_since_us = now_us;
     s_prov_setup.opened++;
     s_prov_setup.last_end = PROV_SETUP_END_NONE;
-    s_prov_setup_prev = s_prov_creds;
     /* No STA retries while the SoftAP is up: their scans would take the radio off its channel.
      * The lease and the cached AP stay for the rejoin afterwards (INIT-REBOOT, fast path). */
     s_prov_join.state = PROV_JOIN_IDLE;
     s_prov_join.keep_ap = false;
-    s_prov_join.unproven = false;
     dhcp_client_stop();
     /* Scan before the SoftAP is up, like the unprovisioned boot: the portal list is ready */
     (void)provisioning_start_scan();
@@ -804,6 +816,7 @@ provisioning_status_t provisioning_setup_close(prov_setup_end_t why)
     }
     /* Back to the saved network; a board without credentials stays off the air (no SoftAP),
      * the next long press opens setup again */
+    prov_rollback_unproven();
     (void)prov_join_begin(false);
     return PROV_OK;
 }
@@ -1401,6 +1414,20 @@ void provisioning_http_handler_scan(const char *query_params, char *response_bod
     prov_str_append(response_body, max_len, "]}\r\n");
 }
 
+/* New credentials are taken from the setup network only: the SoftAP is up, carries the IP stack
+ * (replies cannot reach a LAN client) and the request comes from its subnet */
+static bool prov_request_from_setup_ap(void)
+{
+    if (!wifi_is_ap_active() || wifi_get_ip_tx_if() != WIFI_TX_IF_AP)
+    {
+        return false;
+    }
+    uint32_t peer = http_request_peer_ip();
+    net_config_t ncfg;
+    net_get_config(&ncfg);
+    return peer == 0U || (peer & ncfg.netmask) == (ncfg.ip & ncfg.netmask);
+}
+
 /* POST /api/wifi/configure -> Parses SSID & passphrase, persists to NVS */
 void provisioning_http_handler_configure(const char *query_params, char *response_body, size_t max_len)
 {
@@ -1410,6 +1437,16 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
     char pass[PROVISIONING_MAX_PASS_LEN + 1U];
     memset(ssid, 0, sizeof(ssid));
     memset(pass, 0, sizeof(pass));
+
+    if (!prov_request_from_setup_ap())
+    {
+        http_response_set_status(HTTP_STATUS_403_FORBIDDEN);
+        response_body[0] = '\0';
+        prov_str_append(response_body, max_len,
+            "{\"status\":\"error\",\"provisioned\":false,\"error\":"
+            "\"Only from the setup network (hold the button to open it)\"}\r\n");
+        return;
+    }
 
     bool found_ssid = prov_extract_param(query_params, "ssid", ssid, sizeof(ssid));
     bool found_pass = prov_extract_param(query_params, "password", pass, sizeof(pass));
@@ -1427,6 +1464,11 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
         return;
     }
 
+    /* What to restore if the new ones never join; a second save keeps the last proven ones */
+    if (!s_prov_join.unproven)
+    {
+        s_prov_prev = s_prov_creds;
+    }
     provisioning_status_t status = provisioning_set_credentials(ssid, found_pass ? pass : "");
     if (status == PROV_OK)
     {
@@ -1553,6 +1595,6 @@ void provisioning_mock_reset(void)
     s_prov_join_disc_base = wifi_get_sta_disconnect_count();
     s_prov_scan_requested = false;
     memset(&s_prov_setup, 0, sizeof(s_prov_setup));
-    memset(&s_prov_setup_prev, 0, sizeof(s_prov_setup_prev));
+    memset(&s_prov_prev, 0, sizeof(s_prov_prev));
 }
 #endif

@@ -3232,11 +3232,22 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
         "Content-Length: 52\r\n"
         "\r\n"
         "{\"ssid\":\"SiliconWiFi_AP\",\"password\":\"Secr3tK3y!99\"}";
+    /* Configure is taken from the setup network only */
+    bool ap_was_active = wifi_is_ap_active();
+    if (!ap_was_active)
+    {
+        (void)wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL);
+    }
     int http_cfg_ok = (http_process_request(t_req_cfg, strlen(t_req_cfg), http_resp, sizeof(http_resp), &http_resp_len) == HTTP_OK) &&
                       (strstr(http_resp, "200 OK") != NULL) &&
                       (strstr(http_resp, "\"provisioned\":true") != NULL) &&
                       (provisioning_get_credentials(&got_creds) == PROV_OK) &&
                       (strcmp(got_creds.ssid, "SiliconWiFi_AP") == 0);
+
+    if (!ap_was_active)
+    {
+        (void)wifi_stop_ap();
+    }
 
     /* 6d. GET /api/wifi/status & GET /api/wifi/credentials */
     const char t_req_st[] = "GET /api/wifi/status HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";

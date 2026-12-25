@@ -3227,6 +3227,7 @@ static void test_provisioning_subsystem(void)
         "Content-Length: 48\r\n"
         "\r\n"
         "{\"ssid\":\"JsonHomeWiFi\",\"password\":\"P@ssw0rd999\"}";
+    wifi_start_ap("IronV-AP", NULL, 1U);   /* configure is taken from the setup network only */
     TEST_ASSERT(http_process_request(req_cfg_json, strlen(req_cfg_json), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK, "POST /api/wifi/configure (JSON) succeeds");
     TEST_ASSERT(strstr(resp_buf, "200 OK") != NULL, "Configure returns 200 OK");
     TEST_ASSERT(strstr(resp_buf, "\"provisioned\":true") != NULL, "Configure JSON reports provisioned:true");
@@ -3247,6 +3248,7 @@ static void test_provisioning_subsystem(void)
     TEST_ASSERT(strstr(resp_buf, "JsonHomeWiFi") != NULL, "Credentials endpoint returns active SSID");
 
     /* 8. Reset state */
+    wifi_stop_ap();
     provisioning_clear_credentials();
 }
 
@@ -4285,7 +4287,7 @@ static void test_provisioning_join(void)
     TEST_ASSERT(provisioning_init() == PROV_OK && provisioning_get_join(&join) == PROV_OK &&
                 join.state == PROV_JOIN_PENDING, "Re-init (do-test) keeps the pending join");
 
-    /* 7. Portal save with a wrong passphrase: credentials are forgotten again */
+    /* 7. Portal save with a wrong passphrase: the previous credentials come back */
     const char req_cfg[] =
         "POST /api/wifi/configure HTTP/1.1\r\nHost: 192.168.1.1\r\nContent-Type: application/json\r\n\r\n"
         "{\"ssid\":\"ironhotspot\",\"password\":\"wrongpass99\"}";
@@ -4298,7 +4300,9 @@ static void test_provisioning_join(void)
     provisioning_tick(t4);
     wifi_host_post_sta_disconnect(WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT);
     provisioning_tick(t4 + 1U);
-    TEST_ASSERT(!provisioning_has_credentials(), "Failed portal save forgets the unproven credentials");
+    wifi_credentials_t prev;
+    TEST_ASSERT(provisioning_get_credentials(&prev) == PROV_OK && strcmp(prev.passphrase, "12345test") == 0,
+                "Failed portal save restores the previous credentials");
 
     /* 8. do-test restore: a join that was active before the suite is restarted, test joins dropped */
     provisioning_set_credentials("ironhotspot", "12345test");

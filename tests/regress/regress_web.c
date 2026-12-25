@@ -53,10 +53,92 @@ static void regress_web_origin(void)
                    "pages served for any Host");
 }
 
+#define RW_US_PER_S     1000000ULL
+#define RW_CONFIGURE(body) "POST /api/wifi/configure HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n" body
+
+static bool rw_saved(const char *ssid, const char *pass)
+{
+    wifi_credentials_t c;
+    return provisioning_get_credentials(&c) == PROV_OK && strcmp(c.ssid, ssid) == 0 && strcmp(c.passphrase, pass) == 0;
+}
+
+/* Lets the queued portal join start and be refused by the network */
+static void rw_join_refused(uint64_t t)
+{
+    provisioning_tick(t);
+    provisioning_tick(t + 2U * RW_US_PER_S);
+    wifi_host_post_sta_disconnect(WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT);
+    provisioning_tick(t + 3U * RW_US_PER_S);
+}
+
+static void rw_fresh(void)
+{
+    (void)wifi_stop_ap();
+    wifi_host_set_sta_connected(false);
+    nvs_mock_reset();
+    (void)nvs_init();
+    provisioning_mock_reset();
+    (void)provisioning_init();
+}
+
+static void regress_web_takeover(void)
+{
+    uint64_t t = 5000ULL * RW_US_PER_S;
+    rw_fresh();
+    (void)provisioning_set_credentials("homenet", "homepass1");
+
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid\":\"evil\",\"password\":\"evilpass1\"}"), "403") &&
+                   rw_saved("homenet", "homepass1"), "no SoftAP: configure refused");
+    (void)wifi_start_ap("IronV-AP", NULL, 1U);
+    wifi_host_set_sta_connected(true);
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid\":\"evil\",\"password\":\"evilpass1\"}"), "403") &&
+                   rw_saved("homenet", "homepass1"), "IP stack on the station: configure refused");
+    wifi_host_set_sta_connected(false);
+
+    /* A SoftAP opened from the shell (not setup mode) on a provisioned board; two saves, both fail */
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid\":\"typo1\",\"password\":\"password1\"}"), "200"), "setup network: accepted");
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid\":\"typo2\",\"password\":\"password2\"}"), "200"), "second save accepted");
+    rw_join_refused(t);
+    REGRESS_ASSERT(rw_saved("homenet", "homepass1"), "failed portal join restores the last working credentials");
+
+    /* Setup mode closed while the join is still unproven */
+    (void)wifi_stop_ap();
+    provisioning_on_setup_button(t += 100U * RW_US_PER_S);
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid\":\"typo3\",\"password\":\"password3\"}"), "200"), "setup mode: accepted");
+    provisioning_on_setup_button(t + RW_US_PER_S);
+    REGRESS_ASSERT(rw_saved("homenet", "homepass1"), "closing setup mode restores them too");
+
+    /* A queued portal join that gets cancelled */
+    (void)wifi_start_ap("IronV-AP", NULL, 1U);
+    (void)rw_status(RW_CONFIGURE("{\"ssid\":\"typo4\",\"password\":\"password4\"}"), "200");
+    provisioning_cancel_join();
+    REGRESS_ASSERT(rw_saved("homenet", "homepass1"), "cancelled portal join restores them");
+
+    /* The shell's join keeps the save unproven; its new credentials are never rolled back */
+    (void)rw_status(RW_CONFIGURE("{\"ssid\":\"typo5\",\"password\":\"password5\"}"), "200");
+    (void)provisioning_request_join(true);
+    rw_join_refused(t += 100U * RW_US_PER_S);
+    REGRESS_ASSERT(rw_saved("homenet", "homepass1"), "shell join of an unproven save still restores");
+    (void)rw_status(RW_CONFIGURE("{\"ssid\":\"typo6\",\"password\":\"password6\"}"), "200");
+    (void)provisioning_set_credentials("shellnet", "shellpass1");
+    rw_join_refused(t += 100U * RW_US_PER_S);
+    REGRESS_ASSERT(rw_saved("shellnet", "shellpass1"), "credentials set from the shell stay");
+
+    /* First setup: nothing to go back to */
+    rw_fresh();
+    (void)wifi_start_ap("IronV-AP", NULL, 1U);
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid\":\"first\",\"password\":\"firstpass1\"}"), "200"), "first setup");
+    rw_join_refused(t += 100U * RW_US_PER_S);
+    REGRESS_ASSERT(!provisioning_has_credentials(), "failed first setup stores nothing");
+
+    rw_fresh();
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
     (void)http_server_init();
     (void)provisioning_init();
     regress_web_origin();
+    regress_web_takeover();
 }

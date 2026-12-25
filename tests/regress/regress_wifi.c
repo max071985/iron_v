@@ -9,6 +9,7 @@
 #include "wpa_ie.h"
 #include "shell.h"
 #include "gpio.h"
+#include "provisioning.h"
 #include "wifi_os_adapter.h"
 
 /* ------------------------------------------------------------------------- */
@@ -320,6 +321,31 @@ static void test_gpio_flash_pins(void)
                    "other pins as before");
 }
 
+/* A driver that fails to init or to start the SoftAP is reported, not silently assumed to work */
+static void test_driver_errors(void)
+{
+    wifi_stop_ap();
+    wifi_host_set_driver_errors(0, 0x101);
+    REGRESS_ASSERT(wifi_start_ap(NULL, NULL, 1U) == WIFI_ERR_DRIVER && !wifi_is_ap_active() &&
+                   wifi_get_state() != WIFI_STATE_AP_ACTIVE, "SoftAP start error: no AP state");
+    REGRESS_ASSERT(provisioning_setup_open(1000U) == PROV_ERR_WIFI, "setup mode reports it");
+    prov_setup_info_t setup;
+    provisioning_get_setup(&setup);
+    REGRESS_ASSERT(!setup.active && !wifi_is_ap_active(), "and is not left on");
+
+    wifi_host_set_driver_errors(0x101, 0);
+    REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER, "init error returned");
+    REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER && wifi_start_ap(NULL, NULL, 1U) == WIFI_ERR_DRIVER &&
+                   wifi_scan(NULL, 0U, false, 1U) == WIFI_ERR_DRIVER &&
+                   wifi_start_sta("x", "password") == WIFI_ERR_DRIVER, "and no later call pretends to work");
+    REGRESS_ASSERT(wpa2_client_join("IEEE", "password", 0U, NULL, false) == WPA2_ERR_STATE &&
+                   !wifi_is_ap_active(), "a join fails at once");
+
+    wifi_host_set_driver_errors(0, 0);
+    REGRESS_ASSERT(wifi_init() == WIFI_OK && wifi_start_ap(NULL, NULL, 1U) == WIFI_OK, "works again");
+    wifi_stop_ap();
+}
+
 static void test_world_safe_channels(void)
 {
     bool ap_was_active = wifi_is_ap_active();
@@ -494,6 +520,7 @@ void regress_wifi(void)
     test_ssid_printable();
     test_health_verdict();
     test_gpio_flash_pins();
+    test_driver_errors();
     test_world_safe_channels();
     test_wait_feed_decision();
     test_missing_beacon_ie();

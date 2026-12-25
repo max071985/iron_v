@@ -143,7 +143,8 @@ typedef enum {
     WIFI_ERR_DMA_FAULT = -7,
     WIFI_ERR_TIMEOUT = -8,
     WIFI_ERR_IF_DOWN = -9,      /* TX interface not started / not connected */
-    WIFI_ERR_TX_FAILED = -10    /* Blob rejected the frame (esp_wifi_internal_tx) */
+    WIFI_ERR_TX_FAILED = -10,   /* Blob rejected the frame (esp_wifi_internal_tx) */
+    WIFI_ERR_DRIVER = -11       /* Blob driver init or SoftAP start failed */
 } wifi_status_t;
 
 /* TX interface; values match the blob's wifi_interface_t (WIFI_IF_STA = 0, WIFI_IF_AP = 1) */
@@ -213,6 +214,9 @@ const uint8_t *wifi_host_last_tx(uint16_t *out_len, wifi_tx_if_t *out_ifx);
 /* Host tests: called with every valid frame (NULL to stop); returning false makes wifi_tx_packet fail
  * with WIFI_ERR_TX_FAILED (driver out of TX buffers) */
 typedef bool (*wifi_host_tx_hook_t)(const uint8_t *frame, uint16_t len);
+/* Host tests: esp_err_t the next driver init / SoftAP start returns (0: success). Also forgets an
+ * earlier failed init */
+void wifi_host_set_driver_errors(int32_t init_err, int32_t ap_err);
 void wifi_host_set_tx_hook(wifi_host_tx_hook_t hook);
 /* Host tests: a frame as the blob's RX callback hands it over; false if it was dropped */
 bool wifi_host_rx_push(wifi_tx_if_t rx_if, const void *frame, uint16_t len);

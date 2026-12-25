@@ -111,7 +111,10 @@ void main(void)
     hw_rng_init();
 
     /* Initialize 802.11ax Wi-Fi 6 MAC Driver & Zero-Copy Packet Ring */
-    wifi_init();
+    if (wifi_init() != WIFI_OK)
+    {
+        console_puts("[BOOT] Wi-Fi unavailable: the serial console stays usable\r\n");
+    }
 
     /* Initialize Bare-Metal Zero-Copy IPv4, ARP & ICMP Network Stack */
     net_init();

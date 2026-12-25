@@ -1505,17 +1505,24 @@ wpa2_status_t wpa2_client_join(const char *ssid, const char *passphrase, uint8_t
     wpa2_set_state(WPA2_STATE_CONNECTING);
 
     /* 4. Trigger Station association; the blob calls back wpa2_client_sta_connect() */
+    wifi_status_t wst;
     if (keep_ap)
     {
-        wifi_start_sta_keep_ap(ssid, passphrase, channel);
+        wst = wifi_start_sta_keep_ap(ssid, passphrase, channel);
     }
     else if (bssid != NULL && channel != 0U)
     {
-        wifi_start_sta_bssid(ssid, passphrase, channel, bssid);
+        wst = wifi_start_sta_bssid(ssid, passphrase, channel, bssid);
     }
     else
     {
-        wifi_start_sta_chan(ssid, passphrase, channel);
+        wst = wifi_start_sta_chan(ssid, passphrase, channel);
+    }
+    /* No driver: report it now. Other start errors keep ending in the caller's join timeout */
+    if (wst == WIFI_ERR_DRIVER)
+    {
+        wpa2_set_state(WPA2_STATE_DISCONNECTED);
+        return WPA2_ERR_STATE;
     }
 
     return WPA2_OK;

@@ -704,7 +704,12 @@ void provisioning_boot(void)
     {
         /* Scan before the SoftAP is up: the portal list is ready and no client is disturbed */
         (void)provisioning_start_scan();
-        wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL);
+        if (wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL) != WIFI_OK)
+        {
+#if defined(__riscv)
+            console_puts("[PROV] No setup SoftAP: configure over the serial console (prov set)\r\n");
+#endif
+        }
     }
 #endif
 }
@@ -808,11 +813,6 @@ provisioning_status_t provisioning_setup_open(uint64_t now_us)
     }
     console_puts("[PROV] Setup mode: station paused, setup SoftAP on\r\n");
     prov_rollback_unproven();
-    s_prov_setup.active = true;
-    s_prov_setup.started_us = now_us;
-    s_prov_setup.idle_since_us = now_us;
-    s_prov_setup.opened++;
-    s_prov_setup.last_end = PROV_SETUP_END_NONE;
     /* No STA retries while the SoftAP is up: their scans would take the radio off its channel.
      * The lease and the cached AP stay for the rejoin afterwards (INIT-REBOOT, fast path). */
     s_prov_join.state = PROV_JOIN_IDLE;
@@ -820,7 +820,17 @@ provisioning_status_t provisioning_setup_open(uint64_t now_us)
     dhcp_client_stop();
     /* Scan before the SoftAP is up, like the unprovisioned boot: the portal list is ready */
     (void)provisioning_start_scan();
-    (void)wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL);
+    if (wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL) != WIFI_OK)
+    {
+        console_puts("[PROV] Setup mode not opened: the SoftAP did not start\r\n");
+        (void)prov_join_begin(false);   /* back to the saved network */
+        return PROV_ERR_WIFI;
+    }
+    s_prov_setup.active = true;
+    s_prov_setup.started_us = now_us;
+    s_prov_setup.idle_since_us = now_us;
+    s_prov_setup.opened++;
+    s_prov_setup.last_end = PROV_SETUP_END_NONE;
     (void)net_set_ip(NET_DEFAULT_IP, NET_DEFAULT_NETMASK, NET_DEFAULT_GATEWAY);
     return PROV_OK;
 }

@@ -937,8 +937,11 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
                        (udev.int_clr_reg == USB_DEVICE_INT_CLR_REG);
 
     /* 5. Non-blocking TX readiness check */
+    /* The FIFO drains on its own: compare with the bit just before and just after the call */
+    int free_before = (*USB_DEVICE_EP1_CONF_REG & USB_DEVICE_EP1_CONF_SERIAL_IN_EP_DATA_FREE_M) != 0U;
     int tx_ready = usb_serial_is_tx_ready();
-    int tx_ready_match = (tx_ready == (int)in_ep_free);
+    int free_after = (*USB_DEVICE_EP1_CONF_REG & USB_DEVICE_EP1_CONF_SERIAL_IN_EP_DATA_FREE_M) != 0U;
+    int tx_ready_match = (tx_ready == free_before) || (tx_ready == free_after);
 
     /* 6. Verify non-blocking timeout protection without CPU stall (silencing raw 'X' transmission) */
     int timeout_guard_pass = (udev.tx_timeout_cycles == USB_SERIAL_DEFAULT_TX_TIMEOUT_CYCLES);

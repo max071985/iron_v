@@ -92,6 +92,7 @@
 
 /* Static Sizing & Capacity Limits (Zero Heap Allocation) */
 #define ARP_TABLE_CAPACITY               8U
+#define NET_ARP_REASK_MS                 1000U   /* at most one gateway who-has from IPv4 traffic per period */
 #define ARP_BROADCAST_OCTET              0xFFU   /* who-has goes to ff:ff:ff:ff:ff:ff */
 #define NET_MAX_FRAME_SIZE               1536U
 #define NET_IP_STR_BUF_LEN               16U

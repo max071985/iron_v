@@ -43,6 +43,8 @@ static net_config_t s_net_config = {
 };
 
 static arp_entry_t s_arp_table[ARP_TABLE_CAPACITY];
+static uint32_t s_gateway_asked_ms = 0U;   /* last who-has for the gateway from net_learn_neighbour */
+static bool s_gateway_asked = false;
 static net_telemetry_t s_net_telemetry;
 static bool s_net_initialized = false;
 static bool s_net_trace = false;
@@ -121,6 +123,8 @@ net_status_t net_init(void)
         s_arp_table[i].valid = false;
         s_arp_table[i].updated_ticks = 0U;
     }
+
+    s_gateway_asked = false;
 
     /* Clear telemetry */
     memset(&s_net_telemetry, 0, sizeof(s_net_telemetry));
@@ -681,6 +685,39 @@ static bool net_is_dhcp_client_datagram(const ipv4_header_t *ip, uint8_t ihl, ui
     return NET_NTOHS(udp->dest_port) == DHCP_CLIENT_PORT;
 }
 
+static bool net_same_subnet(uint32_t a, uint32_t b, uint32_t mask)
+{
+    return mask != 0U && (a & mask) == (b & mask);
+}
+
+/*
+ * ARP entries from IPv4 frames. They are not ARP: a frame may add a missing on-link neighbour but
+ * never changes an entry, so one spoofed datagram cannot redirect the gateway or broker. ARP
+ * packets refresh entries (arp_process_packet). A router's frame for an off-link source says
+ * nothing about that address; if we do not know the gateway yet, ask for it.
+ */
+static void net_learn_neighbour(uint32_t sender_ip, const uint8_t *mac, net_if_t rx_if)
+{
+    bool on_link = (s_net_config.ip != 0U && net_same_subnet(sender_ip, s_net_config.ip, s_net_config.netmask)) ||
+                   (rx_if == NET_IF_AP && net_same_subnet(sender_ip, DHCP_DEFAULT_GATEWAY, NET_DEFAULT_NETMASK));
+    uint8_t known[ETH_ADDR_LEN];
+    if (on_link)
+    {
+        if (arp_lookup(sender_ip, known) != NET_OK)
+        {
+            arp_insert(sender_ip, mac);
+        }
+    }
+    else if (s_net_config.gateway != 0U && s_net_config.gateway != s_net_config.ip &&
+             arp_lookup(s_net_config.gateway, known) != NET_OK &&
+             (!s_gateway_asked || (uint32_t)(net_time_ms() - s_gateway_asked_ms) >= NET_ARP_REASK_MS))
+    {
+        s_gateway_asked = true;
+        s_gateway_asked_ms = net_time_ms();
+        (void)net_arp_request(s_net_config.gateway);
+    }
+}
+
 net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
 {
     if (frame == NULL || len < ETH_HDR_LEN)
@@ -766,11 +803,10 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
             return NET_OK;
         }
 
-        /* Dynamically update ARP cache from incoming IPv4 unicast frames */
         uint32_t sender_ip = NET_NTOHL(ip->src_ip);
         if (sender_ip != 0U && sender_ip != 0xFFFFFFFFU && (eth->src_mac[0] & 0x01U) == 0U)
         {
-            arp_insert(sender_ip, eth->src_mac);
+            net_learn_neighbour(sender_ip, eth->src_mac, rx_if);
         }
 
         if (ip->protocol == IPV4_PROTO_ICMP)

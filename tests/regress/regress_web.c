@@ -141,6 +141,48 @@ static void regress_web_takeover(void)
     rw_fresh();
 }
 
+/* IPv4 frames no longer overwrite ARP entries: a reconnect asks for the hop again */
+static void regress_web_mqtt_rearp(void)
+{
+    const uint32_t broker = 0xC0A8010AU;
+    mqtt_config_t saved;
+    mqtt_status_t st;
+    net_config_t net;
+    uint8_t mac[ETH_ADDR_LEN];
+    mqtt_get_config(&saved);
+    (void)net_get_config(&net);
+    (void)net_init();
+    (void)net_set_ip(0xC0A80102U, 0xFFFFFF00U, 0xC0A80101U);
+    mqtt_config_t c = {.enabled = true, .host = broker, .port = 1883U};
+    (void)mqtt_set_config(&c, 0U);
+
+    uint64_t t = 1000000ULL;
+    mqtt_get_status(&st);
+    uint32_t before = st.arp_requests;
+    for (uint32_t i = 0U; i < 20U; i++)
+    {
+        mqtt_tick(t, true);
+        t += MQTT_ARP_RETRY_US;
+        mqtt_get_status(&st);
+        if (st.state == MQTT_ST_BACKOFF) break;
+    }
+    REGRESS_ASSERT(st.state == MQTT_ST_BACKOFF && arp_lookup(broker, mac) != NET_OK, "first attempt: no answer");
+    (void)arp_insert(broker, (const uint8_t *)"\x02\x00\x00\x00\x00\x01");
+    before = st.arp_requests;
+    mqtt_tick(st.next_retry_us, true);
+    mqtt_get_status(&st);
+    REGRESS_ASSERT(st.state == MQTT_ST_TCP && st.arp_requests == before + 1U,
+                   "after a failure the known hop is asked for again");
+
+    c.enabled = false;
+    (void)mqtt_set_config(&c, 0U);
+    mqtt_tick(st.next_retry_us + MQTT_ARP_RETRY_US, false);
+    (void)mqtt_set_config(&saved, 0U);
+    (void)net_init();
+    (void)net_set_ip(net.ip, net.netmask, net.gateway);
+    (void)tcp_init();
+}
+
 #define RW_MQTT(body) "POST /api/v1/mqtt HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n" body
 
 static void regress_web_mqtt(void)
@@ -594,6 +636,7 @@ void regress_web(void)
     regress_web_origin();
     regress_web_takeover();
     regress_web_mqtt();
+    regress_web_mqtt_rearp();
     regress_web_stalled();
     regress_web_body();
     regress_web_credentials();

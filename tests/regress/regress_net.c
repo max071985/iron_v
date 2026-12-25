@@ -4,6 +4,7 @@
 #include "dhcp.h"
 #include "mdns.h"
 #include "net.h"
+#include "speedtest.h"
 #include "tcp.h"
 #include "wifi.h"
 
@@ -502,6 +503,49 @@ static void rn_destination(void)
     wifi_host_set_tx_hook(NULL);
 }
 
+/* The speed-test reflector answered any source address, so a spoofed one aimed it elsewhere */
+static uint32_t rn_reflect(uint32_t src_ip)
+{
+    static uint8_t frame[ETH_HDR_LEN + IPV4_MIN_HDR_LEN + UDP_HDR_LEN + sizeof(speedtest_packet_header_t)];
+    ipv4_header_t *ip = (ipv4_header_t *)(frame + ETH_HDR_LEN);
+    udp_header_t *udp = (udp_header_t *)(frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN);
+    uint8_t *payload = (uint8_t *)udp + UDP_HDR_LEN;
+    speedtest_packet_header_t hdr;
+
+    memset(frame, 0, sizeof(frame));
+    memset(&hdr, 0, sizeof(hdr));
+    ip->ver_ihl = IPV4_VER_IHL_DEFAULT;
+    ip->src_ip = NET_HTONL(src_ip);
+    udp->src_port = NET_HTONS(40000U);
+    hdr.magic = SPEEDTEST_MAGIC_HEADER;
+    hdr.flags = SPEEDTEST_FLAG_ECHO_REQ;
+    memcpy(payload, &hdr, sizeof(hdr));
+
+    s_rn_sent = 0U;
+    (void)speedtest_process_udp_packet(frame, payload, (uint16_t)sizeof(hdr));
+    return s_rn_sent;
+}
+
+static void rn_speedtest_sources(void)
+{
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, NET_IP4_ADDR(192, 168, 1, 1));
+    wifi_host_set_tx_hook(rn_count_hook);
+    REGRESS_ASSERT(rn_reflect(RN_PEER_IP) == 1U, "echo to a host of our subnet");
+
+    const uint32_t refused[] = {
+        NET_IP4_ADDR(8, 8, 8, 8), NET_IP4_ADDR(192, 168, 2, 9),           /* other networks */
+        IPV4_BROADCAST_ADDR, NET_IP4_ADDR(192, 168, 1, 255),              /* broadcasts */
+        MDNS_MULTICAST_IPV4, 0U, NET_IP4_ADDR(192, 168, 1, 0), RN_OUR_IP, /* group, none, network, ourselves */
+    };
+    for (size_t i = 0U; i < sizeof(refused) / sizeof(refused[0]); i++)
+    {
+        REGRESS_ASSERT(rn_reflect(refused[i]) == 0U, "no echo outside the unicast hosts of our subnet");
+    }
+    (void)net_set_ip(0U, 0U, 0U);
+    REGRESS_ASSERT(rn_reflect(RN_PEER_IP) == 0U, "no echo without an address of our own");
+    wifi_host_set_tx_hook(NULL);
+}
+
 /* --------------------------------------------------------------- DHCP ---- */
 /* Server reply with the client's current xid through net_input() */
 static void rn_dhcp_reply(uint8_t type, uint32_t yiaddr, uint32_t mask, uint32_t lease, net_if_t rx_if)
@@ -637,6 +681,7 @@ void regress_net(void)
     net_config_t saved;
     (void)net_get_config(&saved);
     rn_destination();
+    rn_speedtest_sources();
     rn_dhcp_client();
     rn_dhcp_server();
     (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);

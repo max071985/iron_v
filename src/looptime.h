@@ -62,10 +62,11 @@ typedef enum {
     LOOP_IRQOFF_COUNT
 } loop_irqoff_t;
 
+/* Counters are 64-bit: the loop runs often enough to wrap 32 bits within days */
 typedef struct {
     uint32_t max_us;
-    uint32_t calls;
-    uint32_t overruns;
+    uint64_t calls;
+    uint64_t overruns;
     uint64_t total_us;
     uint64_t max_at_us;                  /* when the longest call ended */
 } loop_client_stats_t;
@@ -78,14 +79,14 @@ typedef struct {
 typedef struct {
     loop_client_stats_t clients[LOOP_CLIENT_COUNT];
     loop_irqoff_stats_t irqoff[LOOP_IRQOFF_COUNT];
-    uint32_t hist[LOOP_HIST_BUCKETS];
+    uint64_t hist[LOOP_HIST_BUCKETS];
     uint64_t iterations;
     uint32_t iter_max_us;                /* longest iteration, all clients */
     uint32_t iter_max_no_shell_us;       /* longest iteration minus its shell time (operator commands) */
     uint8_t  iter_max_client;            /* client with the largest share of the longest iteration */
     uint32_t iter_max_client_us;
     uint64_t iter_max_at_us;             /* when the longest iteration ended */
-    uint32_t iter_overruns;
+    uint64_t iter_overruns;
     uint64_t since_us;                   /* start of the measurement window (boot or reset) */
 } loop_stats_t;
 
@@ -105,6 +106,8 @@ void looptime_irqoff_record(loop_irqoff_t kind, uint32_t duration_us);
 const loop_stats_t *looptime_get(void);
 uint32_t looptime_budget_us(loop_client_t client);
 const char *looptime_client_name(loop_client_t client);
+/* Mean call duration (0 without calls), clamped to 32 bits */
+uint32_t looptime_avg_us(const loop_client_stats_t *client);
 /* True at most once per LOOP_REPORT_INTERVAL_US and only after new overruns */
 bool looptime_take_report(uint64_t now_us, loop_report_t *out);
 

@@ -158,38 +158,27 @@ void lp_main(void)
         uint32_t cmd = mb->hp_to_lp_cmd;
         if (cmd != LP_CMD_NONE)
         {
+            uint32_t ack = cmd;
             if (cmd == LP_CMD_SAMPLE_TELEMETRY)
             {
                 mb->periodic_wake_count++;
                 mb->sensor_telemetry_raw = LP_TELEMETRY_HEADER_MASK | (mb->periodic_wake_count & 0xFFFFU);
-                mb->lp_to_hp_ack = cmd;
-                asm volatile("fence rw, rw" ::: "memory");
-                *comm_reg = LP_PMU_LP_TRIGGER_HP_BIT;
-                mb->hp_to_lp_cmd = LP_CMD_NONE;
-            }
-            else if (cmd == LP_CMD_ENTER_SLEEP)
-            {
-                mb->lp_to_hp_ack = cmd;
-                asm volatile("fence rw, rw" ::: "memory");
-                *comm_reg = LP_PMU_LP_TRIGGER_HP_BIT;
-                mb->hp_to_lp_cmd = LP_CMD_NONE;
             }
             else if (cmd == LP_CMD_RESET_STATS)
             {
                 mb->periodic_wake_count = 0U;
                 mb->sensor_telemetry_raw = 0U;
-                mb->lp_to_hp_ack = cmd;
-                asm volatile("fence rw, rw" ::: "memory");
-                *comm_reg = LP_PMU_LP_TRIGGER_HP_BIT;
-                mb->hp_to_lp_cmd = LP_CMD_NONE;
             }
-            else
+            else if (cmd != LP_CMD_ENTER_SLEEP)
             {
-                mb->lp_to_hp_ack = LP_ACK_ERROR_FLAG | cmd;
-                asm volatile("fence rw, rw" ::: "memory");
-                *comm_reg = LP_PMU_LP_TRIGGER_HP_BIT;
-                mb->hp_to_lp_cmd = LP_CMD_NONE;
+                ack = LP_ACK_ERROR_FLAG | cmd;
             }
+            /* Free the command slot before the HP core learns of the completion: its next command
+             * may be written as soon as it sees the acknowledgement */
+            mb->hp_to_lp_cmd = LP_CMD_NONE;
+            mb->lp_to_hp_ack = ack;
+            asm volatile("fence rw, rw" ::: "memory");
+            *comm_reg = LP_PMU_LP_TRIGGER_HP_BIT;
         }
 
         for (volatile uint32_t i = 0; i < LP_TICK_DELAY_CYCLES; i++)

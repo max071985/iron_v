@@ -161,6 +161,11 @@ uint32_t looptime_budget_us(loop_client_t client)
     }
 }
 
+uint32_t looptime_avg_us(const loop_client_stats_t *client)
+{
+    return (client->calls != 0U) ? clamp_us(client->total_us / client->calls) : 0U;
+}
+
 const char *looptime_client_name(loop_client_t client)
 {
     switch (client)
@@ -198,7 +203,7 @@ bool looptime_take_report(uint64_t now_us, loop_report_t *out)
 }
 
 #if defined(__riscv)
-#define LOOP_LINE_LEN 112U
+#define LOOP_LINE_LEN 192U     /* the histogram line with 64-bit counts */
 
 void looptime_print(void)
 {
@@ -206,17 +211,17 @@ void looptime_print(void)
     const loop_stats_t *s = &s_loop;
 
     console_puts("\r\n=== MAIN LOOP LATENCY (REV-16) ===\r\n");
-    snprintf(line, sizeof(line), "Iterations: %u  Max: %u us (%s %u us)  Max without shell: %u us\r\n",
-             (unsigned)s->iterations, (unsigned)s->iter_max_us,
+    snprintf(line, sizeof(line), "Iterations: %llu  Max: %u us (%s %u us)  Max without shell: %u us\r\n",
+             (unsigned long long)s->iterations, (unsigned)s->iter_max_us,
              looptime_client_name((loop_client_t)s->iter_max_client), (unsigned)s->iter_max_client_us,
              (unsigned)s->iter_max_no_shell_us);
     console_puts(line);
-    snprintf(line, sizeof(line), "Iterations over %u us: %u\r\n",
-             (unsigned)LOOP_ITER_BUDGET_US, (unsigned)s->iter_overruns);
+    snprintf(line, sizeof(line), "Iterations over %u us: %llu\r\n",
+             (unsigned)LOOP_ITER_BUDGET_US, (unsigned long long)s->iter_overruns);
     console_puts(line);
-    snprintf(line, sizeof(line), "Histogram: <0.1ms %u  <1ms %u  <10ms %u  <100ms %u  <1s %u  >=1s %u\r\n",
-             (unsigned)s->hist[0], (unsigned)s->hist[1], (unsigned)s->hist[2],
-             (unsigned)s->hist[3], (unsigned)s->hist[4], (unsigned)s->hist[5]);
+    snprintf(line, sizeof(line), "Histogram: <0.1ms %llu  <1ms %llu  <10ms %llu  <100ms %llu  <1s %llu  >=1s %llu\r\n",
+             (unsigned long long)s->hist[0], (unsigned long long)s->hist[1], (unsigned long long)s->hist[2],
+             (unsigned long long)s->hist[3], (unsigned long long)s->hist[4], (unsigned long long)s->hist[5]);
     console_puts(line);
     snprintf(line, sizeof(line), "Window: %u s\r\n", (unsigned)((systimer_get_us() - s->since_us) / US_PER_SECOND));
     console_puts(line);
@@ -224,10 +229,9 @@ void looptime_print(void)
     for (uint32_t i = 0U; i < (uint32_t)LOOP_CLIENT_COUNT; i++)
     {
         const loop_client_stats_t *c = &s->clients[i];
-        uint32_t avg = (c->calls != 0U) ? (uint32_t)(c->total_us / c->calls) : 0U;
-        snprintf(line, sizeof(line), "%-10s %10u %9u %8u %9u %9u\r\n",
+        snprintf(line, sizeof(line), "%-10s %10u %9u %8u %9llu %9u\r\n",
                  looptime_client_name((loop_client_t)i), (unsigned)looptime_budget_us((loop_client_t)i),
-                 (unsigned)c->max_us, (unsigned)avg, (unsigned)c->overruns,
+                 (unsigned)c->max_us, (unsigned)looptime_avg_us(c), (unsigned long long)c->overruns,
                  (unsigned)(c->max_at_us / US_PER_SECOND));
         console_puts(line);
     }

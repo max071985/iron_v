@@ -9,7 +9,13 @@ against src/regs/ instead of writing there directly.
 """
 import xml.etree.ElementTree as ET
 import os
+import re
 import sys
+
+def one_line(element):
+    """A description's text on one line, for a // comment (the SVD breaks long ones)."""
+    text = element.text if element is not None else None
+    return re.sub(r'\s*\n\s*', ' ', text.strip()) if text else ""
 
 def generate_headers(svd_path, output_dir):
     tree = ET.parse(svd_path)
@@ -49,7 +55,7 @@ def generate_headers(svd_path, output_dir):
                 reg_name = reg_name.replace('[%s]', '').replace('%s', '')
                 offset = register.find('addressOffset').text
                 reg_description = register.find('description')
-                reg_desc_text = reg_description.text if reg_description is not None else ""
+                reg_desc_text = one_line(reg_description)
                 
                 f.write(f"// {reg_desc_text}\n")
                 f.write(f"#define {name}_{reg_name}_REG ((volatile uint32_t *)({name}_BASE + {offset}))\n")

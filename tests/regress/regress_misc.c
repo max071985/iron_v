@@ -3,6 +3,7 @@
 #include "string.h"
 #include "shell.h"
 #include "nvs.h"
+#include "looptime.h"
 
 #define MISC_STRNCPY_GUARD      0xA5U    /* bytes around the destination; must never change */
 #define MISC_STRNCPY_FILL       0xEEU    /* destination bytes before the call; only [0, n) may change */
@@ -105,9 +106,59 @@ static void regress_nvs_set_value_types(void)
     REGRESS_ASSERT(nvs_snapshot_restore(&snap, &rewritten) == NVS_OK, "nvs snapshot restored after the nvs set test");
 }
 
+/* Call counters were 32-bit: after 2^32 calls the average divided by the wrapped count */
+static void regress_looptime_counters(void)
+{
+    looptime_reset(0U);
+    loop_stats_t *s = (loop_stats_t *)looptime_get();     /* preset a long-running window */
+    loop_client_stats_t *c = &s->clients[LOOP_CLIENT_TCP];
+    c->calls = UINT32_MAX;
+    c->total_us = 10ULL * UINT32_MAX;
+    s->hist[0] = UINT32_MAX;
+
+    looptime_iter_begin(100U);
+    looptime_mark(LOOP_CLIENT_TCP, 110U);
+    looptime_iter_end(110U);
+
+    REGRESS_ASSERT(c->calls == (uint64_t)UINT32_MAX + 1U, "call counter passes 32 bits");
+    REGRESS_ASSERT(s->hist[0] == (uint64_t)UINT32_MAX + 1U, "histogram counter passes 32 bits");
+    REGRESS_ASSERT(looptime_avg_us(c) == 10U, "average over more than 2^32 calls");
+    c->calls = 1U;
+    c->total_us = UINT64_MAX;
+    REGRESS_ASSERT(looptime_avg_us(c) == UINT32_MAX, "average is clamped, not truncated");
+    c->calls = 0U;
+    REGRESS_ASSERT(looptime_avg_us(c) == 0U, "no calls, no average");
+    looptime_reset(0U);
+}
+
+/* A ninth digit silently pushed the first one out: poke 0x123456780 wrote to 0x23456780 */
+static void regress_htoi_overflow(void)
+{
+    static const struct { const char *in; bool ok; uint32_t value; } cases[] = {
+        { "FFFFFFFF", true, 0xFFFFFFFFU },
+        { "0x000000001", true, 1U },                 /* leading zeros do not count */
+        { "00000000FFFFFFFF", true, 0xFFFFFFFFU },
+        { "100000000", false, 0U },
+        { "0x123456780", false, 0U },
+        { "0x0FFFFFFFFF", false, 0U },
+    };
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        char text[24];
+        strcpy(text, cases[i].in);
+        char *p = text;
+        uint32_t value = 0x5A5A5A5AU;
+        bool ok = s_htoi(&p, &value) != 0;
+        REGRESS_ASSERT(ok == cases[i].ok && value == cases[i].value, cases[i].in);
+        REGRESS_ASSERT(p == (cases[i].ok ? text + strlen(text) : text), "position moves only on success");
+    }
+}
+
 void regress_misc(void)
 {
     printf("  [TEST] regressions: misc...\n");
     regress_strncpy_exact_length();
     regress_nvs_set_value_types();
+    regress_looptime_counters();
+    regress_htoi_overflow();
 }

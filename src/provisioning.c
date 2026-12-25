@@ -48,8 +48,10 @@ static bool                    s_prov_scan_requested = false; /* portal rescan, 
 static uint64_t                s_prov_scan_allowed_us = 0U;   /* earliest time of the next portal rescan */
 static prov_setup_info_t       s_prov_setup;                 /* button setup mode (REV-15) */
 static wifi_credentials_t      s_prov_prev;                  /* proven credentials before a portal save */
+static bool                    s_prov_replaced_joined = false; /* saved during a hand-over */
 
 static void prov_rollback_unproven(void);
+static void prov_setup_start(uint64_t now_us);
 
 static inline uint64_t prov_now_us(void)
 {
@@ -748,7 +750,19 @@ static void prov_join_succeeded(void)
         wifi_link_on_connected(bssid, wifi_sta_get_channel());
     }
     s_prov_join.unproven = false;
+    s_prov_replaced_joined = false;
     s_prov_join.retry_delay_us = WIFI_LINK_RETRY_MIN_US;
+}
+
+/* A link that worked was lost: rejoin after the backoff, cached AP first (REV-12) */
+static void prov_join_link_lost(uint64_t now_us)
+{
+    s_prov_join.last_reason = wifi_get_sta_last_disconnect_reason();
+    s_prov_join_disc_base = wifi_get_sta_disconnect_count();
+    s_prov_join.wpa2_fail = (uint8_t)WPA2_FAIL_NONE;
+    s_prov_join.link_losses++;
+    prov_join_schedule_retry(now_us);
+    s_prov_join.retry_delay_us = wifi_link_next_backoff_us(s_prov_join.retry_delay_us);
 }
 
 /* Ends a failed attempt: a portal join gives up (SoftAP stays), a STA-only join retries with backoff */
@@ -767,6 +781,13 @@ static void prov_join_attempt_failed(uint64_t now_us, uint16_t reason)
     if (keep_ap || !s_prov_creds.provisioned)
     {
         s_prov_join.state = PROV_JOIN_FAILED;
+        /* The SoftAP must not stay for ever while working credentials go unused: from here on it
+         * closes like setup mode, which rejoins them */
+        if (s_prov_replaced_joined && !s_prov_setup.active)
+        {
+            prov_setup_start(now_us);
+        }
+        s_prov_replaced_joined = false;
         /* Setup mode: the idle time to try again starts now */
         s_prov_setup.idle_since_us = now_us;
         return;
@@ -818,6 +839,15 @@ static void prov_setup_end(prov_setup_end_t why)
     s_prov_setup.last_end = why;
 }
 
+/* Arms the timeouts that close the SoftAP and rejoin the saved network */
+static void prov_setup_start(uint64_t now_us)
+{
+    s_prov_setup.active = true;
+    s_prov_setup.started_us = now_us;
+    s_prov_setup.idle_since_us = now_us;
+    s_prov_setup.last_end = PROV_SETUP_END_NONE;
+}
+
 provisioning_status_t provisioning_setup_open(uint64_t now_us)
 {
     if (!s_prov_initialized)
@@ -843,11 +873,8 @@ provisioning_status_t provisioning_setup_open(uint64_t now_us)
         (void)prov_join_begin(false);   /* back to the saved network */
         return PROV_ERR_WIFI;
     }
-    s_prov_setup.active = true;
-    s_prov_setup.started_us = now_us;
-    s_prov_setup.idle_since_us = now_us;
+    prov_setup_start(now_us);
     s_prov_setup.opened++;
-    s_prov_setup.last_end = PROV_SETUP_END_NONE;
     (void)net_set_ip(NET_DEFAULT_IP, NET_DEFAULT_NETMASK, NET_DEFAULT_GATEWAY);
     return PROV_OK;
 }
@@ -1042,33 +1069,37 @@ void provisioning_tick(uint64_t now_us)
         case PROV_JOIN_HANDOVER:
             if (disconnected)
             {
-                prov_join_attempt_failed(now_us, wifi_get_sta_last_disconnect_reason());
+                /* The credentials are proven, so this is no failed join: stop the blob's own attempts
+                 * (they take the radio off the SoftAP's channel) and leave the portal its time */
+                s_prov_join_disc_base = wifi_get_sta_disconnect_count();
+                (void)wifi_sta_abort_keep_ap();
             }
-            else if (now_us >= s_prov_join.next_event_us)
+            if (now_us >= s_prov_join.next_event_us)
             {
-                if (wifi_sta_take_over() == WIFI_OK)
+                s_prov_join.keep_ap = false;
+                if (wifi_is_sta_connected() && wifi_sta_take_over() == WIFI_OK)
                 {
                     s_prov_join.state = PROV_JOIN_ONLINE;
-                    s_prov_join.keep_ap = false;
+                    break;
                 }
-                else
+                /* The SoftAP goes all the same, and the saved network is retried as after a boot */
+                if (wifi_is_ap_active())
                 {
-                    s_prov_join.keep_ap = false;
-                    prov_join_attempt_failed(now_us, wifi_get_sta_last_disconnect_reason());
+                    (void)wifi_stop_ap();
+                    (void)net_set_ip(0U, 0U, 0U);
                 }
+                if (s_prov_setup.active)
+                {
+                    prov_setup_end(PROV_SETUP_END_JOINED);
+                }
+                prov_join_link_lost(now_us);
             }
             break;
         case PROV_JOIN_ONLINE:
             if (disconnected)
             {
-                /* Link lost: rejoin after the shortest backoff, cached AP first (REV-12).
-                 * Never a reboot and never the SoftAP (review 7.1) */
-                s_prov_join.last_reason = wifi_get_sta_last_disconnect_reason();
-                s_prov_join_disc_base = wifi_get_sta_disconnect_count();
-                s_prov_join.wpa2_fail = (uint8_t)WPA2_FAIL_NONE;
-                s_prov_join.link_losses++;
-                prov_join_schedule_retry(now_us);
-                s_prov_join.retry_delay_us = wifi_link_next_backoff_us(s_prov_join.retry_delay_us);
+                /* Never a reboot and never the SoftAP (review 7.1) */
+                prov_join_link_lost(now_us);
             }
             break;
         case PROV_JOIN_RETRY_WAIT:
@@ -1544,6 +1575,10 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
     {
         s_prov_prev = s_prov_creds;
     }
+    if (s_prov_join.state == PROV_JOIN_HANDOVER)
+    {
+        s_prov_replaced_joined = true;   /* these replace credentials that just worked */
+    }
     provisioning_status_t status = provisioning_set_credentials(ssid, (found_pass == PROV_PARAM_OK) ? pass : "");
     if (status == PROV_OK)
     {
@@ -1676,5 +1711,6 @@ void provisioning_mock_reset(void)
     s_prov_scan_allowed_us = 0U;
     memset(&s_prov_setup, 0, sizeof(s_prov_setup));
     memset(&s_prov_prev, 0, sizeof(s_prov_prev));
+    s_prov_replaced_joined = false;
 }
 #endif

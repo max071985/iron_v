@@ -141,6 +141,86 @@ static void regress_web_takeover(void)
     rw_fresh();
 }
 
+/* A portal join that reaches the hand-over */
+static void rw_join_accepted(uint64_t t)
+{
+    provisioning_tick(t);
+    provisioning_tick(t + 2U * RW_US_PER_S);
+    wifi_host_set_sta_connected(true);
+    provisioning_tick(t + 3U * RW_US_PER_S);
+}
+
+static void rw_link_drop(uint64_t t)
+{
+    wifi_host_set_sta_connected(false);
+    wifi_host_post_sta_disconnect(WIFI_REASON_BEACON_TIMEOUT);
+    provisioning_tick(t);
+}
+
+static void rw_first_setup(uint64_t t)
+{
+    rw_fresh();
+    (void)wifi_start_ap("IronV-AP", NULL, 1U);
+    (void)rw_status(RW_CONFIGURE("{\"ssid\":\"home\",\"password\":\"password1\"}"), "200");
+    rw_join_accepted(t);
+}
+
+/* Credentials that joined once are retried, whatever happens to the hand-over */
+static void regress_web_handover(void)
+{
+    uint64_t t = 7000ULL * RW_US_PER_S;
+    const uint64_t handover = 3U * RW_US_PER_S + PROV_HANDOVER_DELAY_US;
+    prov_join_info_t j;
+    prov_setup_info_t su;
+
+    rw_first_setup(t);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_HANDOVER, "scenario reached: hand-over");
+    rw_link_drop(t + 5U * RW_US_PER_S);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_HANDOVER && wifi_is_ap_active(), "the portal keeps its time");
+    provisioning_tick(t + handover);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_RETRY_WAIT && !wifi_is_ap_active() && rw_saved("home", "password1"),
+                   "link lost in the hand-over: SoftAP off, the saved network is retried");
+    t = j.next_event_us;
+    rw_join_accepted(t);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_ONLINE, "and joined");
+
+    /* The take-over itself fails: the link went without an event */
+    rw_first_setup(t += 100U * RW_US_PER_S);
+    wifi_host_set_sta_connected(false);
+    provisioning_tick(t + handover);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_RETRY_WAIT && !wifi_is_ap_active(), "failed take-over: retried, no SoftAP");
+
+    /* In setup mode: it ends with the SoftAP */
+    rw_fresh();
+    (void)provisioning_set_credentials("homenet", "homepass1");
+    provisioning_on_setup_button(t += 100U * RW_US_PER_S);
+    (void)rw_status(RW_CONFIGURE("{\"ssid\":\"home\",\"password\":\"password1\"}"), "200");
+    rw_join_accepted(t);
+    rw_link_drop(t + 5U * RW_US_PER_S);
+    provisioning_tick(t + handover);
+    (void)provisioning_get_join(&j);
+    (void)provisioning_get_setup(&su);
+    REGRESS_ASSERT(j.state == PROV_JOIN_RETRY_WAIT && !su.active && !wifi_is_ap_active(), "setup mode ends");
+
+    /* A second, wrong save during the hand-over of the first setup */
+    rw_first_setup(t += 100U * RW_US_PER_S);
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid\":\"typo\",\"password\":\"password2\"}"), "200"), "accepted");
+    rw_join_refused(t += 5U * RW_US_PER_S);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_FAILED && wifi_is_ap_active() && rw_saved("home", "password1"),
+                   "portal stays for a correction, the proven credentials are back");
+    provisioning_tick(t + PROV_SETUP_MAX_US);
+    (void)provisioning_get_join(&j);
+    REGRESS_ASSERT(j.state == PROV_JOIN_PENDING && !wifi_is_ap_active(), "but not for ever");
+
+    rw_fresh();
+}
+
 static uint32_t rw_scans(void)
 {
     provisioning_telemetry_t tl;
@@ -669,6 +749,7 @@ void regress_web(void)
     regress_web_origin();
     regress_web_takeover();
     regress_web_rescan();
+    regress_web_handover();
     regress_web_mqtt();
     regress_web_mqtt_rearp();
     regress_web_stalled();

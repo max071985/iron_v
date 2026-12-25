@@ -2,6 +2,7 @@
 #include "regress.h"
 #include <string.h>
 #include "nvs.h"
+#include "ota.h"
 
 #define SECTORS         2U
 #define HDR_BYTES       20U
@@ -287,6 +288,35 @@ static void regress_nvs_io_errors(void)
     REGRESS_ASSERT(nvs_init() == NVS_OK && is_old_state(), "reading again recovers");
 }
 
+static void regress_ota_write_errors(void)
+{
+    for (uint32_t i = 0U; i < 2U; i++)
+    {
+        ota_mock_reset();
+        ota_mock_fail(false, i == 0U, i == 1U);
+        REGRESS_ASSERT(ota_switch_slot(OTA_SLOT_1) == OTA_ERR_FLASH_IO, "failed switch is reported");
+        REGRESS_ASSERT(ota_get_active_slot() == OTA_SLOT_0 && ota_get_slot_state(OTA_SLOT_0) == OTA_STATE_VALID,
+                       "RAM state unchanged after a failed write");
+        ota_mock_fail(false, false, false);
+        (void)ota_init();
+        REGRESS_ASSERT(ota_get_active_slot() == OTA_SLOT_0, "flash agrees after a reload");
+
+        REGRESS_ASSERT(ota_switch_slot(OTA_SLOT_1) == OTA_OK, "switch");
+        ota_mock_fail(false, i == 0U, i == 1U);
+        REGRESS_ASSERT(ota_mark_valid() == OTA_ERR_FLASH_IO && ota_get_slot_state(OTA_SLOT_1) == OTA_STATE_TESTING,
+                       "failed mark-valid");
+        REGRESS_ASSERT(ota_rollback() == OTA_ERR_FLASH_IO && ota_get_active_slot() == OTA_SLOT_1, "failed rollback");
+    }
+
+    ota_mock_reset();
+    (void)ota_switch_slot(OTA_SLOT_1);
+    ota_mock_fail(true, false, false);
+    REGRESS_ASSERT(ota_init() == OTA_ERR_FLASH_IO, "read failure reported");
+    ota_mock_fail(false, false, false);
+    (void)ota_init();
+    REGRESS_ASSERT(ota_get_active_slot() == OTA_SLOT_1, "an unreadable record is not replaced by a factory one");
+}
+
 void regress_storage(void)
 {
     printf("  [TEST] regressions: storage...\n");
@@ -295,7 +325,9 @@ void regress_storage(void)
     regress_nvs_power_cuts();
     regress_nvs_damaged_copy();
     regress_nvs_io_errors();
+    regress_ota_write_errors();
 
     /* The suite shares the mocks: leave them blank */
     nvs_mock_reset();
+    ota_mock_reset();
 }

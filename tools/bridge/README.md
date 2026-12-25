@@ -53,6 +53,9 @@ HA app or browser on the LAN; Funnel connects to HA through localhost.
 
 ## 2. Broker users, HA secrets, start
 
+`setup.sh` uses podman, or docker when podman is not installed (`RUNTIME=docker ./setup.sh` picks one). With
+docker, type `docker` where the commands below say `podman`.
+
 ```sh
 ./setup.sh                      # local/mqtt.env, mosquitto/passwd, homeassistant/secrets.yaml
 podman compose up -d

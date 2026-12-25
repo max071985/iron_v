@@ -10,7 +10,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-RUNTIME="${RUNTIME:-podman}"
+# podman if installed, else docker; RUNTIME overrides
+if [ -z "${RUNTIME:-}" ]; then
+    RUNTIME=podman
+    if ! command -v podman >/dev/null && command -v docker >/dev/null; then RUNTIME=docker; fi
+fi
 HA_URL="${HA_URL:-http://127.0.0.1:8123}"
 BROKER_PORT=1883
 HA_PORT=8123

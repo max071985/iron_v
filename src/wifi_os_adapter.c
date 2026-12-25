@@ -111,13 +111,13 @@ void *wifi_osi_malloc(size_t size)
     {
         if (curr->magic != WIFI_BLOCK_MAGIC)
         {
+            uint32_t magic = curr->magic;
+            interrupt_global_restore(prev_mstatus);
             console_puts("[wifi_malloc] CORRUPT: curr=0x");
             put_hex((uint32_t)(uintptr_t)curr);
             console_puts(" magic=0x");
-
-            put_hex(curr->magic);
+            put_hex(magic);
             console_puts("\r\n");
-            interrupt_global_restore(prev_mstatus);
             return NULL; /* Memory corruption detected */
         }
 
@@ -147,15 +147,16 @@ void *wifi_osi_malloc(size_t size)
 
     if (best == NULL)
     {
+        uint32_t used = (uint32_t)s_allocated_bytes;
+        s_alloc_failures++;
+        interrupt_global_restore(prev_mstatus);
         console_puts("[wifi_malloc] OOM: need=");
         put_dec((uint32_t)size);
         console_puts(" used=");
-        put_dec((uint32_t)s_allocated_bytes);
+        put_dec(used);
         console_puts(" / ");
         put_dec(WIFI_HEAP_SIZE);
         console_puts("\r\n");
-        s_alloc_failures++;
-        interrupt_global_restore(prev_mstatus);
         return NULL; /* Out of memory in Wi-Fi arena */
     }
 
@@ -2125,8 +2126,9 @@ void wifi_os_adapter_register_wpa_stubs(void)
 #else
 
 /* Host Test Emulation Stubs */
-uint32_t interrupt_global_save_and_disable(void) { return 0; }
-void interrupt_global_restore(uint32_t prev_mstatus) { (void)prev_mstatus; }
+uint32_t g_host_irqs_off = 0U;
+uint32_t interrupt_global_save_and_disable(void) { uint32_t prev = g_host_irqs_off; g_host_irqs_off = 1U; return prev; }
+void interrupt_global_restore(uint32_t prev_mstatus) { g_host_irqs_off = prev_mstatus; }
 void (*g_host_console_hook)(const char *s) = NULL;   /* tests read what the console would show */
 void console_puts(const char *s) { if (g_host_console_hook != NULL) g_host_console_hook(s); }
 void put_hex(uint32_t val) { (void)val; }

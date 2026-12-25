@@ -9,6 +9,7 @@
 #include "wpa_ie.h"
 #include "shell.h"
 #include "gpio.h"
+#include "console.h"
 #include "power.h"
 #include "provisioning.h"
 #include "wifi_os_adapter.h"
@@ -583,6 +584,35 @@ static void test_health_verdict(void)
     wifi_os_adapter_init();
 }
 
+/* The console waits for the UART: nothing is printed with interrupts off */
+extern uint32_t g_host_irqs_off;     /* src/wifi_os_adapter.c */
+static uint32_t s_prints;
+static uint32_t s_prints_irqs_off;
+
+static void count_prints(const char *s)
+{
+    (void)s;
+    s_prints++;
+    s_prints_irqs_off += g_host_irqs_off;
+}
+
+static void test_oom_message_with_interrupts_on(void)
+{
+    s_prints = 0U;
+    s_prints_irqs_off = 0U;
+    g_host_console_hook = count_prints;
+    REGRESS_ASSERT(wifi_osi_malloc(1024U * 1024U) == NULL, "more than the Wi-Fi heap");
+    REGRESS_ASSERT(s_prints > 0U && s_prints_irqs_off == 0U && g_host_irqs_off == 0U, "message printed outside");
+
+    uint8_t *a = (uint8_t *)wifi_osi_malloc(16U);
+    memset(a, 0, 64U);      /* runs over the next block header */
+    s_prints = 0U;
+    REGRESS_ASSERT(wifi_osi_malloc(16U) == NULL && s_prints > 0U && s_prints_irqs_off == 0U && g_host_irqs_off == 0U,
+                   "the same for a damaged heap");
+    g_host_console_hook = NULL;
+    wifi_os_adapter_init();
+}
+
 /* The SPI flash pins and pins that do not exist are refused; USB pins 12/13 are left to the user */
 static void test_gpio_flash_pins(void)
 {
@@ -838,6 +868,7 @@ void regress_wifi(void)
     test_full_length_credentials();
     test_ssid_printable();
     test_health_verdict();
+    test_oom_message_with_interrupts_on();
     test_gpio_flash_pins();
     test_driver_errors();
     test_init_failure_resets();

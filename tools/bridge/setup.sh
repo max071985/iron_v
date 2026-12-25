@@ -103,9 +103,11 @@ cmd_init() {
     fi
 
     if [ ! -f "$SECRETS" ]; then
+        # Before the file exists: one left with the placeholders is never filled in later
+        local addr url
+        addr="$(local_ip)" && [ -n "$addr" ] || die "no LAN address; connect this PC and run ./setup.sh again"
         (umask 077; cp homeassistant/secrets.example.yaml "$SECRETS")
-        local url
-        url="http://$(local_ip):$HA_PORT"
+        url="http://$addr:$HA_PORT"
         set_secret internal_url "$url"
         set_secret external_url "$url"   # replaced by ./setup.sh funnel
         echo "created $SECRETS (internal_url $url)"

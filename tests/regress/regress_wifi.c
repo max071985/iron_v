@@ -7,6 +7,8 @@
 #include "wpa2_client.h"
 #include "wpa_driver.h"
 #include "wpa_ie.h"
+#include "shell.h"
+#include "wifi_os_adapter.h"
 
 /* ------------------------------------------------------------------------- */
 /* A WPA2 access point for the supplicant                                     */
@@ -277,6 +279,32 @@ static void test_ssid_printable(void)
     REGRESS_ASSERT(strcmp(out, "0123456789abcdefghijklmnopqrstuv") == 0, "at most 32 bytes");
 }
 
+/* `health` reports what happened instead of a fixed "100 % healthy" */
+static void test_health_verdict(void)
+{
+    system_health_telemetry_t h;
+    memset(&h, 0, sizeof(h));
+    h.reset_cause = RESET_CAUSE_CHIP_POWER_ON;
+    REGRESS_ASSERT(shell_health_problems(&h) == 0U, "clean boot passes");
+    h.reset_cause = RESET_CAUSE_MWDT0_CORE;
+    REGRESS_ASSERT(shell_health_problems(&h) == SHELL_HEALTH_WDT_RESET, "watchdog reset fails");
+    h.reset_cause = RESET_CAUSE_SW_CPU;
+    h.dpc_queue_drops = 1U;
+    h.wifi_timers_refused = 1U;
+    REGRESS_ASSERT(shell_health_problems(&h) == (SHELL_HEALTH_DPC_DROPS | SHELL_HEALTH_TIMERS_REFUSED),
+                   "drops and refused timers fail");
+
+    uint32_t before = 0U;
+    uint32_t after = 0U;
+    wifi_os_adapter_get_fault_stats(&before, NULL, NULL);
+    REGRESS_ASSERT(wifi_osi_malloc(1024U * 1024U) == NULL, "more than the Wi-Fi heap");
+    wifi_os_adapter_get_fault_stats(&after, NULL, NULL);
+    shell_get_health_telemetry(&h);
+    REGRESS_ASSERT(after == before + 1U && (shell_health_problems(&h) & SHELL_HEALTH_HEAP_FAILURES) != 0U,
+                   "a failed Wi-Fi allocation is counted and fails the verdict");
+    wifi_os_adapter_init();
+}
+
 static void test_world_safe_channels(void)
 {
     bool ap_was_active = wifi_is_ap_active();
@@ -449,6 +477,7 @@ void regress_wifi(void)
     test_ptk_rekey_install_failure();
     test_full_length_credentials();
     test_ssid_printable();
+    test_health_verdict();
     test_world_safe_channels();
     test_wait_feed_decision();
     test_missing_beacon_ie();

@@ -129,6 +129,49 @@ void shell_get_health_telemetry(system_health_telemetry_t *out_telem)
     wifi_get_telemetry(&wtel);
     out_telem->wifi_packets_rx = wtel.rx_packets;
     out_telem->wifi_packets_tx = wtel.tx_packets;
+
+    out_telem->reset_cause = (uint32_t)wdt_get_reset_cause();
+    size_t heap_used = 0U;
+    size_t heap_peak = 0U;
+    wifi_os_adapter_get_heap_stats(&heap_used, NULL, &heap_peak);
+    out_telem->wifi_heap_used = (uint32_t)heap_used;
+    out_telem->wifi_heap_peak = (uint32_t)heap_peak;
+    wifi_os_adapter_get_fault_stats(&out_telem->wifi_alloc_failures, &out_telem->wifi_timers_peak,
+                                    &out_telem->wifi_timers_refused);
+}
+
+uint32_t shell_health_problems(const system_health_telemetry_t *h)
+{
+    uint32_t problems = 0U;
+    switch ((soc_reset_cause_t)h->reset_cause)
+    {
+        case RESET_CAUSE_MWDT0_CORE:
+        case RESET_CAUSE_MWDT1_CORE:
+        case RESET_CAUSE_RWDT_CORE:
+        case RESET_CAUSE_MWDT0_CPU:
+        case RESET_CAUSE_RWDT_CPU:
+        case RESET_CAUSE_RWDT_SYSTEM:
+        case RESET_CAUSE_MWDT1_CPU:
+        case RESET_CAUSE_SUPER_WATCHDOG:
+        case RESET_CAUSE_BROWNOUT:
+            problems |= SHELL_HEALTH_WDT_RESET;
+            break;
+        default:
+            break;
+    }
+    if (h->dpc_queue_drops != 0U)
+    {
+        problems |= SHELL_HEALTH_DPC_DROPS;
+    }
+    if (h->wifi_alloc_failures != 0U)
+    {
+        problems |= SHELL_HEALTH_HEAP_FAILURES;
+    }
+    if (h->wifi_timers_refused != 0U)
+    {
+        problems |= SHELL_HEALTH_TIMERS_REFUSED;
+    }
+    return problems;
 }
 
 void shell_print_health(void)
@@ -153,13 +196,31 @@ void shell_print_health(void)
 
     console_puts("  Watchdog Status:    ");
     put_dec(h.wdt_feeds_total);
-    console_puts(" feeds delivered (0 watchdog resets)\r\n");
+    console_puts(" feeds delivered (last reset: ");
+    console_puts(wdt_get_reset_cause_desc((soc_reset_cause_t)h.reset_cause));
+    console_puts(")\r\n");
 
     console_puts("  Memory Invariant:   Used: ");
     put_dec(h.arena_bytes_used);
     console_puts(" B | Free: ");
     put_dec(h.arena_bytes_free);
-    console_puts(" B (Zero dynamic heap leaks)\r\n");
+    console_puts(" B (static arenas)\r\n");
+
+    console_puts("  Wi-Fi Heap:         Used: ");
+    put_dec(h.wifi_heap_used);
+    console_puts(" B | Peak: ");
+    put_dec(h.wifi_heap_peak);
+    console_puts(" B | Failed: ");
+    put_dec(h.wifi_alloc_failures);
+    console_puts("\r\n");
+
+    console_puts("  Wi-Fi Timer Slots:  Peak: ");
+    put_dec(h.wifi_timers_peak);
+    console_puts("/");
+    put_dec(WIFI_MAX_ACTIVE_TIMERS);
+    console_puts(" | Refused: ");
+    put_dec(h.wifi_timers_refused);
+    console_puts("\r\n");
 
     console_puts("  DPC Queue Drops:    ");
     put_dec(h.dpc_queue_drops);
@@ -190,7 +251,21 @@ void shell_print_health(void)
     put_dec(s_shell_telemetry.unknown_commands);
     console_puts(")\r\n");
 
-    console_puts("  Stability Verdict:  [ PASS - 100% HEALTHY ]\r\n");
+    uint32_t problems = shell_health_problems(&h);
+    console_puts("  Stability Verdict:  ");
+    if (problems == 0U)
+    {
+        console_puts("[ PASS ] no fault recorded since boot\r\n");
+    }
+    else
+    {
+        console_puts("[ FAIL ]");
+        if (problems & SHELL_HEALTH_WDT_RESET) console_puts(" watchdog/brownout reset;");
+        if (problems & SHELL_HEALTH_DPC_DROPS) console_puts(" DPC drops;");
+        if (problems & SHELL_HEALTH_HEAP_FAILURES) console_puts(" Wi-Fi heap exhausted;");
+        if (problems & SHELL_HEALTH_TIMERS_REFUSED) console_puts(" timer slots exhausted;");
+        console_puts("\r\n");
+    }
     console_puts("=====================================================\r\n");
 }
 

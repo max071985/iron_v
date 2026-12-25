@@ -198,9 +198,35 @@ cmd_http() {
     ha_ws show
 }
 
+# Until the owner account exists, whoever opens HA first can create it: never publish such an instance.
+require_onboarded() {
+    local reply code
+    reply="$(http_get "$HA_URL/api/onboarding" 15)" ||
+        die "cannot reach HA at $HA_URL; start it and create the owner account first (README step 3)"
+    code="${reply##*$'\n'}"
+    # Once every onboarding step is done, HA (2026.9) no longer serves that view after a restart. /auth/providers
+    # answers 400 while there is no owner, so it tells a finished HA from a server that just has no such path.
+    if [ "$code" = 404 ]; then
+        reply="$(http_get "$HA_URL/auth/providers" 15)" || die "cannot reach HA at $HA_URL"
+        if [ "${reply##*$'\n'}" != 200 ] || ! printf '%s' "${reply%$'\n'*}" | python3 -I -c '
+import json, sys
+sys.exit(not isinstance(json.load(sys.stdin).get("providers"), list))' 2>/dev/null; then
+            die "cannot tell whether HA at $HA_URL has an owner account; not publishing"
+        fi
+        return
+    fi
+    [ "$code" = 200 ] || die "$HA_URL/api/onboarding: HTTP $code; not publishing"
+    # [{"step": "user", "done": true}, ...]
+    printf '%s' "${reply%$'\n'*}" | python3 -I -c '
+import json, sys
+sys.exit(not any(s["step"] == "user" and s["done"] is True for s in json.load(sys.stdin)))' 2>/dev/null ||
+        die "HA has no owner account yet; create it first (README step 3)"
+}
+
 cmd_funnel() {
     command -v tailscale >/dev/null || die "tailscale not installed (README step 1)"
     [ -f "$SECRETS" ] || die "$SECRETS missing; run ./setup.sh first"
+    require_onboarded
     # Public https://<pc>.<tailnet>.ts.net:443 -> HA on this PC (trusted proxy 127.0.0.1: ./setup.sh http).
     # On a tailnet without HTTPS/Funnel this prints a one-click enable link and waits for it.
     tailscale funnel --bg "http://127.0.0.1:$HA_PORT"

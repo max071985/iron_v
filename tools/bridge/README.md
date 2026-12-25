@@ -107,7 +107,8 @@ the session.
 
 ## 6. Public HTTPS (Tailscale Funnel)
 
-Only after step 3: until the owner account exists, whoever opens HA first can create it.
+Only after step 3: until the owner account exists, whoever opens HA first can create it. `funnel` asks HA at
+`HA_URL` and refuses when there is no owner account or HA does not answer.
 
 Tailscale, once: HTTPS certificates and the `funnel` attribute. On the first run `./setup.sh funnel` prints a
 one-click link that enables both and then continues (by hand: admin console DNS > HTTPS Certificates, and

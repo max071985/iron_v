@@ -104,6 +104,8 @@ void skip_space(char **str)
     }
 }
 
+#define STRING_HEX_TOP_SHIFT    28U     /* highest nibble of 32 bits */
+
 int s_htoi(char **s, uint32_t *out)
 {
     char *str = *s;
@@ -121,7 +123,8 @@ int s_htoi(char **s, uint32_t *out)
     while (*str && *str != ' ' && *str != '\t' && *str != '\r' && *str != '\n')
     {
         to_add = is_hex(*str);
-        if (to_add < 0)
+        /* not a hex digit, or a ninth significant one (the value would lose its top digit) */
+        if (to_add < 0 || (*out >> STRING_HEX_TOP_SHIFT) != 0U)
         {
             *out = 0;
             return 0;

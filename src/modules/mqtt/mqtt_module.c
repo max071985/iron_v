@@ -72,6 +72,9 @@ static void mqtt_api_post(const char *query, char *body, size_t max_len)
     const char *text = (query != NULL) ? query : "";
     mqtt_config_t cfg;
     mqtt_get_config(&cfg);
+    const uint32_t old_host = cfg.host;
+    const uint16_t old_port = cfg.port;
+    bool password_given = false;
 
     jl_cur_t c;
     jl_init(&c, text, strlen(text));
@@ -131,6 +134,7 @@ static void mqtt_api_post(const char *query, char *body, size_t max_len)
             else if (strcmp(key, "password") == 0)
             {
                 bool trunc = false;
+                password_given = true;
                 if (!jl_string(&c, cfg.pass, sizeof(cfg.pass), &trunc) || trunc)
                 {
                     bad = "password";
@@ -159,6 +163,12 @@ static void mqtt_api_post(const char *query, char *body, size_t max_len)
     if (!jl_at_end(&c))
     {
         api_v1_error(body, max_len, "syntax");
+        return;
+    }
+    /* The stored password must not follow to another broker: it goes there in plain text */
+    if (!password_given && cfg.pass[0] != '\0' && (cfg.host != old_host || cfg.port != old_port))
+    {
+        api_v1_error(body, max_len, "password_required");
         return;
     }
     if (cfg.enabled && cfg.host == 0U)

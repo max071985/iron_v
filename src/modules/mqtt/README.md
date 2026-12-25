@@ -37,6 +37,10 @@ Cost when selected: about 10 KB of flash and 1.1 KB of RAM.
    "password":"..."}` (any subset; the password is never returned). The settings live in NVS and survive
    reboots and new images. `mqtt` shows the session; `mqtt off` disconnects and stops reconnecting.
 
+A stored password never follows to another broker by itself: a `POST` that changes `host` or `port` must carry
+`password` as well (`""` clears it), else it is refused with `{"error":"password_required"}` and nothing changes.
+The API also refuses requests from other web origins (403).
+
 The broker address is an IPv4 address: the board has no DNS client.
 
 ## Protocol

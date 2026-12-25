@@ -4,6 +4,7 @@
 #include "provisioning.h"
 #include "nvs.h"
 #include "wifi.h"
+#include "mqtt.h"
 #include "string.h"
 
 static char s_resp[HTTP_RESPONSE_BUF_SIZE];
@@ -134,6 +135,29 @@ static void regress_web_takeover(void)
     rw_fresh();
 }
 
+#define RW_MQTT(body) "POST /api/v1/mqtt HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n" body
+
+static void regress_web_mqtt(void)
+{
+    mqtt_config_t saved;
+    mqtt_get_config(&saved);
+    mqtt_config_t c = {.enabled = false, .host = 0xC0A8010AU, .port = 1883U, .user = "ha", .pass = "secretpw"};
+    (void)mqtt_set_config(&c, 0U);
+
+    REGRESS_ASSERT(rw_status(RW_MQTT("{\"host\":\"192.168.1.66\"}"), "400") &&
+                   strstr(s_resp, "password_required") != NULL, "new host without the password refused");
+    REGRESS_ASSERT(rw_status(RW_MQTT("{\"port\":1884,\"user\":\"x\"}"), "400"), "new port without the password refused");
+    mqtt_config_t now;
+    mqtt_get_config(&now);
+    REGRESS_ASSERT(now.host == c.host && now.port == c.port && strcmp(now.user, "ha") == 0, "nothing changed");
+    REGRESS_ASSERT(rw_status(RW_MQTT("{\"host\":\"192.168.1.10\",\"port\":1883}"), "200"), "same broker: no password needed");
+    REGRESS_ASSERT(rw_status(RW_MQTT("{\"host\":\"192.168.1.66\",\"password\":\"\"}"), "200"), "empty password accepted");
+    mqtt_get_config(&now);
+    REGRESS_ASSERT(now.host == 0xC0A80142U && now.pass[0] == '\0', "and clears the stored one");
+
+    (void)mqtt_set_config(&saved, 0U);
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
@@ -141,4 +165,5 @@ void regress_web(void)
     (void)provisioning_init();
     regress_web_origin();
     regress_web_takeover();
+    regress_web_mqtt();
 }

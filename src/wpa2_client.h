@@ -218,6 +218,8 @@ typedef struct {
 /* Subsystem Lifecycle */
 wpa2_status_t wpa2_client_init(void);
 wpa2_status_t wpa2_client_configure(const char *ssid, const char *passphrase);
+/* Credentials cleared: wipes the cached PMK. A running connection stays until its next PTK rekey */
+void          wpa2_client_forget_pmk(void);
 wpa2_status_t wpa2_client_start(void);
 wpa2_status_t wpa2_client_stop(void);
 wpa2_state_t  wpa2_client_get_state(void);

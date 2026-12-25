@@ -445,6 +445,19 @@ static void test_large_key_data(void)
     wpa2_client_on_disconnected(3U);
 }
 
+/* Cleared credentials take the cached PMK with them */
+static void test_clear_forgets_pmk(void)
+{
+    wpa2_telemetry_t t;
+    ap_setup();
+    REGRESS_ASSERT(provisioning_clear_credentials() == PROV_OK, "credentials cleared");
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(!t.has_pmk && wpa2_client_sta_connect(s_ap) != 0, "no join with the old PMK");
+    wpa2_client_configure("IEEE", "password");
+    wpa2_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.has_pmk && t.pmk_derivations == 2U && t.pmk_cache_hits == 0U, "derived again, not cached");
+}
+
 static void test_key_reinstallation(void)
 {
     uint8_t an1[WPA2_NONCE_LEN];
@@ -779,6 +792,7 @@ void regress_wifi(void)
     test_forged_m1();
     test_stop_ends_handshake();
     test_large_key_data();
+    test_clear_forgets_pmk();
     test_key_install_failure_on_join(1U);
     test_key_install_failure_on_join(2U);
     test_group_rekey_install_failure();

@@ -189,6 +189,7 @@ static void wpa2_sha1_transform(uint32_t state[5], const uint8_t buffer[64])
     }
 
     state[0] += a; state[1] += b; state[2] += c; state[3] += d; state[4] += e;
+    wpa2_wipe(w, sizeof(w));    /* the HMAC pads pass through here */
 }
 
 static void wpa2_sha1_init(wpa2_sha1_ctx_t *ctx)
@@ -282,6 +283,9 @@ static void wpa2_hmac_sha1(const uint8_t *key, size_t key_len,
     wpa2_sha1_update(&ctx, k_pad, 64U);
     wpa2_sha1_update(&ctx, digest, 20U);
     wpa2_sha1_final(&ctx, digest);
+    wpa2_wipe(k_pad, sizeof(k_pad));
+    wpa2_wipe(tk, sizeof(tk));
+    wpa2_wipe(&ctx, sizeof(ctx));
 }
 
 /* ========================================================================= */
@@ -564,6 +568,12 @@ wpa2_status_t wpa2_crypto_pbkdf2_sha1(const char *passphrase, const char *ssid,
         }
     }
 
+    wpa2_wipe(&blk, sizeof(blk));
+    wpa2_wipe(&dblk, sizeof(dblk));
+    wpa2_wipe(&ist, sizeof(ist));
+    wpa2_wipe(&ost, sizeof(ost));
+    wpa2_wipe(&u, sizeof(u));
+    wpa2_wipe(&t, sizeof(t));
     return ok ? WPA2_OK : WPA2_ERR_CRYPTO;
 }
 
@@ -622,8 +632,7 @@ wpa2_status_t wpa2_crypto_prf512(const uint8_t *pmk, const uint8_t *mac1, const 
     memcpy(out_ptk->tk,  ptk_raw + 32, WPA2_TK_LEN);
     memcpy(out_ptk->tx_mic, ptk_raw + 48, 8);
     memcpy(out_ptk->rx_mic, ptk_raw + 56, 8);
-    memset(ptk_raw, 0, sizeof(ptk_raw));
-    __asm__ volatile("" : : "r"(ptk_raw) : "memory");
+    wpa2_wipe(ptk_raw, sizeof(ptk_raw));
 
     return WPA2_OK;
 }
@@ -701,6 +710,8 @@ wpa2_status_t wpa2_crypto_aes_unwrap(const uint8_t *kek, const uint8_t *wrapped,
             memcpy(&r[(i - 1) * 8], &b_out[8], 8);
         }
     }
+
+    wpa2_wipe(w, sizeof(w));
 
     /* Verify IV (RFC 3394 standard A6A6A6A6A6A6A6A6) */
     for (size_t k = 0; k < 8; k++)
@@ -910,12 +921,14 @@ static bool wpa2_decrypt_key_data(const uint8_t *data, uint16_t data_len, uint8_
     {
         return false;
     }
-    if (wpa_kde_parse(plain, plain_len, kde) != WPA_IE_OK)
+    /* WPA2-CCMP only: a 16-byte group key is mandatory */
+    if (wpa_kde_parse(plain, plain_len, kde) != WPA_IE_OK || kde->gtk == NULL ||
+        kde->gtk_len != WPA2_GTK_LEN)
     {
+        wpa2_wipe(plain, plain_len);
         return false;
     }
-    /* WPA2-CCMP only: a 16-byte group key is mandatory */
-    return kde->gtk != NULL && kde->gtk_len == WPA2_GTK_LEN;
+    return true;
 }
 
 static void wpa2_store_gtk(const wpa_kde_t *kde, const eapol_key_header_t *key)
@@ -1092,6 +1105,7 @@ static wpa2_status_t wpa2_process_m3(const eapol_key_header_t *key, uint16_t key
         size_t ap_len = (size_t)ap_ie[1] + WPA_IE_HDR_LEN;
         if (kde.rsn_ie == NULL || kde.rsn_ie_len != ap_len || memcmp(kde.rsn_ie, ap_ie, ap_len) != 0)
         {
+            wpa2_wipe(plain, sizeof(plain));
             wpa2_fail_deauth(WPA2_FAIL_IE_MISMATCH, WPA_DRV_REASON_IE_IN_4WAY_DIFFERS);
             return WPA2_ERR_PROTOCOL;
         }
@@ -1099,6 +1113,7 @@ static wpa2_status_t wpa2_process_m3(const eapol_key_header_t *key, uint16_t key
 
     /* Keys already in the MAC are never installed again: a retransmitted M3 only gets a new M4 */
     wpa2_store_gtk(&kde, key);
+    wpa2_wipe(plain, sizeof(plain));
     bool pending = !wpa2_ptk_present() || !wpa2_gtk_present();
     if (pending && (from_tptk || !s_install_pending))
     {
@@ -1140,6 +1155,7 @@ static wpa2_status_t wpa2_process_group1(const eapol_key_header_t *key, uint16_t
 
     /* Install before replying (ESP-IDF process_1_of_2); a key already in use is skipped */
     wpa2_store_gtk(&kde, key);
+    wpa2_wipe(plain, sizeof(plain));
     if (wpa2_install_gtk() == WPA2_KEY_FAILED)
     {
         /* No group 2/2: the AP must not switch to a key we do not hold */
@@ -1520,6 +1536,14 @@ wpa2_status_t wpa2_client_configure(const char *ssid, const char *passphrase)
         s_wpa2_telem.pmk_derivations++;
     }
     return pst;
+}
+
+void wpa2_client_forget_pmk(void)
+{
+    wpa2_wipe(s_pmk, sizeof(s_pmk));
+    wpa2_wipe(s_pmk_key, sizeof(s_pmk_key));
+    s_pmk_cached = false;
+    s_wpa2_telem.has_pmk = false;
 }
 
 wpa2_status_t wpa2_client_join(const char *ssid, const char *passphrase, uint8_t channel,

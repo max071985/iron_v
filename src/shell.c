@@ -987,7 +987,15 @@ void shell_execute(char *input_buffer)
 
             char val_str[NVS_VAL_MAX_LEN];
             nvs_status_t rc = nvs_get_str(key, val_str, sizeof(val_str));
-            if (rc == NVS_OK)
+            if (nvs_key_is_secret(key))
+            {
+                uint32_t val_u32 = 0U;
+                bool found = (rc == NVS_OK) || (nvs_get_u32(key, &val_u32) == NVS_OK);
+                console_puts(found ? "NVS [" : "Key '");
+                console_puts(key);
+                console_puts(found ? "] = " NVS_SECRET_MASK "\r\n" : "' not found in NVS.\r\n");
+            }
+            else if (rc == NVS_OK)
             {
                 console_puts("NVS [");
                 console_puts(key);

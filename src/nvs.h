@@ -144,6 +144,10 @@ bool         nvs_snapshot_matches(const nvs_snapshot_t *snap);
 /* Flash XIP Diagnostic Visualizers */
 void nvs_print_stats(void);
 void nvs_print_keys(void);
+/* Keys ending in NVS_SECRET_KEY_SUFFIX hold passwords: the console shows NVS_SECRET_MASK instead */
+#define NVS_SECRET_KEY_SUFFIX   "_pass"
+#define NVS_SECRET_MASK         "********"
+bool nvs_key_is_secret(const char *key);
 
 /* Golden Master System Health & Sealing Audit */
 bool golden_master_verify(golden_master_report_t *out_report);

@@ -2122,7 +2122,8 @@ void wifi_os_adapter_register_wpa_stubs(void)
 /* Host Test Emulation Stubs */
 uint32_t interrupt_global_save_and_disable(void) { return 0; }
 void interrupt_global_restore(uint32_t prev_mstatus) { (void)prev_mstatus; }
-void console_puts(const char *s) { (void)s; }
+void (*g_host_console_hook)(const char *s) = NULL;   /* tests read what the console would show */
+void console_puts(const char *s) { if (g_host_console_hook != NULL) g_host_console_hook(s); }
 void put_hex(uint32_t val) { (void)val; }
 void put_dec(uint32_t val) { (void)val; }
 void wifi_os_adapter_poll(void) {}

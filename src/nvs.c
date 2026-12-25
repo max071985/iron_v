@@ -954,6 +954,13 @@ void nvs_print_stats(void)
     console_puts("======================================================================\r\n");
 }
 
+bool nvs_key_is_secret(const char *key)
+{
+    size_t len = strlen(key);
+    size_t suffix = strlen(NVS_SECRET_KEY_SUFFIX);
+    return len >= suffix && strcmp(key + len - suffix, NVS_SECRET_KEY_SUFFIX) == 0;
+}
+
 __attribute__((section(".flash.text")))
 void nvs_print_keys(void)
 {
@@ -972,7 +979,11 @@ void nvs_print_keys(void)
             console_puts((const char *)s_nvs_cache[i].key);
             console_puts(" = ");
 
-            if (s_nvs_cache[i].type == NVS_TYPE_U32)
+            if (nvs_key_is_secret((const char *)s_nvs_cache[i].key))
+            {
+                console_puts(NVS_SECRET_MASK);
+            }
+            else if (s_nvs_cache[i].type == NVS_TYPE_U32)
             {
                 uint32_t v = 0U;
                 memcpy(&v, s_nvs_cache[i].val, sizeof(uint32_t));

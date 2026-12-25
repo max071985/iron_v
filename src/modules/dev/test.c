@@ -133,6 +133,17 @@ static bool test_is_factory_mac(const uint8_t *mac)
            ((factory[0] & TEST_MAC_GROUP_BIT) == 0U) && (memcmp(mac, factory, sizeof(factory)) == 0);
 }
 
+/* Set by `soak cont` after its first cycle: the suite then leaves out the steps that lead to flash
+ * writes (OTA selection records, NVS changes that the fixture restore writes back), so an endless
+ * soak does not wear the flash. Their Actual fields read "-". */
+static bool s_skip_flash_writes = false;
+
+static void print_flash_step(int ok)
+{
+    if (s_skip_flash_writes) uart_puts("-");
+    else put_dec(ok);
+}
+
 /* Tests are numbered in run order; run_validation_suite_ex() resets the counter */
 static int s_test_number = 0;
 
@@ -3001,23 +3012,29 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     /* 5. Slot Switching & Safe Rollback State Machine */
     ota_slot_t orig_slot = active_slot;
     ota_slot_t target_slot = inactive_slot;
-    int switch_ok = (ota_switch_slot(target_slot) == OTA_OK) &&
+    int switch_ok = 1;
+    int rollback_ok = 1;
+    int mark_valid_ok = 1;
+    if (!s_skip_flash_writes)
+    {
+        switch_ok = (ota_switch_slot(target_slot) == OTA_OK) &&
                     (ota_get_active_slot() == target_slot) &&
                     (ota_get_slot_state(target_slot) == OTA_STATE_TESTING);
 
-    int rollback_ok = (ota_rollback() == OTA_OK) &&
+        rollback_ok = (ota_rollback() == OTA_OK) &&
                       (ota_get_active_slot() == orig_slot) &&
                       (ota_get_slot_state(orig_slot) == OTA_STATE_VALID);
 
-    /* 6. Mark Valid State Commitment */
-    int mark_valid_ok = (ota_mark_valid() == OTA_OK) &&
+        /* 6. Mark Valid State Commitment */
+        mark_valid_ok = (ota_mark_valid() == OTA_OK) &&
                         (ota_get_slot_state(orig_slot) == OTA_STATE_VALID);
+    }
 
     /* 7. Telemetry & Guard Verification */
     ota_status_report_t ota_rep;
     int ota_telem_ok = (ota_get_status(&ota_rep) == OTA_OK) &&
-                       (ota_rep.total_switches >= 1U) &&
-                       (ota_rep.total_rollbacks >= 1U) &&
+                       (s_skip_flash_writes || ((ota_rep.total_switches >= 1U) &&
+                                                (ota_rep.total_rollbacks >= 1U))) &&
                        (ota_rep.verified_images >= 1U);
 
     int ota_guards_ok = (ota_get_status(NULL) == OTA_ERR_INVALID_PARAM) &&
@@ -3044,9 +3061,9 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     uart_puts(", CorruptRej=");
     put_dec(corrupt_rejected);
     uart_puts(", Switch=");
-    put_dec(switch_ok);
+    print_flash_step(switch_ok);
     uart_puts(", Rollback=");
-    put_dec(rollback_ok);
+    print_flash_step(rollback_ok);
     uart_puts("\r\n");
 
     uart_puts("  Diag: ActiveSlot=");
@@ -3078,29 +3095,47 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     wdt_feed();
     lp_wdt_feed();
 
-    /* 1. NVS Subsystem Initialization */
-    int nvs_init_ok = (nvs_init() == NVS_OK);
+    /* 1. NVS Subsystem Initialization. A re-init reloads from flash and advances boot_count, which
+     * the fixture restore would write back: not repeated in later soak cycles. */
+    nvs_stats_t nvs_stats;
+    int nvs_init_ok = s_skip_flash_writes ? (nvs_get_stats(&nvs_stats) == NVS_OK)
+                                          : (nvs_init() == NVS_OK);
 
-    /* 2. Key-Value Storage & Retrieval (u32) */
-    uint32_t test_u32_in = 0x12345678U;
-    int set_u32_ok = (nvs_set_u32("test_u32", test_u32_in) == NVS_OK);
-    uint32_t test_u32_out = 0U;
-    int get_u32_ok = (nvs_get_u32("test_u32", &test_u32_out) == NVS_OK) && (test_u32_out == test_u32_in);
+    int set_u32_ok = 1;
+    int get_u32_ok = 1;
+    int set_str_ok = 1;
+    int get_str_ok = 1;
+    int erase_ok = 1;
+    int not_found_ok = 1;
+    if (!s_skip_flash_writes)
+    {
+        /* 2. Key-Value Storage & Retrieval (u32) */
+        uint32_t test_u32_in = 0x12345678U;
+        set_u32_ok = (nvs_set_u32("test_u32", test_u32_in) == NVS_OK);
+        uint32_t test_u32_out = 0U;
+        get_u32_ok = (nvs_get_u32("test_u32", &test_u32_out) == NVS_OK) && (test_u32_out == test_u32_in);
 
-    /* 3. Key-Value Storage & Retrieval (string) */
-    const char *test_str_in = "IronV-GoldenMaster";
-    int set_str_ok = (nvs_set_str("test_str", test_str_in) == NVS_OK);
-    char test_str_out[32];
-    memset(test_str_out, 0, sizeof(test_str_out));
-    int get_str_ok = (nvs_get_str("test_str", test_str_out, sizeof(test_str_out)) == NVS_OK) &&
+        /* 3. Key-Value Storage & Retrieval (string) */
+        const char *test_str_in = "IronV-GoldenMaster";
+        set_str_ok = (nvs_set_str("test_str", test_str_in) == NVS_OK);
+        char test_str_out[32];
+        memset(test_str_out, 0, sizeof(test_str_out));
+        get_str_ok = (nvs_get_str("test_str", test_str_out, sizeof(test_str_out)) == NVS_OK) &&
                      (strncmp(test_str_out, test_str_in, sizeof(test_str_out)) == 0);
 
-    /* 4. Key Erasure & Not-Found Guard */
-    int erase_ok = (nvs_erase_key("test_u32") == NVS_OK);
-    int not_found_ok = (nvs_get_u32("test_u32", &test_u32_out) == NVS_ERR_NOT_FOUND);
+        /* 4. Key Erasure & Not-Found Guard */
+        erase_ok = (nvs_erase_key("test_u32") == NVS_OK);
+        not_found_ok = (nvs_get_u32("test_u32", &test_u32_out) == NVS_ERR_NOT_FOUND);
+    }
+    else
+    {
+        /* Read-only: the boot counter is always there, an unused key never */
+        uint32_t stored = 0U;
+        get_u32_ok = (nvs_get_u32("boot_count", &stored) == NVS_OK) && (stored > 0U);
+        not_found_ok = (nvs_get_u32("test_absent", &stored) == NVS_ERR_NOT_FOUND);
+    }
 
     /* 5. NVS Geometry & Statistics Verification */
-    nvs_stats_t nvs_stats;
     int stats_ok = (nvs_get_stats(&nvs_stats) == NVS_OK) &&
                    (nvs_stats.total_keys >= 1U) &&
                    (nvs_stats.used_bytes > 0U) &&
@@ -3129,15 +3164,15 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     uart_puts("  Actual:      Init=");
     put_dec(nvs_init_ok);
     uart_puts(", SetU32=");
-    put_dec(set_u32_ok);
+    print_flash_step(set_u32_ok);
     uart_puts(", GetU32=");
     put_dec(get_u32_ok);
     uart_puts(", SetStr=");
-    put_dec(set_str_ok);
+    print_flash_step(set_str_ok);
     uart_puts(", GetStr=");
-    put_dec(get_str_ok);
+    print_flash_step(get_str_ok);
     uart_puts(", Erase=");
-    put_dec(erase_ok && not_found_ok);
+    print_flash_step(erase_ok && not_found_ok);
     uart_puts(", Stats=");
     put_dec(stats_ok);
     uart_puts(", GoldenSeal=0x");
@@ -3201,28 +3236,37 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     int empty_reject_ok = (provisioning_set_credentials("", "pass12345") == PROV_ERR_SSID_EMPTY);
     int short_reject_ok = (provisioning_set_credentials("TestAP", "short") == PROV_ERR_PASS_TOO_SHORT);
 
-    const char *test_prov_ssid = "IronSiliconNet";
-    const char *test_prov_pass = "SiliconP@ssw0rd99";
-    int set_creds_ok = (provisioning_set_credentials(test_prov_ssid, test_prov_pass) == PROV_OK);
-
+    /* Saved, read back and cleared again: only in a cycle that may change NVS */
     wifi_credentials_t got_creds;
-    int get_creds_ok = (provisioning_get_credentials(&got_creds) == PROV_OK) &&
+    memset(&got_creds, 0, sizeof(got_creds));
+    int set_creds_ok = 1;
+    int get_creds_ok = 1;
+    int nvs_persisted_ok = 1;
+    int clear_ok = 1;
+    if (!s_skip_flash_writes)
+    {
+        const char *test_prov_ssid = "IronSiliconNet";
+        const char *test_prov_pass = "SiliconP@ssw0rd99";
+        set_creds_ok = (provisioning_set_credentials(test_prov_ssid, test_prov_pass) == PROV_OK);
+
+        get_creds_ok = (provisioning_get_credentials(&got_creds) == PROV_OK) &&
                        (strcmp(got_creds.ssid, test_prov_ssid) == 0) &&
                        (strcmp(got_creds.passphrase, test_prov_pass) == 0) &&
                        got_creds.provisioned;
 
-    char nvs_chk_ssid[PROVISIONING_MAX_SSID_LEN + 1U];
-    char nvs_chk_pass[PROVISIONING_MAX_PASS_LEN + 1U];
-    int nvs_persisted_ok = (nvs_get_str(PROV_NVS_KEY_SSID, nvs_chk_ssid, sizeof(nvs_chk_ssid)) == NVS_OK) &&
+        char nvs_chk_ssid[PROVISIONING_MAX_SSID_LEN + 1U];
+        char nvs_chk_pass[PROVISIONING_MAX_PASS_LEN + 1U];
+        nvs_persisted_ok = (nvs_get_str(PROV_NVS_KEY_SSID, nvs_chk_ssid, sizeof(nvs_chk_ssid)) == NVS_OK) &&
                            (strcmp(nvs_chk_ssid, test_prov_ssid) == 0) &&
                            (nvs_get_str(PROV_NVS_KEY_PASS, nvs_chk_pass, sizeof(nvs_chk_pass)) == NVS_OK) &&
                            (strcmp(nvs_chk_pass, test_prov_pass) == 0);
 
-    /* 5. Clear Credentials */
-    int clear_ok = (provisioning_clear_credentials() == PROV_OK) &&
+        /* 5. Clear Credentials */
+        clear_ok = (provisioning_clear_credentials() == PROV_OK) &&
                    (!provisioning_has_credentials()) &&
                    (provisioning_get_credentials(&got_creds) == PROV_ERR_NOT_FOUND) &&
                    (nvs_get_str(PROV_NVS_KEY_SSID, nvs_chk_ssid, sizeof(nvs_chk_ssid)) == NVS_ERR_NOT_FOUND);
+    }
 
     /* 6. Embedded HTTP Route Handlers Verification */
     char http_resp[HTTP_RESPONSE_BUF_SIZE];
@@ -3250,28 +3294,32 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
         "Content-Length: 52\r\n"
         "\r\n"
         "{\"ssid\":\"SiliconWiFi_AP\",\"password\":\"Secr3tK3y!99\"}";
-    /* Configure is taken from the setup network only */
-    bool ap_was_active = wifi_is_ap_active();
-    if (!ap_was_active)
+    int http_cfg_ok = 1;
+    if (!s_skip_flash_writes)
     {
-        (void)wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL);
-    }
-    int http_cfg_ok = (http_process_request(t_req_cfg, strlen(t_req_cfg), http_resp, sizeof(http_resp), &http_resp_len) == HTTP_OK) &&
+        /* Configure is taken from the setup network only */
+        bool ap_was_active = wifi_is_ap_active();
+        if (!ap_was_active)
+        {
+            (void)wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL);
+        }
+        http_cfg_ok = (http_process_request(t_req_cfg, strlen(t_req_cfg), http_resp, sizeof(http_resp), &http_resp_len) == HTTP_OK) &&
                       (strstr(http_resp, "200 OK") != NULL) &&
                       (strstr(http_resp, "\"provisioned\":true") != NULL) &&
                       (provisioning_get_credentials(&got_creds) == PROV_OK) &&
                       (strcmp(got_creds.ssid, "SiliconWiFi_AP") == 0);
 
-    if (!ap_was_active)
-    {
-        (void)wifi_stop_ap();
+        if (!ap_was_active)
+        {
+            (void)wifi_stop_ap();
+        }
     }
 
     /* 6d. GET /api/wifi/status & GET /api/wifi/credentials */
     const char t_req_st[] = "GET /api/wifi/status HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     int http_st_ok = (http_process_request(t_req_st, strlen(t_req_st), http_resp, sizeof(http_resp), &http_resp_len) == HTTP_OK) &&
                      (strstr(http_resp, "200 OK") != NULL) &&
-                     (strstr(http_resp, "SiliconWiFi_AP") != NULL);
+                     (s_skip_flash_writes || (strstr(http_resp, "SiliconWiFi_AP") != NULL));
 
     wdt_feed();
     lp_wdt_feed();
@@ -3291,11 +3339,11 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     uart_puts(", RejectInvalid=");
     put_dec(empty_reject_ok && short_reject_ok);
     uart_puts(", SetCreds=");
-    put_dec(set_creds_ok && get_creds_ok);
+    print_flash_step(set_creds_ok && get_creds_ok);
     uart_puts(", NVSPersist=");
-    put_dec(nvs_persisted_ok);
+    print_flash_step(nvs_persisted_ok);
     uart_puts(", Clear=");
-    put_dec(clear_ok);
+    print_flash_step(clear_ok);
     uart_puts(", HTTP=");
     put_dec(http_setup_ok && http_scan_ok && http_cfg_ok && http_st_ok);
     uart_puts("\r\n");
@@ -3564,7 +3612,13 @@ bool test_soak_run(uint32_t cycles, uint32_t delay_ms)
         lp_wdt_feed();
         s_soak_telemetry.wdt_feeds_count++;
 
-        /* 2. Execute Suite */
+        /* 2. Execute Suite. Continuous soak: flash is written in the first cycle only */
+        s_skip_flash_writes = (cycles == 0U) && (c > 1U);
+        if ((cycles == 0U) && (c == 2U))
+        {
+            uart_puts("[SOAK] Flash-writing steps (OTA slot switch, NVS changes) ran in cycle 1 and are "
+                      "skipped from here on\r\n");
+        }
         test_suite_result_t res;
         run_validation_suite_ex(&res);
 
@@ -3660,6 +3714,7 @@ bool test_soak_run(uint32_t cycles, uint32_t delay_ms)
         }
     }
 
+    s_skip_flash_writes = false;   /* do-test writes again */
     s_soak_telemetry.is_running = false;
 
     uart_puts("\r\n");

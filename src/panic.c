@@ -2,6 +2,14 @@
 #include "utils.h"
 #include "console.h"
 #include "io_constants.h"
+#include "interrupt.h"
+#include "systimer.h"
+#include "regs/lp_aon.h"
+
+/* Time to read the dump before the reset; below the 5 s watchdog timeout */
+#define PANIC_RESET_DELAY_TICKS   (3000ULL * SYSTIMER_TICKS_PER_MS)
+/* Polls without a counter change after which SYSTIMER is taken as stopped (panic before systimer_init) */
+#define PANIC_TIMER_STALL_POLLS   1000000U
 
 const char *trap_get_exception_desc(uint32_t cause)
 {
@@ -62,6 +70,35 @@ void panic_print_stack_preview(const trapframe_t *tf)
     }
 }
 
+/* Software system reset, also where the watchdogs are off (Wi-Fi/PHY init). Polls only:
+ * no interrupts, scheduler or flash code */
+static void __attribute__((noreturn)) panic_reset(void)
+{
+    console_puts(" RESTARTING IN 3 SECONDS\r\n");
+    console_flush();
+    (void)interrupt_global_save_and_disable();
+
+    uint64_t start = systimer_get_ticks();
+    uint64_t last = start;
+    uint32_t stalled = 0U;
+    while (stalled < PANIC_TIMER_STALL_POLLS)
+    {
+        uint64_t now = systimer_get_ticks();
+        if ((now - start) >= PANIC_RESET_DELAY_TICKS)
+        {
+            break;
+        }
+        stalled = (now == last) ? (stalled + 1U) : 0U;
+        last = now;
+    }
+
+    *LP_AON_SYS_CFG_REG |= LP_AON_SYS_CFG_HPSYS_SW_RESET_M;
+    while (1)
+    {
+        asm volatile("wfi");
+    }
+}
+
 void panic_dump(const trapframe_t *tf)
 {
     console_puts("\r\n======================================================================\r\n");
@@ -71,7 +108,7 @@ void panic_dump(const trapframe_t *tf)
     if (!tf)
     {
         console_puts("Panic called with NULL trapframe.\r\n");
-        while (1) { asm volatile("wfi"); }
+        panic_reset();
     }
 
     uint32_t is_interrupt = (tf->mcause & MCAUSE_INTERRUPT_FLAG) != 0U;
@@ -123,13 +160,8 @@ void panic_dump(const trapframe_t *tf)
     panic_print_stack_preview(tf);
 
     console_puts("======================================================================\r\n");
-    console_puts(" SYSTEM HALTED. RESET REQUIRED.\r\n");
+    console_puts(" SYSTEM HALTED.\r\n");
     console_puts("======================================================================\r\n");
 
-    console_flush();
-
-    while (1)
-    {
-        asm volatile("wfi");
-    }
+    panic_reset();
 }

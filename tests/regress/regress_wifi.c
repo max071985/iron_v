@@ -307,7 +307,7 @@ static void test_health_verdict(void)
     wifi_os_adapter_init();
 }
 
-/* The SPI flash pins and pins that do not exist are refused; USB pins 12/13 are left to the user */
+/* The SPI flash pins, the USB pins and pins that do not exist are refused */
 static void test_gpio_flash_pins(void)
 {
     for (uint32_t pin = 24U; pin <= 30U; pin++)
@@ -317,7 +317,13 @@ static void test_gpio_flash_pins(void)
                        gpio_set_pull(pin, GPIO_PULL_DOWN) == GPIO_ERR_INVALID_PIN &&
                        gpio_get_level(pin) == GPIO_ERR_INVALID_PIN, "flash pin refused");
     }
-    REGRESS_ASSERT(!gpio_pin_usable(31U) && gpio_pin_usable(12U) && gpio_pin_usable(13U) && gpio_pin_usable(23U),
+    for (uint32_t pin = 12U; pin <= 13U; pin++)
+    {
+        REGRESS_ASSERT(gpio_set_direction(pin, GPIO_DIR_OUTPUT) == GPIO_ERR_INVALID_PIN &&
+                       gpio_set_level(pin, 1U) == GPIO_ERR_INVALID_PIN &&
+                       gpio_set_pull(pin, GPIO_PULL_DOWN) == GPIO_ERR_INVALID_PIN, "USB pin refused");
+    }
+    REGRESS_ASSERT(!gpio_pin_usable(31U) && gpio_pin_usable(11U) && gpio_pin_usable(14U) && gpio_pin_usable(23U),
                    "other pins as before");
 }
 

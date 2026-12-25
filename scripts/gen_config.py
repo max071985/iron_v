@@ -41,7 +41,7 @@ REQUIRED = ('MODULES', 'MAIN_STACK_MIN')   # the Makefile needs both; every prof
 
 SSID_MAX = 32
 PASS_MIN, PASS_MAX = 8, 63          # WPA2 passphrase; 64 hex chars (raw PSK) not supported
-CHANNEL_MIN, CHANNEL_MAX = 1, 13
+CHANNEL_MIN, CHANNEL_MAX = 1, 11   # SoftAP: world-safe range (src/wifi.h)
 HOSTNAME_MAX = 32
 HOSTNAME_RE = re.compile(r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?$')
 MODULE_RE = re.compile(r'^[a-z][a-z0-9_]*$')
@@ -176,13 +176,13 @@ def render(profile_values, local_values, profile=None, modules_dir=MODULES_DIR):
 
 def write_if_changed(path, content):
     try:
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             if f.read() == content:
                 return False
     except OSError:
         pass
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    with open(path, 'w') as f:
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
         f.write(content)
     return True
 
@@ -218,7 +218,7 @@ def self_test():
         assert 'PROFILE_MODULES := light mqtt dev\n' in mk, 'the dev build keeps its modules'
         assert gen('MODULES=\nMAIN_STACK_MIN=4096\n')[1].startswith('# Generated'), 'empty module list = core only'
 
-        for bad in ('NOPE=1', 'AP_CHANNEL=14', 'AP_CHANNEL=x', 'STA_PASSPHRASE=short', 'HOSTNAME=Bad_Name',
+        for bad in ('NOPE=1', 'AP_CHANNEL=12', 'AP_CHANNEL=14', 'AP_CHANNEL=x', 'STA_PASSPHRASE=short', 'HOSTNAME=Bad_Name',
                     'AP_SSID=', 'STA_SSID=' + 'x' * 33, 'AP_AUTO_START=2', 'STA_PASSPHRASE=longenough1',
                     'HOSTNAME=a\nHOSTNAME=b', 'garbage', 'MODULES_ADD=nosuch', 'MODULES_ADD=mqtt mqtt',
                     'MODULES_ADD=Mqtt',
@@ -246,7 +246,7 @@ def self_test():
     assert names, 'no profiles in ' + profiles_dir
     for name in names:
         assert PROFILE_RE.match(name), 'bad profile name ' + name
-        with open(os.path.join(profiles_dir, name + '.config')) as f:
+        with open(os.path.join(profiles_dir, name + '.config'), encoding='utf-8') as f:
             render(parse(f.read(), name + '.config', local=False), {}, name)
     print('gen_config self-test: OK (profiles: %s)' % ', '.join(names))
 
@@ -262,11 +262,11 @@ def main(argv):
     profile, header, makefrag, profile_file = args[1:5]
     local_file = args[5] if len(args) == 6 else None
     try:
-        with open(profile_file) as f:
+        with open(profile_file, encoding='utf-8') as f:
             profile_values = parse(f.read(), profile_file, local=False)
         local_values = {}
         if local_file is not None:
-            with open(local_file) as f:
+            with open(local_file, encoding='utf-8-sig') as f:
                 local_values = parse(f.read(), local_file)
         h, mk = render(profile_values, local_values, profile)
     except (ConfigError, OSError) as e:

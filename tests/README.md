@@ -5,7 +5,7 @@ Iron V enforces a strict separation of concerns between host-side static verific
 
 | Validation Tier | Execution Target | Invocations | Purpose & Scope |
 | :--- | :--- | :--- | :--- |
-| **Tier 1: Host Static & Unit** | Host Linux Workstation (x86_64) | `make host-test`<br>`make test` | Verifies compiled ELF headers, segment permissions, 16-byte alignment, binary data/rodata initial values, and native C unit testing of `src/string.c`, `src/dpc.c`, `src/arena.c`, `src/pmp.c`, `src/wifi_regulatory.c`, `src/wifi_ftm_cal.c`, `src/wifi_phy_data.c`, cross-module coroutine + SYSTIMER + DPC integration, static arena pool exhaustion, PMP chained TOR boundaries, HP_APM dynamic filters, and console line reader edge cases. |
+| **Tier 1: Host Static & Unit** | Host workstation (x86_64 Linux or Windows) | `make host-test`<br>`make test` | Verifies compiled ELF headers, segment permissions, 16-byte alignment, binary data/rodata initial values, and native C unit testing of `src/string.c`, `src/dpc.c`, `src/arena.c`, `src/pmp.c`, `src/wifi_regulatory.c`, `src/wifi_ftm_cal.c`, `src/wifi_phy_data.c`, cross-module coroutine + SYSTIMER + DPC integration, static arena pool exhaustion, PMP chained TOR boundaries, HP_APM dynamic filters, and console line reader edge cases. |
 | **Tier 2: Physical Silicon** | ESP32-C6 RISC-V Silicon | `make PROFILE=dev flash && make monitor` -> `do-test` | Executes on-board bare-metal test suite in `src/modules/dev/test.c` (test build only). Performs volatile MMIO reads (`UART0`, `TIMG0`), RAM peek/poke mutations, watchdog control, GDMA descriptor ring transfers, and Wi-Fi baseband telemetry. |
 
 ## 2. Why Host Mocking Is Prohibited

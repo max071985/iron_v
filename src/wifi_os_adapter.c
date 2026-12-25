@@ -502,8 +502,7 @@ static int32_t semphr_take_wrapper(void *semphr, uint32_t block_time_tick)
     while (1)
     {
         wifi_os_adapter_poll();
-        wdt_feed();
-        lp_wdt_feed();
+        wdt_feed_if_progressing();
 
         uint32_t prev = interrupt_global_save_and_disable();
         if (s->count > 0U)
@@ -1110,8 +1109,7 @@ void wifi_os_adapter_poll(void)
     if (s_in_poll) return;
     s_in_poll = true;
 
-    wdt_feed();
-    lp_wdt_feed();
+    wdt_feed_if_progressing();
     uint64_t rx_start_us = systimer_get_us();
     wifi_poll_rx_traffic();
 

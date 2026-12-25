@@ -32,3 +32,5 @@ __pycache__/
 !/scripts/gen_headers.py
 !/scripts/gen_config.py
 !/scripts/gen_web.py
+!/scripts/find_port.py
+!/scripts/setup_windows.ps1

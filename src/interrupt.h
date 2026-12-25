@@ -9,6 +9,7 @@
 #define INTERRUPT_H
 
 #ifndef __ASSEMBLER__
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include "trap.h"

@@ -39,7 +39,7 @@
 #define WIFI_SNIFFER_MAX_BEACONS_LOGGED  32U
 #define WIFI_STA_START_TIMEOUT_US        5000000ULL
 #define WIFI_STA_LEAVE_TIMEOUT_US        5000000ULL   /* disconnect event before joining another AP */
-#define WIFI_SCAN_ALL_2G_CHANNELS_MASK   0x7FFEU
+#define WIFI_SCAN_ALL_2G_CHANNELS_MASK   0x3FFEU    /* channels 1-13; the library applies the country's limits */
 #define WIFI_SCAN_BYPASS_5G_MASK         0x0001U
 #define WIFI_DEFAULT_SCAN_RSSI_THRESHOLD (-127)
 #define WIFI_SCAN_CACHE_MAX              16U    /* AP records kept from the last scan */
@@ -78,6 +78,11 @@
 #define WIFI_AP_MIN_PASSWORD_LEN        8U
 #define WIFI_MIN_CHANNEL                1U
 #define WIFI_MAX_CHANNEL                14U
+/* World-safe regulatory domain (ESP-IDF default: "01", channels 1-11, policy AUTO: the library
+ * follows the country an AP advertises). Own transmissions on request stay in this range */
+#define WIFI_WORLD_SAFE_CC              "01"
+#define WIFI_WORLD_SAFE_NCHAN           11U
+#define WIFI_WORLD_SAFE_MAX_CHANNEL     (WIFI_MIN_CHANNEL + WIFI_WORLD_SAFE_NCHAN - 1U)
 
 /* NVS Table Byte Offsets for IEEE 802.11b Low Rate Configuration */
 #define WIFI_NVS_OFFSET_STA_LOW_RATE    1185U
@@ -281,6 +286,8 @@ void wifi_host_set_sta_link(const uint8_t *bssid, uint8_t channel);
 /* Target of the last STA join: returns whether a BSSID was set */
 bool wifi_host_last_sta_target(uint8_t *out_bssid, uint8_t *out_channel);
 uint32_t wifi_host_sta_disconnect_calls(void);
+/* SSID (WIFI_MAX_SSID_LEN bytes) and password (WIFI_MAX_PASSPHRASE_LEN bytes) fields of the last STA join */
+void wifi_host_last_sta_credentials(uint8_t *out_ssid, uint8_t *out_password);
 #endif
 
 #endif /* IRON_V_WIFI_H */

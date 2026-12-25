@@ -71,13 +71,41 @@ MAP_INPUT_NAME_RE = re.compile(r"^ ([^*\s]\S*)$")
 MAP_INPUT_CONT_RE = re.compile(r"^\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+(\S+)$")
 
 FUNC_RE = re.compile(r"^([0-9a-f]+) <([^>]+)>:$")
-CALL_RE = re.compile(r"\b(?:jal|j|jalr|tail|call)\b.*?\b([0-9a-f]{8}) <([^>+]+)(\+0x[0-9a-f]+)?>")
+CALL_RE = re.compile(r"\b(?:jal|j|jalr|jr|tail|call)\b.*?\b([0-9a-f]{8}) <([^>+]+)(\+0x[0-9a-f]+)?>")
 # objdump resolves lui/auipc + addi/load/store pairs to the address they form: "addi a0,a0,-1316 # 4081dadc <...>"
 DATA_REF_RE = re.compile(r"\s#\s([0-9a-f]{8})\b")
+# Fixed objdump lines and the CALL_RE target each must give (None: no call edge). A jr tail call is
+# "jr 638(t1) # 42068034 <sym>"; "jr ra" and "ret" have no resolved target and must not match.
+CALL_RE_SAMPLES = [
+    ("    42000100:\tjal\tra,42001234 <foo_bar>", "foo_bar"),
+    ("    42000104:\tj\t42001240 <baz>", "baz"),
+    ("    42000108:\tjalr\tt0 # 42002000 <qux>", "qux"),
+    ("    4200010c:\tjr\t638(t1) # 42068034 <phy_param_track_tot>", "phy_param_track_tot"),
+    ("    42000110:\tjr\tra", None),
+    ("    42000114:\tret", None),
+    ("    42000118:\tjr\t638(t1)", None),
+]
+
+
+def call_re_selfcheck():
+    """Exit when CALL_RE does not read the sample lines above as the call graph needs them (before the ELF checks)."""
+    bad = []
+    for line, want in CALL_RE_SAMPLES:
+        m = CALL_RE.search(line)
+        got = m.group(2) if m else None
+        if got != want:
+            bad.append(f"{line.strip()!r}: expected {want}, got {got}")
+    if bad:
+        print("CALL_RE self-check FAILED:")
+        for b in bad:
+            print(f"  {b}")
+        sys.exit(1)
+    print(f"CALL_RE self-check: {len(CALL_RE_SAMPLES)} sample lines OK")
 
 
 def find_objdump(explicit=None):
-    for cand in ([explicit] if explicit else []) + ["riscv64-unknown-elf-objdump", "riscv64-elf-objdump"]:
+    for cand in ([explicit] if explicit else []) + ["riscv64-unknown-elf-objdump", "riscv64-elf-objdump",
+                                             "riscv-none-elf-objdump"]:
         if cand and shutil.which(cand):
             return cand
     return None
@@ -92,7 +120,7 @@ def iram_call_closure(elf_path, objdump, in_iram, in_flash, in_flash_rodata=lamb
     pointers are not followed.
     """
     listing = subprocess.run([objdump, "-d", "--no-show-raw-insn", elf_path],
-                             capture_output=True, text=True, check=True).stdout
+                             capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
     names, calls, refs, cur = {}, {}, {}, None
     for line in listing.splitlines():
         m = FUNC_RE.match(line)
@@ -132,7 +160,7 @@ def iram_call_closure(elf_path, objdump, in_iram, in_flash, in_flash_rodata=lamb
 def rom_flash_callers(elf_path, objdump):
     """Functions that directly call a ROM SPI flash entry point: [(caller, callee)]."""
     listing = subprocess.run([objdump, "-d", "--no-show-raw-insn", elf_path],
-                             capture_output=True, text=True, check=True).stdout
+                             capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
     out, cur = set(), None
     for line in listing.splitlines():
         m = FUNC_RE.match(line)
@@ -151,9 +179,10 @@ def map_input_sections(map_path):
     Long input section names put address, size and source on the next line.
     """
     out, cur, pending, started = [], None, None, False
-    with open(map_path, errors="replace") as f:
+    with open(map_path, encoding="utf-8", errors="replace") as f:
         for line in f:
-            line = line.rstrip("\n")
+            # A Windows-hosted ld writes "libs/esp32c6\\libpp.a(...)"
+            line = line.rstrip("\n").replace("\\", "/")
             if not started:
                 started = line.startswith("Linker script and memory map")
                 continue
@@ -365,7 +394,7 @@ def module_sources():
     out = {}
     for mk in sorted(glob.glob(os.path.join(REPO_ROOT, "src", "modules", "*", "module.mk"))):
         name = os.path.basename(os.path.dirname(mk))
-        with open(mk) as f:
+        with open(mk, encoding="utf-8") as f:
             for line in f:
                 m = re.match(r"^MODULE_SRCS_%s\s*:?=\s*(.*)$" % re.escape(name), line.strip())
                 if m:
@@ -375,6 +404,7 @@ def module_sources():
 
 def run_suite(elf_path, bin_path, native_test_bin, objdump_path=None, profile="dev", modules=None,
               main_stack_min=MAIN_STACK_MIN_SIZE, map_path="build/dev/firmware.map"):
+    call_re_selfcheck()
     modules = list(modules or [])
     has = lambda m: m in modules
 
@@ -573,7 +603,7 @@ def run_suite(elf_path, bin_path, native_test_bin, objdump_path=None, profile="d
     t9_pass = False
     native_desc = f"{native_test_bin} not found (run 'make host-test')"
     if os.path.exists(native_test_bin):
-        run_res = subprocess.run([native_test_bin], capture_output=True, text=True)
+        run_res = subprocess.run([os.path.abspath(native_test_bin)], capture_output=True, encoding="utf-8", errors="replace")
         t9_pass = (run_res.returncode == 0)
         native_desc = f"ExitCode={run_res.returncode}, Status: {run_res.stdout.strip().splitlines()[-2] if run_res.stdout else 'no output'}"
 

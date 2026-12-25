@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <assert.h>
+#include "regress/regress.h"
 #include "config.h"
 #include "string.h"
 #include "dpc.h"
@@ -302,6 +303,12 @@ static int g_assert_failures = 0;
         g_assert_failures++; \
     } \
 } while (0)
+
+void regress_fail(const char *file, int line, const char *msg)
+{
+    printf("  [FAIL] %s:%d: %s\n", file, line, msg);
+    g_assert_failures++;
+}
 
 static void test_s_strlen(void)
 {
@@ -2209,7 +2216,7 @@ static void test_http_server_subsystem(void)
     TEST_ASSERT(http_route_find("/nonexistent", HTTP_METHOD_GET, &path_match) == NULL && path_match == false, "Non-existent route returns NULL");
 
     /* 4. Request Processing: Valid GET /api/v1/device (/api/status and /api/info removed in REV-33) */
-    const char req_status[] = "GET /api/v1/device HTTP/1.1\r\nHost: 192.168.1.100\r\n\r\n";
+    const char req_status[] = "GET /api/v1/device HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     char resp[1536] = {0};
     size_t resp_len = 0U;
     TEST_ASSERT(http_process_request(req_status, strlen(req_status), resp, sizeof(resp), &resp_len) == HTTP_OK, "Process GET /api/v1/device succeeds");
@@ -2223,7 +2230,7 @@ static void test_http_server_subsystem(void)
     resp[0] = '\0';
     TEST_ASSERT(http_process_request(req_status, strlen(req_status), resp, sizeof(resp), &resp_len) == HTTP_OK, "GET /api/v1/device again");
     TEST_ASSERT(strstr(resp, "Content-Type: application/json") != NULL, "Content-Type is JSON");
-    TEST_ASSERT(strstr(resp, "Access-Control-Allow-Origin: *") != NULL, "CORS header present");
+    TEST_ASSERT(strstr(resp, "Access-Control-Allow-") == NULL, "no CORS headers");
 
     /* 4b. Request Processing: Valid GET /api/health */
     const char req_health[] = "GET /api/health HTTP/1.1\r\n\r\n";
@@ -2266,13 +2273,11 @@ static void test_http_server_subsystem(void)
     TEST_ASSERT(http_process_request(req_wdt, strlen(req_wdt), resp, sizeof(resp), &resp_len) == HTTP_ERR_NOT_FOUND,
                 "POST /api/wdt/feed returns 404 (REV-23)");
 
-    /* 4f. Request Processing: OPTIONS CORS Preflight */
+    /* 4f. Request Processing: OPTIONS (no CORS preflight is offered) */
     const char req_options[] = "OPTIONS /api/status HTTP/1.1\r\nOrigin: http://localhost:8080\r\n\r\n";
     resp[0] = '\0';
-    TEST_ASSERT(http_process_request(req_options, strlen(req_options), resp, sizeof(resp), &resp_len) == HTTP_OK, "Process OPTIONS preflight succeeds");
-    TEST_ASSERT(strstr(resp, "HTTP/1.1 204 No Content") != NULL, "OPTIONS returns 204 No Content");
-    TEST_ASSERT(strstr(resp, "Access-Control-Allow-Methods: GET, POST, OPTIONS") != NULL, "CORS Allow-Methods present");
-    TEST_ASSERT(strstr(resp, "Access-Control-Allow-Headers: Content-Type, Authorization") != NULL, "CORS Allow-Headers present");
+    TEST_ASSERT(http_process_request(req_options, strlen(req_options), resp, sizeof(resp), &resp_len) != HTTP_OK, "OPTIONS is refused");
+    TEST_ASSERT(strstr(resp, "Access-Control-Allow-") == NULL, "no preflight permission");
 
     /* 4g. Connectivity probes never report "connected": captive mode redirects to the
      *     setup page, the default "no internet" mode answers 404 */
@@ -2351,7 +2356,7 @@ static void test_dhcp_dns_subsystem(void)
     TEST_ASSERT(DHCP_CLIENT_PORT == 68U, "DHCP client port is 68");
     TEST_ASSERT(DNS_SERVER_PORT == 53U, "DNS server port is 53");
     TEST_ASSERT(DHCP_MAGIC_COOKIE == 0x63825363U, "DHCP magic cookie matches RFC 2131");
-    TEST_ASSERT(DHCP_DEFAULT_LEASE_TIME_SEC == 86400U, "Default lease time is 86400s (24h)");
+    TEST_ASSERT(DHCP_DEFAULT_LEASE_TIME_SEC == 3600U, "Default lease time is 3600s (1h)");
     TEST_ASSERT(DHCP_MAX_LEASES == 4U, "DHCP pool capacity is 4");
 
     /* 2. Subsystem Lifecycle & Reset */
@@ -3180,7 +3185,7 @@ static void test_provisioning_subsystem(void)
     size_t resp_len = 0U;
 
     /* 7a. GET /setup */
-    const char req_setup[] = "GET /setup HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_setup[] = "GET /setup HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     TEST_ASSERT(http_process_request(req_setup, strlen(req_setup), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK, "GET /setup succeeds");
     TEST_ASSERT(strstr(resp_buf, "200 OK") != NULL, "GET /setup returns 200 OK");
     TEST_ASSERT(strstr(resp_buf, "text/html") != NULL, "GET /setup returns text/html");
@@ -3189,7 +3194,7 @@ static void test_provisioning_subsystem(void)
     TEST_ASSERT(strstr(resp_buf, "sc(0)</script></body></html>") != NULL, "GET /setup delivers the whole page");
 
     /* 7b. GET /api/wifi/scan */
-    const char req_scan[] = "GET /api/wifi/scan HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_scan[] = "GET /api/wifi/scan HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     TEST_ASSERT(http_process_request(req_scan, strlen(req_scan), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK, "GET /api/wifi/scan succeeds");
     TEST_ASSERT(strstr(resp_buf, "200 OK") != NULL, "GET /api/wifi/scan returns 200 OK");
     TEST_ASSERT(strstr(resp_buf, "application/json") != NULL, "GET /api/wifi/scan returns JSON");
@@ -3201,7 +3206,7 @@ static void test_provisioning_subsystem(void)
     TEST_ASSERT(strstr(resp_buf, "\"scanning\":false") != NULL, "No scan pending");
 
     /* 7b'. ?refresh=1 only queues the scan; it runs on the next tick, after the reply */
-    const char req_rescan[] = "GET /api/wifi/scan?refresh=1 HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_rescan[] = "GET /api/wifi/scan?refresh=1 HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     provisioning_telemetry_t before;
     provisioning_get_telemetry(&before);
     TEST_ASSERT(http_process_request(req_rescan, strlen(req_rescan), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK &&
@@ -3217,11 +3222,12 @@ static void test_provisioning_subsystem(void)
     /* 7c. POST /api/wifi/configure with JSON payload */
     const char req_cfg_json[] =
         "POST /api/wifi/configure HTTP/1.1\r\n"
-        "Host: 192.168.4.1\r\n"
+        "Host: 192.168.1.1\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: 48\r\n"
         "\r\n"
         "{\"ssid\":\"JsonHomeWiFi\",\"password\":\"P@ssw0rd999\"}";
+    wifi_start_ap("IronV-AP", NULL, 1U);   /* configure is taken from the setup network only */
     TEST_ASSERT(http_process_request(req_cfg_json, strlen(req_cfg_json), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK, "POST /api/wifi/configure (JSON) succeeds");
     TEST_ASSERT(strstr(resp_buf, "200 OK") != NULL, "Configure returns 200 OK");
     TEST_ASSERT(strstr(resp_buf, "\"provisioned\":true") != NULL, "Configure JSON reports provisioned:true");
@@ -3229,19 +3235,20 @@ static void test_provisioning_subsystem(void)
     TEST_ASSERT(strcmp(creds.ssid, "JsonHomeWiFi") == 0, "SSID matches JSON input");
 
     /* 7d. GET /api/wifi/status */
-    const char req_status[] = "GET /api/wifi/status HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_status[] = "GET /api/wifi/status HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     TEST_ASSERT(http_process_request(req_status, strlen(req_status), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK, "GET /api/wifi/status succeeds");
     TEST_ASSERT(strstr(resp_buf, "200 OK") != NULL, "Status returns 200 OK");
     TEST_ASSERT(strstr(resp_buf, "\"provisioned\":true") != NULL, "Status reports provisioned:true");
     TEST_ASSERT(strstr(resp_buf, "JsonHomeWiFi") != NULL, "Status contains active SSID");
 
     /* 7e. GET /api/wifi/credentials */
-    const char req_creds[] = "GET /api/wifi/credentials HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_creds[] = "GET /api/wifi/credentials HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     TEST_ASSERT(http_process_request(req_creds, strlen(req_creds), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK, "GET /api/wifi/credentials succeeds");
     TEST_ASSERT(strstr(resp_buf, "200 OK") != NULL, "Credentials endpoint returns 200 OK");
     TEST_ASSERT(strstr(resp_buf, "JsonHomeWiFi") != NULL, "Credentials endpoint returns active SSID");
 
     /* 8. Reset state */
+    wifi_stop_ap();
     provisioning_clear_credentials();
 }
 
@@ -3325,8 +3332,9 @@ static bool tt_tx_hook(const uint8_t *frame, uint16_t len)
     f->ack = NET_NTOHL(t->ack_num);
     f->flags = t->flags;
     f->sport = NET_NTOHS(t->src_port);
-    f->len = (uint16_t)(len - ETH_HDR_LEN - IPV4_MIN_HDR_LEN - TCP_MIN_HDR_LEN);
-    memcpy(f->data, frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN, f->len);
+    const uint16_t hlen = (uint16_t)((t->data_offset_reserved >> TCP_DATA_OFFSET_SHIFT) * TCP_HDR_WORD_BYTES);
+    f->len = (uint16_t)(len - ETH_HDR_LEN - IPV4_MIN_HDR_LEN - hlen);
+    memcpy(f->data, frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + hlen, f->len);
     return true;
 }
 
@@ -3374,12 +3382,16 @@ static void tt_peer_send(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t 
 {
     uint8_t pkt[IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + 64U];
     memset(pkt, 0, sizeof(pkt));
+    /* A SYN from the peer carries an Ethernet MSS option */
+    static const uint8_t s_mss_opt[4] = { 2U, 4U, (uint8_t)(TCP_DEFAULT_SEGMENT_MSS >> 8U),
+                                          (uint8_t)(TCP_DEFAULT_SEGMENT_MSS & 0xFFU) };
+    const uint16_t opt_len = ((flags & TCP_FLAG_SYN) != 0U) ? (uint16_t)sizeof(s_mss_opt) : 0U;
     uint32_t peer_ip = NET_IP4_ADDR(192, 168, 1, 50);
     uint32_t our_ip = NET_IP4_ADDR(192, 168, 1, 77);
     ipv4_header_t *ip = (ipv4_header_t *)pkt;
     tcp_header_t *t = (tcp_header_t *)(pkt + IPV4_MIN_HDR_LEN);
     ip->ver_ihl = IPV4_VER_IHL_DEFAULT;
-    ip->total_len = NET_HTONS(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + len);
+    ip->total_len = NET_HTONS(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + opt_len + len);
     ip->ttl = IPV4_TTL_DEFAULT;
     ip->protocol = IPV4_PROTO_TCP;
     ip->src_ip = NET_HTONL(peer_ip);
@@ -3388,16 +3400,17 @@ static void tt_peer_send(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t 
     t->dest_port = NET_HTONS(dport);
     t->seq_num = NET_HTONL(seq);
     t->ack_num = NET_HTONL(ack);
-    t->data_offset_reserved = (uint8_t)((TCP_MIN_HDR_LEN / TCP_HDR_WORD_BYTES) << TCP_DATA_OFFSET_SHIFT);
+    t->data_offset_reserved = (uint8_t)(((TCP_MIN_HDR_LEN + opt_len) / TCP_HDR_WORD_BYTES) << TCP_DATA_OFFSET_SHIFT);
     t->flags = flags;
     t->window = NET_HTONS(wnd);
-    uint8_t *payload = pkt + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN;
+    memcpy(pkt + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN, s_mss_opt, opt_len);
+    uint8_t *payload = pkt + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + opt_len;
     if (len > 0U)
     {
         memcpy(payload, data, len);
     }
-    t->checksum = NET_HTONS(net_tcp_checksum(peer_ip, our_ip, t, TCP_MIN_HDR_LEN, payload, len));
-    (void)tcp_input(pkt, (uint16_t)(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + len));
+    t->checksum = NET_HTONS(net_tcp_checksum(peer_ip, our_ip, t, (uint16_t)(TCP_MIN_HDR_LEN + opt_len), payload, len));
+    (void)tcp_input(pkt, (uint16_t)(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + opt_len + len));
 }
 
 static tcp_pcb_t *tt_find_conn(uint16_t peer_port)
@@ -3817,8 +3830,9 @@ static bool ho_tx_hook(const uint8_t *frame, uint16_t len)
     ho_conn_t *c = &s_ho[dport - HO_PORT_BASE];
     uint32_t seq = NET_NTOHL(t->seq_num);
     uint32_t ack = NET_NTOHL(t->ack_num);
-    uint16_t plen = (uint16_t)(NET_NTOHS(ip->total_len) - IPV4_MIN_HDR_LEN - TCP_MIN_HDR_LEN);
-    const uint8_t *payload = frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN;
+    uint16_t hlen = (uint16_t)((t->data_offset_reserved >> TCP_DATA_OFFSET_SHIFT) * TCP_HDR_WORD_BYTES);
+    uint16_t plen = (uint16_t)(NET_NTOHS(ip->total_len) - IPV4_MIN_HDR_LEN - hlen);
+    const uint8_t *payload = frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + hlen;
     if ((t->flags & TCP_FLAG_SYN) != 0U)
     {
         c->synack = true;
@@ -3975,31 +3989,32 @@ static void test_http_overload(void)
     /* Mixed load: page requests waiting for send space give their slot back, so a small request that fits the
      * free space is answered at once instead of waiting behind them */
     memset(s_ho, 0, sizeof(s_ho));
-    for (uint32_t i = 0U; i < 5U; i++)
+    for (uint32_t i = 0U; i < 6U; i++)
     {
         ho_conn_t *c = &s_ho[i];
         c->port = (uint16_t)(HO_PORT_BASE + i);
-        c->req = (i == 1U || i == 4U) ? s_ho_req_light : NULL;
+        c->req = (i == 2U || i == 5U) ? s_ho_req_light : NULL;
         ho_send(c, HO_CLIENT_ISN, TCP_FLAG_SYN, NULL, 0U);
         ho_send(c, HO_CLIENT_ISN + 1U, TCP_FLAG_ACK, NULL, 0U);
     }
-    for (uint32_t i = 0U; i < 4U; i++)   /* page, light, page, page; nobody acknowledges yet */
+    for (uint32_t i = 0U; i < 5U; i++)   /* page, page, light, page, page; nobody acknowledges yet */
     {
         ho_conn_t *c = &s_ho[i];
         c->last_req_ms = s_tt_now;
         c->req_sends = 1U;
         ho_send(c, HO_CLIENT_ISN + 1U, TCP_FLAG_ACK | TCP_FLAG_PSH, ho_req(c), (uint16_t)strlen(ho_req(c)));
     }
-    TEST_ASSERT(s_ho[0].rx_len > 0U && s_ho[1].rx_len > 0U && s_ho[2].rx_len == 0U && s_ho[3].rx_len == 0U,
-                "one page and one light answer in flight, two page requests waiting for send space");
-    s_ho[4].last_req_ms = s_tt_now;
-    s_ho[4].req_sends = 1U;
-    ho_send(&s_ho[4], HO_CLIENT_ISN + 1U, TCP_FLAG_ACK | TCP_FLAG_PSH, s_ho_req_light, (uint16_t)strlen(s_ho_req_light));
-    TEST_ASSERT(s_ho[4].rx_len > 0U && memcmp(s_ho[4].rx, "HTTP/1.1 200 OK", 15U) == 0,
+    TEST_ASSERT(s_ho[0].rx_len > 0U && s_ho[1].rx_len > 0U && s_ho[2].rx_len > 0U && s_ho[3].rx_len == 0U &&
+                s_ho[4].rx_len == 0U,
+                "two pages and one light answer in flight, two page requests waiting for send space");
+    s_ho[5].last_req_ms = s_tt_now;
+    s_ho[5].req_sends = 1U;
+    ho_send(&s_ho[5], HO_CLIENT_ISN + 1U, TCP_FLAG_ACK | TCP_FLAG_PSH, s_ho_req_light, (uint16_t)strlen(s_ho_req_light));
+    TEST_ASSERT(s_ho[5].rx_len > 0U && memcmp(s_ho[5].rx, "HTTP/1.1 200 OK", 15U) == 0,
                 "small request answered at once although two requests wait (their slots were freed)");
-    ho_pump(0U, 5U, HO_RUN_MS);
-    TEST_ASSERT(ho_complete(0U, expect, expect_len) && ho_complete(2U, expect, expect_len) &&
-                ho_complete(3U, expect, expect_len) && s_ho[1].fin && s_ho[4].fin, "everything completes");
+    ho_pump(0U, 6U, HO_RUN_MS);
+    TEST_ASSERT(ho_complete(0U, expect, expect_len) && ho_complete(1U, expect, expect_len) &&
+                ho_complete(3U, expect, expect_len) && ho_complete(4U, expect, expect_len) && s_ho[2].fin && s_ho[5].fin, "everything completes");
 
     wifi_host_set_tx_hook(NULL);
     TEST_ASSERT(tcp_init() == TCP_OK, "stack reset for later tests");
@@ -4096,7 +4111,7 @@ static void test_provisioning_join(void)
     prov_join_info_t join;
     char resp_buf[HTTP_RESPONSE_BUF_SIZE];
     size_t resp_len = 0U;
-    const char req_status[] = "GET /api/wifi/status HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+    const char req_status[] = "GET /api/wifi/status HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     const uint64_t t0 = 1000000ULL;
 
     /* No credentials: no join, boot opens the setup SoftAP */
@@ -4279,9 +4294,9 @@ static void test_provisioning_join(void)
     TEST_ASSERT(provisioning_init() == PROV_OK && provisioning_get_join(&join) == PROV_OK &&
                 join.state == PROV_JOIN_PENDING, "Re-init (do-test) keeps the pending join");
 
-    /* 7. Portal save with a wrong passphrase: credentials are forgotten again */
+    /* 7. Portal save with a wrong passphrase: the previous credentials come back */
     const char req_cfg[] =
-        "POST /api/wifi/configure HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Type: application/json\r\n\r\n"
+        "POST /api/wifi/configure HTTP/1.1\r\nHost: 192.168.1.1\r\nContent-Type: application/json\r\n\r\n"
         "{\"ssid\":\"ironhotspot\",\"password\":\"wrongpass99\"}";
     wifi_start_ap("IronV-AP", NULL, 1U);
     http_process_request(req_cfg, strlen(req_cfg), resp_buf, sizeof(resp_buf), &resp_len);
@@ -4292,7 +4307,9 @@ static void test_provisioning_join(void)
     provisioning_tick(t4);
     wifi_host_post_sta_disconnect(WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT);
     provisioning_tick(t4 + 1U);
-    TEST_ASSERT(!provisioning_has_credentials(), "Failed portal save forgets the unproven credentials");
+    wifi_credentials_t prev;
+    TEST_ASSERT(provisioning_get_credentials(&prev) == PROV_OK && strcmp(prev.passphrase, "12345test") == 0,
+                "Failed portal save restores the previous credentials");
 
     /* 8. do-test restore: a join that was active before the suite is restarted, test joins dropped */
     provisioning_set_credentials("ironhotspot", "12345test");
@@ -4408,7 +4425,7 @@ static void test_softap_dns_modes(void)
 /* WPA2 supplicant: frames as the AP would send them (802.1X header first,   */
 /* as the blob delivers them), checked against the recorded driver calls.    */
 /* ------------------------------------------------------------------------- */
-static uint16_t ap_key_frame(uint8_t *buf, uint16_t key_info, uint8_t replay, const uint8_t *nonce,
+uint16_t ap_key_frame(uint8_t *buf, uint16_t key_info, uint8_t replay, const uint8_t *nonce,
                              const uint8_t *key_data, uint16_t key_data_len, const uint8_t *kck)
 {
     memset(buf, 0, WPA2_EAPOL_KEY_FRAME_MIN_LEN + key_data_len);
@@ -4441,7 +4458,7 @@ static uint16_t ap_key_frame(uint8_t *buf, uint16_t key_info, uint8_t replay, co
 }
 
 /* Encrypted key data: [RSN IE] + GTK KDE + 0xDD padding, AES-wrapped with kek */
-static uint16_t ap_key_data(uint8_t *out, const uint8_t *kek, const uint8_t *rsn_ie, size_t rsn_len,
+uint16_t ap_key_data(uint8_t *out, const uint8_t *kek, const uint8_t *rsn_ie, size_t rsn_len,
                             const uint8_t *gtk, uint8_t keyidx)
 {
     uint8_t plain[96];
@@ -5828,12 +5845,13 @@ static void test_dhcp_client_rfc2131(void)
     dhcp_client_get_telemetry(&t);
     TEST_ASSERT(t.t1_sec == 300U && t.t2_sec == 400U, "Inconsistent T1 >= T2 from the server: default T1");
 
-    /* 9. Infinite lease: never renews, never expires */
+    /* 9. Infinite lease: held as a long finite one, so it is still renewed */
     dc_bind(DHCP_LEASE_INFINITE, 0U, 0U);
     dc_run(1000ULL * DC_SEC);
     dhcp_client_get_telemetry(&t);
-    TEST_ASSERT(t.state == DHCP_CLIENT_STATE_BOUND && s_dc_count == 0U && t.t1_sec == DHCP_LEASE_INFINITE &&
-                t.lease_left_sec == DHCP_LEASE_INFINITE, "Infinite lease: no renew, no expiry");
+    TEST_ASSERT(t.state == DHCP_CLIENT_STATE_BOUND && s_dc_count == 0U &&
+                t.t1_sec == DHCP_CLIENT_MAX_LEASE_SEC / 2U && t.lease_time_sec == DHCP_CLIENT_MAX_LEASE_SEC,
+                "Infinite lease: capped, renewal due at half of it");
 
     /* 10. Lease-less ACK: fallback lease */
     dc_bind(0U, 0U, 0U);
@@ -7574,8 +7592,9 @@ static bool rq_hook(const uint8_t *frame, uint16_t len)
     f->flags = t->flags;
     f->seq = NET_NTOHL(t->seq_num);
     f->sport = NET_NTOHS(t->src_port);
-    f->len = (uint16_t)(len - ETH_HDR_LEN - IPV4_MIN_HDR_LEN - TCP_MIN_HDR_LEN);
-    memcpy(f->data, frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN, f->len);
+    const uint16_t hlen = (uint16_t)((t->data_offset_reserved >> TCP_DATA_OFFSET_SHIFT) * TCP_HDR_WORD_BYTES);
+    f->len = (uint16_t)(len - ETH_HDR_LEN - IPV4_MIN_HDR_LEN - hlen);
+    memcpy(f->data, frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + hlen, f->len);
     s_rq_n++;
     return true;
 }
@@ -8380,6 +8399,13 @@ int main(void)
     test_apm_dynamic_reconfiguration();
     test_console_line_reader_edge_cases();
     test_multi_protocol_coex_and_soak_subsystem();
+
+    /* Fixed defects (tests/regress/) */
+    regress_net();
+    regress_web();
+    regress_storage();
+    regress_wifi();
+    regress_misc();
 
     printf("======================================================================\n");
     if (g_assert_failures == 0)

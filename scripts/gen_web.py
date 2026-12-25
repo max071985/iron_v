@@ -48,7 +48,9 @@ def minify(html):
 
 
 def compress(page_text):
-    return gzip.compress(minify(page_text).encode('utf-8'), compresslevel=9, mtime=0)
+    gz = bytearray(gzip.compress(minify(page_text).encode('utf-8'), compresslevel=9, mtime=0))
+    gz[9] = 3       # gzip header OS byte: zlib writes the build host's, so pin it (3 = Unix)
+    return bytes(gz)
 
 
 def render(gz, raw_len):
@@ -71,19 +73,19 @@ def render(gz, raw_len):
 
 def write_if_changed(path, content):
     try:
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             if f.read() == content:
                 return False
     except OSError:
         pass
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    with open(path, 'w') as f:
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
         f.write(content)
     return True
 
 
 def header_define(name):
-    with open(os.path.join(SRC_DIR, 'http_server.h')) as f:
+    with open(os.path.join(SRC_DIR, 'http_server.h'), encoding='utf-8') as f:
         m = re.search(r'#define\s+%s\s+(\d+)U' % name, f.read())
     assert m, '%s not found in src/http_server.h' % name
     return int(m.group(1))

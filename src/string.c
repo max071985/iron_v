@@ -162,8 +162,9 @@ char *strcpy(char *dest, const char *src)
 char *strncpy(char *dest, const char *src, size_t n)
 {
     char *d = dest;
-    while (n > 0U && (*d++ = *src++) != '\0')
+    while (n > 0U && *src != '\0')
     {
+        *d++ = *src++;
         n--;
     }
     while (n > 0U)

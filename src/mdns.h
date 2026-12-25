@@ -45,6 +45,7 @@ extern "C" {
 #define MDNS_FLAGS_QR_BIT                   0x8000U    /* header: response */
 #define MDNS_LABEL_PTR_MASK                 0xC0U      /* name compression pointer (2 bytes) */
 #define MDNS_LABEL_PTR_LEN                  2U
+#define MDNS_LABEL_LEN_MASK                 0x3FU      /* pointer: high bits of the target offset */
 #define MDNS_RR_FIXED_LEN                   10U        /* type, class, TTL, rdlength */
 #define MDNS_QUESTION_FIXED_LEN             4U         /* type, class */
 #define MDNS_IPV4_LEN                       4U

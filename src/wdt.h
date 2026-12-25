@@ -2,6 +2,7 @@
 #define WDT_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "regs/systimer.h"
 
 /* Watchdog register unlock key (TRM §15.2.2.3) */
@@ -24,6 +25,15 @@
 
 #define WDT_MIN_FEEDS_PER_EPOCH         1U      /* Minimum feeds required to maintain liveness */
 #define WDT_MAX_FEEDS_PER_EPOCH         20U     /* Maximum allowed feeds per epoch (anti-spamming limit) */
+
+/* Blocking waits stop feeding once the main loop has not completed an iteration for this long:
+ * far above scans, joins, PHY calibration, flash erases and the on-target tests */
+#define WDT_PROGRESS_LIMIT_US           60000000ULL
+
+static inline bool wdt_progress_recent(uint64_t now_us, uint64_t last_progress_us)
+{
+    return (now_us - last_progress_us) < WDT_PROGRESS_LIMIT_US;
+}
 
 /* Watchdog stage timeout actions (TRM Table 15.2-1) */
 typedef enum {
@@ -72,6 +82,12 @@ void wdt_feed(void);
 
 /* Periodic supervisor tick to service watchdogs, advance epochs, and maintain liveness */
 void wdt_supervisor_tick(void);
+
+/* Main loop only, once per iteration */
+void wdt_report_progress(void);
+
+/* For wait loops that may never end: feed both watchdogs only while the main loop progresses */
+void wdt_feed_if_progressing(void);
 
 /* Temporarily disable watchdog hardware timer */
 void wdt_disable(void);

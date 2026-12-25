@@ -1,11 +1,62 @@
-CROSS_COMPILE ?= $(shell \
+# Host OS. Windows (native GNU make with the sh of Git for Windows) differs only where marked.
+ifeq ($(OS),Windows_NT)
+  HOST_OS := windows
+  EXE := .exe
+  # Quotes $(MAKE): its path may contain spaces
+  Q := "
+  # A native make reports SHELL=sh.exe when no sh is on PATH (PowerShell, cmd): look in Git for Windows.
+  # Setting SHELL again makes make repeat the PATH search.
+  ifeq ($(SHELL),sh.exe)
+    GIT_SH_DIR := $(subst /mingw64/libexec/git-core,/usr/bin,$(shell git --exec-path 2>NUL))
+    export PATH := $(GIT_SH_DIR);$(ProgramFiles)\Git\usr\bin;$(LOCALAPPDATA)\Programs\Git\usr\bin;$(PATH)
+    SHELL := sh.exe
+    ifeq ($(SHELL),sh.exe)
+      $(error sh.exe not found. Install Git for Windows (winget install Git.Git) or add its usr\bin directory to PATH)
+    endif
+  endif
+  # sha256sum, mkdir, rm and touch live next to sh (native make only: its SHELL has a drive letter)
+  ifneq ($(findstring :,$(SHELL)),)
+    SH_DIR := $(subst /sh.exe,,$(SHELL))
+    export PATH := $(SH_DIR);$(SH_DIR)/../usr/bin;$(PATH)
+  endif
+else
+  HOST_OS := posix
+  EXE :=
+  Q :=
+endif
+
+ifeq ($(origin CROSS_COMPILE),undefined)
+CROSS_COMPILE := $(shell \
 	if command -v riscv64-unknown-elf-gcc >/dev/null 2>&1; then \
 		echo "riscv64-unknown-elf-"; \
 	elif command -v riscv64-elf-gcc >/dev/null 2>&1; then \
 		echo "riscv64-elf-"; \
+	elif command -v riscv-none-elf-gcc >/dev/null 2>&1; then \
+		echo "riscv-none-elf-"; \
 	else \
 		echo "riscv64-unknown-elf-"; \
 	fi)
+endif
+
+# Python 3.8+: python3, else python. Each candidate is run, because Windows ships a python3 stub
+# on PATH that only fails. Override with PYTHON=.
+ifeq ($(origin PYTHON),undefined)
+  PYTHON := $(shell for p in python3 python; do \
+	$$p -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1 && { echo $$p; break; }; done)
+  ifeq ($(PYTHON),)
+    PYTHON := python3
+  endif
+endif
+
+# esptool 4.x (e.g. Ubuntu's package) spells the flash options with underscores, 5.x with hyphens
+ifeq ($(origin ESPTOOL),undefined)
+  ESPTOOL := $(shell if command -v esptool >/dev/null 2>&1; then echo esptool; \
+	elif command -v esptool.py >/dev/null 2>&1; then echo esptool.py; \
+	elif $(PYTHON) -c 'import esptool' >/dev/null 2>&1; then echo '$(PYTHON) -m esptool'; \
+	else echo esptool; fi)
+endif
+ESPTOOL_SEP = $(if $(filter v4.% 4.%,$(shell $(ESPTOOL) version 2>/dev/null)),_,-)
+FLASH_OPTS = --flash$(ESPTOOL_SEP)mode dio --flash$(ESPTOOL_SEP)size 8MB --flash$(ESPTOOL_SEP)freq 80m
 
 CC = $(CROSS_COMPILE)gcc
 LD = $(CROSS_COMPILE)ld
@@ -34,7 +85,7 @@ LP_IMAGE_H = $(LP_DIR)/lp_firmware_image.h
 CONFIG_FILE ?= .config
 CONFIG_GEN_H = $(GEN_DIR)/config_gen.h
 CONFIG_MK = $(GEN_DIR)/config.mk
-HOST_TEST_BIN = $(HOST_DIR)/test_freestanding
+HOST_TEST_BIN = $(HOST_DIR)/test_freestanding$(EXE)
 # Light page (REV-25): the light module's index.html -> minified, gzip-compressed C array served at /
 WEB_SRC = src/modules/light/index.html
 WEB_GEN_DIR = $(BUILD)/web
@@ -52,7 +103,7 @@ ifneq ($(filter-out $(NO_PROFILE_GOALS),$(or $(MAKECMDGOALS),all)),)
     $(error PROFILE=$(PROFILE): no $(PROFILE_FILE) (profiles: $(PROFILES)))
   endif
   # Runs on every make; both outputs are rewritten only when the configuration changes
-  GEN_CONFIG_STATUS := $(shell python3 scripts/gen_config.py --profile $(PROFILE) $(CONFIG_GEN_H) $(CONFIG_MK) $(PROFILE_FILE) $(wildcard $(CONFIG_FILE)) >&2; echo $$?)
+  GEN_CONFIG_STATUS := $(shell $(PYTHON) scripts/gen_config.py --profile $(PROFILE) $(CONFIG_GEN_H) $(CONFIG_MK) $(PROFILE_FILE) $(wildcard $(CONFIG_FILE)) >&2; echo $$?)
   ifneq ($(GEN_CONFIG_STATUS),0)
     $(error scripts/gen_config.py failed for PROFILE=$(PROFILE))
   endif
@@ -85,6 +136,22 @@ TARGET_ONLY_SRCS = src/crt0.S src/trap_entry.S src/task_switch.S src/main.c src/
 SRCS = $(CORE_SRCS) $(foreach m,$(PROFILE_MODULES),$(MODULE_SRCS_$(m)))
 HOST_SRCS = $(filter-out $(TARGET_ONLY_SRCS),$(CORE_SRCS) $(foreach m,$(ALL_MODULES),$(MODULE_SRCS_$(m))))
 
+MONITOR_BAUD ?= 115200
+
+ifeq ($(HOST_OS),windows)
+# COM port: detected with pyserial (scripts/find_port.py) unless PORT=COMx is given
+ifneq ($(filter flash erase_flash monitor,$(MAKECMDGOALS)),)
+  ifeq ($(PORT),)
+    PORT := $(shell $(PYTHON) scripts/find_port.py)
+    ifeq ($(PORT),)
+      $(error no ESP32-C6 serial port found: connect the board or pass PORT=COMx)
+    endif
+  endif
+endif
+FLASH_BAUD ?= 460800
+# miniterm: DTR and RTS stay deasserted, so opening the port does not reset the board (exit: Ctrl+])
+MONITOR_FLAGS ?= --dtr 0 --rts 0 --eol CR --filter direct
+else
 # Auto-detect hardware ports
 DETECTED_ACM ?= $(firstword $(wildcard /dev/ttyACM*))
 DETECTED_USB ?= $(firstword $(wildcard /dev/ttyUSB*))
@@ -102,8 +169,6 @@ ifeq ($(origin INTERFACE), undefined)
   endif
 endif
 
-MONITOR_BAUD ?= 115200
-
 ifeq ($(INTERFACE),uart)
   PORT ?= $(if $(DETECTED_USB),$(DETECTED_USB),/dev/ttyUSB0)
   FLASH_BAUD ?= 460800
@@ -112,6 +177,7 @@ else
   PORT ?= $(if $(DETECTED_ACM),$(DETECTED_ACM),/dev/ttyACM0)
   FLASH_BAUD ?= 460800
   MONITOR_FLAGS ?= --noreset --lower-rts --lower-dtr
+endif
 endif
 
 .PHONY: all flash erase_flash monitor clean test host-test elf-test profiles
@@ -132,12 +198,12 @@ $(LP_DIR)/lp_firmware.bin: $(LP_DIR)/lp_firmware.elf
 
 $(LP_IMAGE_H): $(LP_DIR)/lp_firmware.bin
 	@mkdir -p $(@D)
-	@python3 -c "with open('$<','rb') as f: d=f.read(); \
-	open('$@','w').write('/* Auto-generated */\n#ifndef LP_FIRMWARE_IMAGE_H\n#define LP_FIRMWARE_IMAGE_H\n#include <stdint.h>\n#include <stddef.h>\nstatic const uint8_t g_lp_firmware_bin[] __attribute__((aligned(4))) = {' + ','.join(f'0x{b:02X}U' for b in d) + '};\nstatic const size_t g_lp_firmware_bin_len = ' + str(len(d)) + 'U;\n#endif\n')"
+	@$(PYTHON) -c "with open('$<','rb') as f: d=f.read(); \
+	open('$@','w',newline='\\n').write('/* Auto-generated */\n#ifndef LP_FIRMWARE_IMAGE_H\n#define LP_FIRMWARE_IMAGE_H\n#include <stdint.h>\n#include <stddef.h>\nstatic const uint8_t g_lp_firmware_bin[] __attribute__((aligned(4))) = {' + ','.join(f'0x{b:02X}U' for b in d) + '};\nstatic const size_t g_lp_firmware_bin_len = ' + str(len(d)) + 'U;\n#endif\n')"
 
 # Rewritten only when the compressed page changes
 $(WEB_GZ_H): $(WEB_SRC) scripts/gen_web.py
-	@python3 scripts/gen_web.py $(WEB_SRC) $@
+	@$(PYTHON) scripts/gen_web.py $(WEB_SRC) $@
 
 # Firmware
 OBJS = $(patsubst src/%,$(OBJ_DIR)/%.o,$(basename $(SRCS)))
@@ -166,14 +232,18 @@ $(ELF) $(MAP) &: $(OBJS) $(wildcard ld/*.ld ld/rom/*.ld) $(VENDOR_STAMP) $(CONFI
 	LC_ALL=C $(CC) $(CFLAGS) $(LDFLAGS) $(OBJS) -Wl,--start-group -lnet80211 -lpp -lphy -lcore -Wl,--end-group -lgcc -Wl,-Map=$(MAP) -Wl,--print-memory-usage -o $@
 
 $(BIN): $(ELF)
-	esptool --chip esp32c6 elf2image --flash-mode dio --flash-size 8MB --flash-freq 80m -o $@ $<
+	$(ESPTOOL) --chip esp32c6 elf2image $(FLASH_OPTS) -o $@ $<
 
 flash: $(BIN)
-	esptool --chip esp32c6 --port $(PORT) --baud $(FLASH_BAUD) write_flash --flash-mode dio --flash-size 8MB --flash-freq 80m 0x0 $<
+	$(ESPTOOL) --chip esp32c6 --port $(PORT) --baud $(FLASH_BAUD) write_flash $(FLASH_OPTS) 0x0 $<
 
 erase_flash:
-	esptool --chip esp32c6 --port $(PORT) erase_flash
+	$(ESPTOOL) --chip esp32c6 --port $(PORT) erase_flash
 
+ifeq ($(HOST_OS),windows)
+monitor:
+	$(PYTHON) -m serial.tools.miniterm $(MONITOR_FLAGS) $(PORT) $(MONITOR_BAUD)
+else
 monitor:
 	@port="$(PORT)"; \
 	flags="$(MONITOR_FLAGS)"; \
@@ -203,9 +273,10 @@ monitor:
 	fi; \
 	echo "Connecting to $$port with picocom $$flags..."; \
 	exec picocom $$flags "$$port"
+endif
 
 # Host tests
-HOST_OBJS = $(patsubst %.c,$(HOST_DIR)/%.o,tests/test_freestanding.c $(HOST_SRCS))
+HOST_OBJS = $(patsubst %.c,$(HOST_DIR)/%.o,tests/test_freestanding.c $(wildcard tests/regress/*.c) $(HOST_SRCS))
 
 $(HOST_DIR)/%.o: %.c | $(WEB_GZ_H)
 	@mkdir -p $(@D)
@@ -215,22 +286,22 @@ $(HOST_TEST_BIN): $(HOST_OBJS)
 	$(HOST_CC) $(HOST_OBJS) -o $@
 
 host-test: $(HOST_TEST_BIN)
-	@python3 scripts/gen_config.py --self-test
-	@python3 scripts/gen_web.py --self-test $(WEB_SRC)
+	@$(PYTHON) scripts/gen_config.py --self-test
+	@$(PYTHON) scripts/gen_web.py --self-test $(WEB_SRC)
 	@./$(HOST_TEST_BIN)
 
 # ELF/BIN checks of one profile's image (layout, budgets, which modules are linked)
 elf-test: $(ELF) $(MAP) $(BIN) $(HOST_TEST_BIN)
-	@python3 tests/test_runner.py --elf $(ELF) --bin $(BIN) --host-test $(HOST_TEST_BIN) --objdump $(OBJDUMP) \
+	@$(PYTHON) tests/test_runner.py --elf $(ELF) --bin $(BIN) --host-test $(HOST_TEST_BIN) --objdump $(OBJDUMP) \
 		--profile $(PROFILE) --modules "$(PROFILE_MODULES)" --main-stack-min $(PROFILE_MAIN_STACK_MIN) --map $(MAP)
 
 # Host tests, then every profile built and checked: the test build and the production builds
 test: host-test
-	@for p in $(PROFILES); do $(MAKE) --no-print-directory PROFILE=$$p elf-test || exit 1; done
+	@for p in $(PROFILES); do $(Q)$(MAKE)$(Q) --no-print-directory PROFILE=$$p elf-test || exit 1; done
 
 # Build every profile (build/<profile>/firmware.bin)
 profiles:
-	@for p in $(PROFILES); do $(MAKE) --no-print-directory PROFILE=$$p all || exit 1; done
+	@for p in $(PROFILES); do $(Q)$(MAKE)$(Q) --no-print-directory PROFILE=$$p all || exit 1; done
 
 clean:
 	rm -rf $(BUILD)

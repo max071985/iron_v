@@ -655,6 +655,32 @@ net_status_t icmp_process_packet(const uint8_t *in_packet, uint16_t in_len,
 /* Inbound Packet Processing & Protocol Routing                              */
 /* ========================================================================= */
 
+/* An address of this host on the receiving interface; the SoftAP also has its fixed gateway address */
+static bool net_is_our_unicast(uint32_t dest_ip, net_if_t rx_if)
+{
+    return (s_net_config.ip != 0U && dest_ip == s_net_config.ip) ||
+           (rx_if == NET_IF_AP && dest_ip == DHCP_DEFAULT_GATEWAY);
+}
+
+static bool net_is_group_for_us(uint32_t dest_ip)
+{
+    uint32_t mask = s_net_config.netmask;
+    return dest_ip == IPV4_BROADCAST_ADDR || dest_ip == MDNS_MULTICAST_IPV4 ||
+           (s_net_config.ip != 0U && mask != 0U && mask != IPV4_BROADCAST_ADDR &&
+            dest_ip == (s_net_config.ip | ~mask));
+}
+
+/* The DHCP client's replies may come to an address we do not have yet; the client checks them itself */
+static bool net_is_dhcp_client_datagram(const ipv4_header_t *ip, uint8_t ihl, uint16_t ip_total_len)
+{
+    if (ip->protocol != IPV4_PROTO_UDP || ip_total_len < (ihl + UDP_HDR_LEN))
+    {
+        return false;
+    }
+    const udp_header_t *udp = (const udp_header_t *)((const uint8_t *)ip + ihl);
+    return NET_NTOHS(udp->dest_port) == DHCP_CLIENT_PORT;
+}
+
 net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
 {
     if (frame == NULL || len < ETH_HDR_LEN)
@@ -721,6 +747,25 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
             return NET_ERR_FRAME_CORRUPT;
         }
 
+        /* No reassembly: a fragment is not a whole datagram */
+        if ((NET_NTOHS(ip->flags_frag_offset) & (IPV4_FLAGS_MF | IPV4_FRAG_OFFSET_MASK)) != 0U)
+        {
+            s_net_telemetry.dropped_packets++;
+            return NET_OK;
+        }
+
+        /* Only datagrams for us; echo and TCP only to our own address */
+        uint32_t dest_ip = NET_NTOHL(ip->dest_ip);
+        bool unicast = net_is_our_unicast(dest_ip, rx_if);
+        bool wanted = unicast ||
+                      (ip->protocol == IPV4_PROTO_UDP && net_is_group_for_us(dest_ip)) ||
+                      net_is_dhcp_client_datagram(ip, ihl, ip_total_len);
+        if (!wanted)
+        {
+            s_net_telemetry.dropped_packets++;
+            return NET_OK;
+        }
+
         /* Dynamically update ARP cache from incoming IPv4 unicast frames */
         uint32_t sender_ip = NET_NTOHL(ip->src_ip);
         if (sender_ip != 0U && sender_ip != 0xFFFFFFFFU && (eth->src_mac[0] & 0x01U) == 0U)
@@ -770,6 +815,11 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
                     else if (dest_port == DHCP_SERVER_PORT)
                     {
                         dhcp_process_packet(frame, payload, payload_len);
+                    }
+                    else if (dest_port == DHCP_CLIENT_PORT && rx_if != NET_IF_STA)
+                    {
+                        /* The client runs on the station: a SoftAP peer is never its server */
+                        s_net_telemetry.dropped_packets++;
                     }
                     else if (dest_port == DHCP_CLIENT_PORT)
                     {

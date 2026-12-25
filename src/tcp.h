@@ -39,13 +39,15 @@
 #define TCP_EPHEMERAL_PORT_MIN           49152U        /* RFC 6335 dynamic range */
 #define TCP_EPHEMERAL_PORT_MAX           65535U
 #define TCP_EPHEMERAL_PORT_COUNT         (TCP_EPHEMERAL_PORT_MAX - TCP_EPHEMERAL_PORT_MIN + 1U)
-#define TCP_ETH_BROADCAST_OCTET          0xFFU         /* no ARP entry for peer or gateway */
 #define TCP_DEBUG_NO_PCB_STATE           99U           /* debug log: segment matched no PCB */
 
 /* Send buffer (REV-13): unacknowledged data is kept for retransmission in chunks of a shared pool, so a
  * 4 KB HTTP response and a small persistent backlog fit together without a 4 KB buffer per PCB */
 #define TCP_SNDBUF_CHUNK_SIZE            256U
-#define TCP_SNDBUF_CHUNKS                24U           /* pool: 6 KB */
+#define TCP_SNDBUF_SHARED_CHUNKS         24U           /* any connection: 6 KB */
+/* Only for tcp_connect() connections: one MQTT session start (discovery, states, SUBSCRIBE) */
+#define TCP_SNDBUF_OUTBOUND_CHUNKS       5U
+#define TCP_SNDBUF_CHUNKS                (TCP_SNDBUF_SHARED_CHUNKS + TCP_SNDBUF_OUTBOUND_CHUNKS)
 #define TCP_SNDBUF_PCB_MAX_BYTES         4096U         /* one PCB's backlog (HTTP_RESPONSE_BUF_SIZE) */
 #define TCP_SNDBUF_PCB_MAX_CHUNKS        ((TCP_SNDBUF_PCB_MAX_BYTES / TCP_SNDBUF_CHUNK_SIZE) + 1U)
 #define TCP_SNDBUF_NO_CHUNK              0xFFU
@@ -73,12 +75,14 @@
 
 #define TCP_MAX_PEER_WINDOW              65535U        /* oldest ACK still plausible: snd_una - this */
 
-/* Zero window: an answered probe does not count towards giving up (RFC 1122 4.2.2.17), but a window that
- * stays closed this long drops the connection, so a peer cannot hold a PCB for ever */
-#define TCP_PERSIST_MAX_MS               600000U       /* 10 min */
+/* Zero window: an answered probe does not count towards giving up (RFC 1122 4.2.2.17), but a peer that closed
+ * its window and then acknowledges nothing new for this long is dropped: its data holds the shared send pool.
+ * Neither window updates alone nor taking the probe bytes extend the time. */
+#define TCP_PERSIST_MAX_MS               30000U        /* connections with an idle timeout (HTTP) */
+#define TCP_PERSIST_MAX_NO_IDLE_MS       600000U       /* without one (MQTT): 10 min */
 
 /* Timeouts of connections with nothing in flight */
-#define TCP_IDLE_TIMEOUT_DEFAULT_MS      30000U        /* ESTABLISHED without traffic (HTTP) */
+#define TCP_IDLE_TIMEOUT_DEFAULT_MS      30000U        /* ESTABLISHED without new data or ACKs of it (HTTP) */
 #define TCP_IDLE_TIMEOUT_NEVER           0U            /* persistent (MQTT keeps it alive itself) */
 #define TCP_TIME_WAIT_MS                 1000U         /* short: PCB slots are scarce; re-ACKs a late FIN */
 #define TCP_FIN_WAIT_2_TIMEOUT_MS        5000U         /* peer never sends its FIN */
@@ -162,8 +166,8 @@ typedef struct tcp_pcb {
     bool ack_pending;         /* received data/FIN not yet acknowledged (any outgoing segment carries it) */
 
     /* Timers & Counters */
-    uint32_t last_activity_ms;
-    uint32_t idle_timeout_ms;     /* TCP_IDLE_TIMEOUT_NEVER or ms without traffic before the PCB is dropped */
+    uint32_t last_activity_ms;    /* data written, received or acknowledged; a bare ACK is none */
+    uint32_t idle_timeout_ms;     /* TCP_IDLE_TIMEOUT_NEVER or ms without activity before the PCB is dropped */
     uint32_t rto_ms;
     uint32_t srtt_ms;             /* 0 until the first RTT sample */
     uint32_t rttvar_ms;
@@ -175,8 +179,11 @@ typedef struct tcp_pcb {
     uint32_t rtt_seq;             /* sample taken when this sequence number is acknowledged */
     uint32_t rtt_start_ms;
     uint8_t retries;              /* retransmissions of the oldest unacknowledged segment */
+    bool arp_wait;                /* a segment could not leave: the next hop's MAC is unknown */
+    uint32_t arp_asked_ms;        /* last who-has for it */
     bool persisting;              /* the peer is advertising a zero window */
-    uint32_t persist_start_ms;    /* since when */
+    bool stalled;                 /* it did so since it last acknowledged something new */
+    uint32_t progress_ms;         /* last new acknowledgement, or nothing outstanding */
 
     /* Application callback hooks */
     void *callback_arg;
@@ -235,6 +242,8 @@ tcp_status_t tcp_write(tcp_pcb_t *pcb, const void *data, uint16_t len);
 uint32_t tcp_sndbuf_space(const tcp_pcb_t *pcb);
 tcp_status_t tcp_close(tcp_pcb_t *pcb);
 tcp_status_t tcp_abort(tcp_pcb_t *pcb);
+/* True while an open connection sends through this neighbour (its ARP entry must stay) */
+bool tcp_uses_neighbour(uint32_t ip);
 
 /* Segment Input Processing & Timer Tick */
 tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len);

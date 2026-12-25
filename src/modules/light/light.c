@@ -26,6 +26,8 @@ static bool     s_light_reported_once;
 static uint64_t s_light_last_report_us;
 static bool     s_light_nvs_dirty;
 static uint64_t s_light_changed_us;
+static bool     s_light_saved_once;
+static uint64_t s_light_saved_us;
 static bool     s_light_stored_valid;
 static uint32_t s_light_stored_word;
 
@@ -419,6 +421,7 @@ void light_init(uint64_t now_us)
         s_light_stored_word = word;
     }
     s_light_nvs_dirty = false;
+    s_light_saved_once = false;
     s_light_changed_us = now_us;
     s_light_report_pending = true;
     s_light_reported_once = false;
@@ -478,7 +481,8 @@ void light_tick(uint64_t now_us)
     {
         light_push_output();
     }
-    if (s_light_nvs_dirty && (now_us - s_light_changed_us) >= LIGHT_NVS_SETTLE_US)
+    if (s_light_nvs_dirty && (now_us - s_light_changed_us) >= LIGHT_NVS_SETTLE_US &&
+        (!s_light_saved_once || (now_us - s_light_saved_us) >= LIGHT_NVS_MIN_INTERVAL_US))
     {
         s_light_nvs_dirty = false;
         uint32_t word = light_pack(&s_light);
@@ -488,6 +492,8 @@ void light_tick(uint64_t now_us)
             {
                 s_light_stored_valid = true;
                 s_light_stored_word = word;
+                s_light_saved_once = true;
+                s_light_saved_us = now_us;
                 s_light_stats.nvs_writes++;
             }
         }

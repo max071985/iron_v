@@ -35,6 +35,108 @@ bool jl_peek(jl_cur_t *c, char ch)
     return c->p < c->end && *c->p == ch;
 }
 
+#define JL_HEX_DIGITS          4U        /* digits of \uXXXX */
+#define JL_HIGH_SURROGATE      0xD800U
+#define JL_LOW_SURROGATE       0xDC00U
+#define JL_SURROGATE_END       0xE000U
+#define JL_SUPPLEMENTARY       0x10000U
+#define JL_UTF8_CONT_MASK      0xC0U     /* continuation byte: 10xxxxxx */
+#define JL_UTF8_CONT           0x80U
+#define JL_UTF8_LEAD           0xC0U     /* first byte of a multi-byte sequence: 11xxxxxx */
+
+static bool jl_hex4(const char **p, const char *end, uint32_t *out)
+{
+    if ((size_t)(end - *p) < JL_HEX_DIGITS)
+    {
+        return false;
+    }
+    uint32_t v = 0U;
+    for (uint32_t i = 0U; i < JL_HEX_DIGITS; i++)
+    {
+        int digit = is_hex((*p)[i]);
+        if (digit < 0)
+        {
+            return false;
+        }
+        v = (v << 4) | (uint32_t)digit;
+    }
+    *p += JL_HEX_DIGITS;
+    *out = v;
+    return true;
+}
+
+static size_t jl_utf8(uint32_t cp, char out[JL_UTF8_MAX])
+{
+    if (cp < 0x80U)
+    {
+        out[0] = (char)cp;
+        return 1U;
+    }
+    size_t len = (cp < 0x800U) ? 2U : ((cp < JL_SUPPLEMENTARY) ? 3U : 4U);
+    for (size_t i = len - 1U; i > 0U; i--)
+    {
+        out[i] = (char)(JL_UTF8_CONT | (cp & 0x3FU));
+        cp >>= 6;
+    }
+    /* lead byte: len one bits, a zero, then the remaining bits */
+    out[0] = (char)(((0xF0U << (4U - len)) & 0xFFU) | cp);
+    return len;
+}
+
+size_t jl_unescape(const char **p, const char *end, char out[JL_UTF8_MAX])
+{
+    if (*p >= end)
+    {
+        return 0U;
+    }
+    char ch = *(*p)++;
+    switch (ch)
+    {
+        case '"':
+        case '\\':
+        case '/': out[0] = ch;   return 1U;
+        case 'b': out[0] = '\b'; return 1U;
+        case 'f': out[0] = '\f'; return 1U;
+        case 'n': out[0] = '\n'; return 1U;
+        case 'r': out[0] = '\r'; return 1U;
+        case 't': out[0] = '\t'; return 1U;
+        case 'u': break;
+        default:  return 0U;
+    }
+
+    uint32_t cp;
+    if (!jl_hex4(p, end, &cp) || cp == 0U || (cp >= JL_LOW_SURROGATE && cp < JL_SURROGATE_END))
+    {
+        return 0U;
+    }
+    if (cp >= JL_HIGH_SURROGATE && cp < JL_LOW_SURROGATE)
+    {
+        uint32_t low;
+        if ((size_t)(end - *p) < 2U || (*p)[0] != '\\' || (*p)[1] != 'u')
+        {
+            return 0U;
+        }
+        *p += 2;
+        if (!jl_hex4(p, end, &low) || low < JL_LOW_SURROGATE || low >= JL_SURROGATE_END)
+        {
+            return 0U;
+        }
+        cp = JL_SUPPLEMENTARY + ((cp - JL_HIGH_SURROGATE) << 10) + (low - JL_LOW_SURROGATE);
+    }
+    return jl_utf8(cp, out);
+}
+
+/* Length of out[0..n) without the unfinished UTF-8 sequence at its end */
+static size_t jl_utf8_drop_tail(const char *out, size_t n)
+{
+    size_t i = n;
+    while (i > 0U && ((uint8_t)out[i - 1U] & JL_UTF8_CONT_MASK) == JL_UTF8_CONT)
+    {
+        i--;
+    }
+    return (i > 0U && (uint8_t)out[i - 1U] >= JL_UTF8_LEAD) ? (i - 1U) : n;
+}
+
 bool jl_string(jl_cur_t *c, char *out, size_t out_max, bool *truncated)
 {
     if (truncated != NULL)
@@ -46,27 +148,41 @@ bool jl_string(jl_cur_t *c, char *out, size_t out_max, bool *truncated)
         return false;
     }
     size_t n = 0U;
+    bool full = false;
     while (c->p < c->end && *c->p != '"')
     {
-        char ch = *c->p++;
-        if (ch == '\\')
+        char utf8[JL_UTF8_MAX];
+        size_t len = 1U;
+        utf8[0] = *c->p++;
+        if (utf8[0] == '\\')
         {
-            if (c->p >= c->end)
+            len = jl_unescape(&c->p, c->end, utf8);
+            if (len == 0U)
             {
                 return false;
             }
-            ch = *c->p++;
         }
-        if (out != NULL)
+        if (out == NULL || full)
         {
-            if (n + 1U < out_max)
+            continue;
+        }
+        if (n + len < out_max)
+        {
+            for (size_t i = 0U; i < len; i++)
             {
-                out[n++] = ch;
+                out[n++] = utf8[i];
             }
-            else if (truncated != NULL)
-            {
-                *truncated = true;
-            }
+            continue;
+        }
+        full = true;
+        /* a raw multi-byte character arrives byte by byte: take back its start */
+        if (((uint8_t)utf8[0] & JL_UTF8_CONT_MASK) == JL_UTF8_CONT)
+        {
+            n = jl_utf8_drop_tail(out, n);
+        }
+        if (truncated != NULL)
+        {
+            *truncated = true;
         }
     }
     if (c->p >= c->end)

@@ -135,6 +135,27 @@ void tcp_sndbuf_peak_reset(void)
     s_sndbuf_peak_chunks = TCP_SNDBUF_CHUNKS - tcp_sndbuf_free_chunks();
 }
 
+/* Free chunks this connection may take. The outbound reserve is open to tcp_connect() connections only;
+ * chunks they already hold count towards it. */
+static uint32_t tcp_sndbuf_available_chunks(const tcp_pcb_t *pcb)
+{
+    uint32_t free_chunks = tcp_sndbuf_free_chunks();
+    if (pcb->active_open)
+    {
+        return free_chunks;
+    }
+    uint32_t outbound = 0U;
+    for (uint32_t i = 0U; i < TCP_MAX_PCBS; i++)
+    {
+        if (s_tcp_pcbs[i].active_open)
+        {
+            outbound += s_tcp_pcbs[i].sndbuf_chunk_count;
+        }
+    }
+    uint32_t reserve = TCP_SNDBUF_OUTBOUND_CHUNKS - TCP_MIN(outbound, TCP_SNDBUF_OUTBOUND_CHUNKS);
+    return free_chunks - TCP_MIN(free_chunks, reserve);
+}
+
 uint32_t tcp_sndbuf_space(const tcp_pcb_t *pcb)
 {
     if (pcb == NULL)
@@ -143,7 +164,7 @@ uint32_t tcp_sndbuf_space(const tcp_pcb_t *pcb)
     }
     uint32_t chain_end = (uint32_t)pcb->sndbuf_head + pcb->sndbuf_len;
     uint32_t tail_room = (uint32_t)pcb->sndbuf_chunk_count * TCP_SNDBUF_CHUNK_SIZE - chain_end;
-    uint32_t more_chunks = TCP_MIN(tcp_sndbuf_free_chunks(),
+    uint32_t more_chunks = TCP_MIN(tcp_sndbuf_available_chunks(pcb),
                                    TCP_SNDBUF_PCB_MAX_CHUNKS - (uint32_t)pcb->sndbuf_chunk_count);
     uint32_t room = tail_room + more_chunks * TCP_SNDBUF_CHUNK_SIZE;
     return TCP_MIN(room, TCP_SNDBUF_PCB_MAX_BYTES - (uint32_t)pcb->sndbuf_len);
@@ -208,6 +229,25 @@ static void tcp_sndbuf_drop_front(tcp_pcb_t *pcb, uint32_t n)
 /* Segment Transmission                                                      */
 /* ========================================================================= */
 
+/* MAC of the next hop. Unknown: asked for by ARP, again every NET_ARP_REASK_MS while the connection waits */
+static bool tcp_next_hop_mac(tcp_pcb_t *pcb, uint8_t *out_mac)
+{
+    uint32_t hop = net_next_hop(pcb->remote_ip);
+    if (arp_lookup(hop, out_mac) == NET_OK)
+    {
+        pcb->arp_wait = false;
+        return true;
+    }
+    uint32_t now = tcp_time_ms();
+    if (!pcb->arp_wait || (now - pcb->arp_asked_ms) >= NET_ARP_REASK_MS)
+    {
+        pcb->arp_wait = true;
+        pcb->arp_asked_ms = now;
+        (void)net_arp_request(hop);
+    }
+    return false;
+}
+
 /* Formats and transmits one segment over Ethernet + IPv4; payload_len bytes come from the send buffer,
  * buf_off bytes after snd_una */
 static tcp_status_t tcp_send_segment(tcp_pcb_t *pcb, uint8_t flags, uint32_t seq,
@@ -222,14 +262,9 @@ static tcp_status_t tcp_send_segment(tcp_pcb_t *pcb, uint8_t flags, uint32_t seq
     net_get_config(&net_cfg);
 
     uint8_t dest_mac[ETH_ADDR_LEN];
-    net_status_t ast = arp_lookup(pcb->remote_ip, dest_mac);
-    if (ast != NET_OK)
+    if (!tcp_next_hop_mac(pcb, dest_mac))
     {
-        ast = arp_lookup(net_cfg.gateway, dest_mac);
-        if (ast != NET_OK)
-        {
-            memset(dest_mac, TCP_ETH_BROADCAST_OCTET, ETH_ADDR_LEN);
-        }
+        return TCP_OK;   /* counts as sent and lost; tcp_tick sends again once the hop has answered */
     }
 
     /* SYN and SYN-ACK carry our MSS option (no payload with them) */
@@ -330,6 +365,13 @@ static void tcp_note_sent(tcp_pcb_t *pcb, uint32_t seq_end)
     }
 }
 
+/* RTO without backoff, from the RTT measured so far */
+static uint32_t tcp_base_rto(const tcp_pcb_t *pcb)
+{
+    uint32_t rto = (pcb->srtt_ms != 0U) ? (pcb->srtt_ms + TCP_RTT_VAR_FACTOR * pcb->rttvar_ms) : TCP_RTO_INITIAL_MS;
+    return (rto < TCP_RTO_MIN_MS) ? TCP_RTO_MIN_MS : TCP_MIN(rto, (uint32_t)TCP_RTO_MAX_MS);
+}
+
 /* RFC 6298 section 2: SRTT/RTTVAR from one sample, RTO clamped to [min, max] */
 static void tcp_rtt_sample(tcp_pcb_t *pcb, uint32_t r)
 {
@@ -348,16 +390,7 @@ static void tcp_rtt_sample(tcp_pcb_t *pcb, uint32_t r)
         pcb->rttvar_ms = pcb->rttvar_ms - (pcb->rttvar_ms >> TCP_RTT_BETA_SHIFT) + (delta >> TCP_RTT_BETA_SHIFT);
         pcb->srtt_ms = pcb->srtt_ms - (pcb->srtt_ms >> TCP_RTT_ALPHA_SHIFT) + (r >> TCP_RTT_ALPHA_SHIFT);
     }
-    uint32_t rto = pcb->srtt_ms + TCP_RTT_VAR_FACTOR * pcb->rttvar_ms;
-    if (rto < TCP_RTO_MIN_MS)
-    {
-        rto = TCP_RTO_MIN_MS;
-    }
-    if (rto > TCP_RTO_MAX_MS)
-    {
-        rto = TCP_RTO_MAX_MS;
-    }
-    pcb->rto_ms = rto;
+    pcb->rto_ms = tcp_base_rto(pcb);
     s_tcp_telemetry.rtt_samples++;
 }
 
@@ -383,6 +416,19 @@ static bool tcp_state_can_send_data(tcp_state_t st)
 {
     return st == TCP_STATE_ESTABLISHED || st == TCP_STATE_CLOSE_WAIT || st == TCP_STATE_FIN_WAIT_1 ||
            st == TCP_STATE_CLOSING || st == TCP_STATE_LAST_ACK;
+}
+
+/* The next tcp_output starts again at the oldest unacknowledged byte */
+static void tcp_go_back(tcp_pcb_t *pcb)
+{
+    pcb->snd_nxt = pcb->snd_una;
+    if (pcb->fin_sent && pcb->snd_una != pcb->snd_max)
+    {
+        pcb->fin_sent = false;
+    }
+    pcb->rtx_armed = false;
+    pcb->tx_blocked = false;   /* its retry timer is the one just disarmed */
+    pcb->rtt_active = false;
 }
 
 /* Sends buffered data from snd_nxt within min(peer window, cwnd), then the FIN if queued.
@@ -516,6 +562,7 @@ static tcp_pcb_t *tcp_pcb_claim(uint32_t i, uint32_t now)
     pcb->rto_ms           = TCP_RTO_INITIAL_MS;
     pcb->idle_timeout_ms  = TCP_IDLE_TIMEOUT_DEFAULT_MS;
     pcb->last_activity_ms = now;
+    pcb->progress_ms      = now;
     return pcb;
 }
 
@@ -582,8 +629,17 @@ static uint16_t tcp_next_ephemeral_port(void)
     return TCP_EPHEMERAL_PORT_MIN;
 }
 
+static bool tcp_outstanding(const tcp_pcb_t *pcb)
+{
+    return pcb->snd_una != pcb->snd_max || pcb->sndbuf_len > 0U || (pcb->fin_queued && !pcb->fin_sent);
+}
+
 static bool tcp_pcb_stale(const tcp_pcb_t *p, uint32_t now)
 {
+    if (p->stalled && tcp_outstanding(p))
+    {
+        return false;   /* a slow reader in the middle of a response: tcp_persist_expired() limits it */
+    }
     return p->state != TCP_STATE_LISTEN && p->idle_timeout_ms != TCP_IDLE_TIMEOUT_NEVER &&
            (now - p->last_activity_ms) >= TCP_STALE_RECYCLE_MS;
 }
@@ -939,6 +995,12 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
             tcp_rtt_sample(pcb, now - pcb->rtt_start_ms);
         }
         pcb->retries = 0U;
+        if (!pcb->persisting || wnd != 0U)   /* taking the probes' single bytes is not reading */
+        {
+            pcb->stalled = false;
+            pcb->progress_ms = now;
+        }
+        pcb->last_activity_ms = now;
         pcb->cwnd = TCP_MIN(pcb->cwnd + pcb->mss, (uint32_t)TCP_CWND_MAX_BYTES);
         if (pcb->tx_blocked)
         {
@@ -956,42 +1018,47 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
 
     if (wnd == 0U)
     {
-        /* The peer answers: alive, only full */
-        if (!pcb->persisting)
-        {
-            pcb->persisting = true;
-            pcb->persist_start_ms = now;
-        }
+        /* The peer answers: alive, only full; how long is limited by tcp_persist_expired() */
+        pcb->persisting = true;
+        pcb->stalled = true;
         pcb->retries = 0U;
     }
     else if (reopened)
     {
         /* The window opened: what the probes sent was refused, send it now instead of at the backed-off RTO */
         pcb->persisting = false;
-        pcb->retries = 0U;
-        pcb->snd_nxt = pcb->snd_una;
-        if (pcb->fin_sent && pcb->snd_una != pcb->snd_max)
-        {
-            pcb->fin_sent = false;
-        }
-        pcb->rtx_armed = false;
-        pcb->rtt_active = false;
-        uint32_t rto = (pcb->srtt_ms != 0U) ? (pcb->srtt_ms + TCP_RTT_VAR_FACTOR * pcb->rttvar_ms)
-                                            : TCP_RTO_INITIAL_MS;
-        pcb->rto_ms = (rto < TCP_RTO_MIN_MS) ? TCP_RTO_MIN_MS : TCP_MIN(rto, (uint32_t)TCP_RTO_MAX_MS);
+        tcp_go_back(pcb);
+        pcb->rto_ms = tcp_base_rto(pcb);
     }
 
     return pcb->fin_queued && pcb->fin_sent && pcb->snd_una == pcb->snd_max;
 }
 
+/* RFC 5961: answer a doubtful segment with our current state; a peer that really lost the connection
+ * replies with a RST carrying the exact sequence number */
+static void tcp_challenge_ack(tcp_pcb_t *pcb, uint32_t now)
+{
+    if (s_challenge_sent && (now - s_challenge_ms) < TCP_CHALLENGE_ACK_INTERVAL_MS)
+    {
+        return;
+    }
+    s_challenge_sent = true;
+    s_challenge_ms = now;
+    tcp_send_ctl(pcb, TCP_FLAG_ACK);
+}
+
 /* In-order data and FIN. Anything not starting at rcv_nxt (after trimming an overlap) is re-ACKed and
  * dropped, so a retransmitted segment is never delivered twice. Returns true if a FIN was consumed. */
 static bool tcp_receive(tcp_pcb_t *pcb, uint32_t seq, const uint8_t *payload, uint16_t payload_len,
-                        uint8_t flags)
+                        uint8_t flags, uint32_t now)
 {
     bool fin = (flags & TCP_FLAG_FIN) != 0U;
     if (payload_len == 0U && !fin)
     {
+        if (TCP_SEQ_LT(seq, pcb->rcv_nxt) || TCP_SEQ_GEQ(seq, pcb->rcv_nxt + pcb->rcv_wnd))
+        {
+            tcp_challenge_ack(pcb, now);   /* keepalive probe, or a SYN-ACK whose ACK was lost */
+        }
         return false;
     }
 
@@ -1022,6 +1089,7 @@ static bool tcp_receive(tcp_pcb_t *pcb, uint32_t seq, const uint8_t *payload, ui
         return false;
     }
 
+    pcb->last_activity_ms = now;   /* also when the application defers it: the client is waiting for us */
     if (payload_len > 0U)
     {
         pcb->rcv_nxt += payload_len;
@@ -1080,19 +1148,6 @@ static uint16_t tcp_parse_mss(const uint8_t *opt, uint32_t len)
         mss = TCP_PEER_MSS_MIN;
     }
     return (uint16_t)TCP_MIN(mss, (uint32_t)TCP_DEFAULT_SEGMENT_MSS);
-}
-
-/* RFC 5961: answer a doubtful segment with our current state; a peer that really lost the connection
- * replies with a RST carrying the exact sequence number */
-static void tcp_challenge_ack(tcp_pcb_t *pcb, uint32_t now)
-{
-    if (s_challenge_sent && (now - s_challenge_ms) < TCP_CHALLENGE_ACK_INTERVAL_MS)
-    {
-        return;
-    }
-    s_challenge_sent = true;
-    s_challenge_ms = now;
-    tcp_send_ctl(pcb, TCP_FLAG_ACK);
 }
 
 tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
@@ -1368,7 +1423,6 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
         tcp_challenge_ack(match, now);
         return TCP_OK;
     }
-    match->last_activity_ms = now;
 
     if (tcp_process_ack(match, ack_num, window, now))
     {
@@ -1388,7 +1442,7 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
         }
     }
 
-    if (tcp_receive(match, seq_num, payload, payload_len, flags))
+    if (tcp_receive(match, seq_num, payload, payload_len, flags, now))
     {
         /* Peer's FIN; recv_cb may have closed our side meanwhile */
         if (match->state == TCP_STATE_ESTABLISHED)
@@ -1408,6 +1462,7 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
     else if (match->in_use && match->state == TCP_STATE_TIME_WAIT && (flags & TCP_FLAG_FIN) != 0U)
     {
         match->ack_pending = true;   /* our last ACK was lost: re-ACK the FIN, TIME_WAIT restarts */
+        match->last_activity_ms = now;
     }
 
     if (!match->in_use)
@@ -1440,19 +1495,43 @@ static uint32_t tcp_retry_limit(tcp_state_t st)
     return TCP_MAX_RETRIES;
 }
 
+/* Sends the oldest unacknowledged segment again (during the handshake: the SYN or SYN-ACK) */
+static void tcp_resend(tcp_pcb_t *pcb, uint32_t now)
+{
+    tcp_go_back(pcb);
+    if (pcb->state == TCP_STATE_SYN_SENT || pcb->state == TCP_STATE_SYN_RECEIVED)
+    {
+        uint8_t flags = (pcb->state == TCP_STATE_SYN_SENT) ? TCP_FLAG_SYN : (TCP_FLAG_SYN | TCP_FLAG_ACK);
+        (void)tcp_send_segment(pcb, flags, pcb->snd_una, 0U, 0U);
+        pcb->snd_nxt = pcb->snd_max;
+        s_tcp_telemetry.retransmit_count++;
+    }
+    else
+    {
+        tcp_output(pcb, pcb->snd_wnd == 0U);   /* after a timeout cwnd lets one segment out, ACKs open it again */
+    }
+    if (!pcb->rtx_armed)   /* tcp_output armed it: the RTO, or the short retry if the driver refused */
+    {
+        tcp_rtx_arm(pcb, now);
+    }
+}
+
+static bool tcp_persist_expired(const tcp_pcb_t *pcb, uint32_t now)
+{
+    uint32_t limit = (pcb->idle_timeout_ms == TCP_IDLE_TIMEOUT_NEVER) ? TCP_PERSIST_MAX_NO_IDLE_MS : TCP_PERSIST_MAX_MS;
+    return pcb->stalled && (now - pcb->progress_ms) >= limit;
+}
+
 /* Retransmission timeout: back off, resend the oldest unacknowledged segment, or give up */
 static void tcp_on_rto(tcp_pcb_t *pcb, uint32_t now)
 {
     pcb->rtx_armed = false;
-    bool outstanding = pcb->snd_una != pcb->snd_max || pcb->sndbuf_len > 0U ||
-                       (pcb->fin_queued && !pcb->fin_sent);
-    if (!outstanding)
+    if (!tcp_outstanding(pcb))
     {
         return;   /* nothing outstanding */
     }
 
-    if ((uint32_t)pcb->retries + 1U > tcp_retry_limit(pcb->state) ||
-        (pcb->persisting && (now - pcb->persist_start_ms) >= TCP_PERSIST_MAX_MS))
+    if ((uint32_t)pcb->retries + 1U > tcp_retry_limit(pcb->state))
     {
         s_tcp_telemetry.rto_giveups++;
         tcp_pcb_free(pcb, TCP_ERR_TIMEOUT);
@@ -1460,29 +1539,8 @@ static void tcp_on_rto(tcp_pcb_t *pcb, uint32_t now)
     }
     pcb->retries++;
     pcb->rto_ms = TCP_MIN(pcb->rto_ms * TCP_RTO_BACKOFF_FACTOR, (uint32_t)TCP_RTO_MAX_MS);
-    pcb->rtt_active = false;
     pcb->cwnd = pcb->mss;
-
-    if (pcb->state == TCP_STATE_SYN_SENT)
-    {
-        (void)tcp_send_segment(pcb, TCP_FLAG_SYN, pcb->snd_una, 0U, 0U);
-        s_tcp_telemetry.retransmit_count++;
-    }
-    else if (pcb->state == TCP_STATE_SYN_RECEIVED)
-    {
-        (void)tcp_send_segment(pcb, TCP_FLAG_SYN | TCP_FLAG_ACK, pcb->snd_una, 0U, 0U);
-        s_tcp_telemetry.retransmit_count++;
-    }
-    else
-    {
-        pcb->snd_nxt = pcb->snd_una;   /* go back: cwnd lets one segment out, ACKs open it again */
-        if (pcb->fin_sent && pcb->snd_una != pcb->snd_max)
-        {
-            pcb->fin_sent = false;
-        }
-        tcp_output(pcb, pcb->snd_wnd == 0U);
-    }
-    tcp_rtx_arm(pcb, now);
+    tcp_resend(pcb, now);
 }
 
 void tcp_tick(void)
@@ -1494,13 +1552,39 @@ void tcp_tick(void)
         tcp_pcb_t *pcb = &s_tcp_pcbs[i];
         if (!pcb->in_use) continue;
 
+        if (!tcp_outstanding(pcb))
+        {
+            pcb->progress_ms = now;
+        }
+        else if (tcp_persist_expired(pcb, now))   /* not at the RTO: window updates keep postponing that */
+        {
+            s_tcp_telemetry.rto_giveups++;
+            tcp_pcb_free(pcb, TCP_ERR_TIMEOUT);
+            continue;
+        }
+
+        uint8_t mac[ETH_ADDR_LEN];
+        if (pcb->arp_wait && (pcb->ack_pending || tcp_outstanding(pcb)) && tcp_next_hop_mac(pcb, mac))
+        {
+            /* The hop has answered: what could not leave goes out now, not at the backed-off RTO */
+            if (tcp_outstanding(pcb))
+            {
+                pcb->rto_ms = tcp_base_rto(pcb);
+                tcp_resend(pcb, now);
+            }
+            if (pcb->ack_pending)
+            {
+                tcp_send_ctl(pcb, TCP_FLAG_ACK);
+            }
+        }
+
         if (pcb->rtx_armed && TCP_TIME_REACHED(now, pcb->rtx_deadline_ms))
         {
             if (pcb->tx_blocked)
             {
                 pcb->tx_blocked = false;
                 pcb->rtx_armed = false;
-                tcp_output(pcb, false);
+                tcp_output(pcb, pcb->snd_wnd == 0U);   /* the refused segment may have been a probe */
                 if (!pcb->rtx_armed && pcb->snd_una != pcb->snd_max)
                 {
                     tcp_rtx_arm(pcb, now);   /* earlier segments still in flight */
@@ -1557,6 +1641,20 @@ void tcp_tick(void)
                 break;
         }
     }
+}
+
+bool tcp_uses_neighbour(uint32_t ip)
+{
+    for (uint32_t i = 0U; i < TCP_MAX_PCBS; i++)
+    {
+        const tcp_pcb_t *p = &s_tcp_pcbs[i];
+        if (p->in_use && p->state != TCP_STATE_LISTEN && p->state != TCP_STATE_CLOSED &&
+            net_next_hop(p->remote_ip) == ip)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ========================================================================= */

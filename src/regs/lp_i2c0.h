@@ -11,8 +11,7 @@
 
 #define LP_I2C0_BASE 0x600B1800
 
-// Configures the low level width of the SCL
-Clock
+// Configures the low level width of the SCL Clock
 #define LP_I2C0_I2C_SCL_LOW_PERIOD_REG ((volatile uint32_t *)(LP_I2C0_BASE + 0x0))
 #define LP_I2C0_I2C_SCL_LOW_PERIOD_I2C_SCL_LOW_PERIOD_M (0x000001FFU)
 #define LP_I2C0_I2C_SCL_LOW_PERIOD_I2C_SCL_LOW_PERIOD_S (0)
@@ -360,22 +359,19 @@ Clock
 #define LP_I2C0_I2C_SCL_START_HOLD_TIME_S (0)
 #define LP_I2C0_I2C_SCL_START_HOLD_TIME_V(v) (((v) << 0) & 0x000001FFU)
 
-// Configures the delay between the positive
-edge of SCL and the negative edge of SDA
+// Configures the delay between the positive edge of SCL and the negative edge of SDA
 #define LP_I2C0_I2C_SCL_RSTART_SETUP_REG ((volatile uint32_t *)(LP_I2C0_BASE + 0x44))
 #define LP_I2C0_I2C_SCL_RSTART_SETUP_TIME_M (0x000001FFU)
 #define LP_I2C0_I2C_SCL_RSTART_SETUP_TIME_S (0)
 #define LP_I2C0_I2C_SCL_RSTART_SETUP_TIME_V(v) (((v) << 0) & 0x000001FFU)
 
-// Configures the delay after the SCL clock
-edge for a stop condition
+// Configures the delay after the SCL clock edge for a stop condition
 #define LP_I2C0_I2C_SCL_STOP_HOLD_REG ((volatile uint32_t *)(LP_I2C0_BASE + 0x48))
 #define LP_I2C0_I2C_SCL_STOP_HOLD_TIME_M (0x000001FFU)
 #define LP_I2C0_I2C_SCL_STOP_HOLD_TIME_S (0)
 #define LP_I2C0_I2C_SCL_STOP_HOLD_TIME_V(v) (((v) << 0) & 0x000001FFU)
 
-// Configures the delay between the SDA and
-SCL positive edge for a stop condition
+// Configures the delay between the SDA and SCL positive edge for a stop condition
 #define LP_I2C0_I2C_SCL_STOP_SETUP_REG ((volatile uint32_t *)(LP_I2C0_BASE + 0x4C))
 #define LP_I2C0_I2C_SCL_STOP_SETUP_TIME_M (0x000001FFU)
 #define LP_I2C0_I2C_SCL_STOP_SETUP_TIME_S (0)

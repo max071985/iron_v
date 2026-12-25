@@ -12,11 +12,14 @@
 #define USB_SERIAL_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include "regs/usb_device.h"
 
-/* Default non-blocking transmission timeout cycles (~320,000 cycles at 160MHz ~= 2ms) */
-#define USB_SERIAL_DEFAULT_TX_TIMEOUT_CYCLES   320000U
+/* Longest wait for the host to take a packet, and the time between two attempts at a host that does not */
+#define USB_SERIAL_TX_WAIT_MS                  5U
+#define USB_SERIAL_TX_KICK_MS                  100U
+#define USB_SERIAL_TX_WAIT_MAX_POLLS           100000U   /* ends the wait should the system timer stand still */
 
 /* CDC-ACM Endpoint 1 Hardware Buffer Size */
 #define USB_SERIAL_EP1_FIFO_SIZE               64U
@@ -24,14 +27,8 @@
 /* Interrupt status clear mask (clears all pending raw interrupt flags) */
 #define USB_SERIAL_INT_ALL_CLR_MASK            0xFFFFFFFFU
 
-/* USB-Serial-JTAG Device Hardware Structure */
+/* Transfer counters */
 typedef struct {
-    volatile uint32_t *ep1_reg;       /* 0x6000F000 */
-    volatile uint32_t *ep1_conf_reg;  /* 0x6000F004 */
-    volatile uint32_t *int_raw_reg;   /* 0x6000F008 */
-    volatile uint32_t *int_ena_reg;   /* 0x6000F010 */
-    volatile uint32_t *int_clr_reg;   /* 0x6000F014 */
-    uint32_t tx_timeout_cycles;
     uint32_t tx_dropped_bytes;
     uint32_t tx_bytes_total;
     uint32_t rx_bytes_total;
@@ -48,7 +45,7 @@ typedef enum {
 /* Initialize USB-Serial-JTAG peripheral clock in PCR and configure hardware device */
 void usb_serial_init(void);
 
-/* Transmit character with cycle-bounded timeout protection */
+/* Waits up to USB_SERIAL_TX_WAIT_MS for the host; dropped if it does not read */
 int usb_serial_putc_blocking(char c);
 
 /* Non-blocking character transmission (returns immediately if buffer unavailable) */

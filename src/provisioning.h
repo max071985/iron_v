@@ -36,7 +36,7 @@ extern "C" {
 #define PROV_HANDOVER_DELAY_US           15000000ULL   /* portal shows the result before the SoftAP goes */
 #define PROV_PORTAL_JOIN_DELAY_US        1000000ULL    /* let the save reply out before the radio retunes */
 #define PROV_US_PER_SECOND               1000000ULL
-#define PROV_SCAN_REFRESH_PARAM          "refresh"     /* GET /api/wifi/scan?refresh=1 rescans */
+#define PROV_SCAN_MIN_INTERVAL_US        10000000ULL   /* between two scans asked for over HTTP */
 
 /* Setup mode (REV-15): setup SoftAP opened by the button on a provisioned board. It closes once
  * it has been unused (no client connected, no portal join) for the idle timeout, at the latest
@@ -70,7 +70,8 @@ typedef enum {
     PROV_ERR_SSID_EMPTY          = -4,
     PROV_ERR_PASS_TOO_SHORT      = -5,
     PROV_ERR_NOT_FOUND           = -6,
-    PROV_ERR_BUFFER_TOO_SMALL    = -7
+    PROV_ERR_BUFFER_TOO_SMALL    = -7,
+    PROV_ERR_WIFI                = -8
 } provisioning_status_t;
 
 /* Station join driven by provisioning (portal save, boot with saved credentials) */
@@ -215,9 +216,12 @@ const char           *provisioning_auth_mode_to_str(uint8_t auth_mode);
 void provisioning_print_status(void);
 void provisioning_print_scan(void);
 
+bool provisioning_request_from_setup_ap(void);
+
 /* Embedded HTTP Route Handlers */
 void provisioning_http_handler_setup(const char *query_params, char *response_body, size_t max_len);
 void provisioning_http_handler_scan(const char *query_params, char *response_body, size_t max_len);
+void provisioning_http_handler_rescan(const char *query_params, char *response_body, size_t max_len);
 void provisioning_http_handler_configure(const char *query_params, char *response_body, size_t max_len);
 void provisioning_http_handler_status(const char *query_params, char *response_body, size_t max_len);
 void provisioning_http_handler_credentials(const char *query_params, char *response_body, size_t max_len);

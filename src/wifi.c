@@ -12,6 +12,7 @@
 #include "section.h"
 #include "gdma.h"
 #include "modem.h"
+#include "power.h"
 #include "string.h"
 #include "net.h"
 #include "dhcp.h"
@@ -97,11 +98,17 @@ static wifi_telemetry_t s_wifi_telemetry = {
 };
 
 static bool s_wifi_initialized = false;
+/* A failed driver init is not repeated: it may have left blob tasks and blocks in the adapter heap,
+ * which a second wifi_os_adapter_init() would reset under them. Cleared by a reboot */
+static bool s_wifi_init_failed = false;
 
 
 #if !defined(__riscv)
 static uint8_t s_host_last_tx[PACKET_BUFFER_SIZE];
 static wifi_host_tx_hook_t s_host_tx_hook = NULL;
+static int32_t s_host_init_err = 0;
+static uint32_t s_host_init_resets = 0U;
+static int32_t s_host_ap_err = 0;
 static uint16_t s_host_last_tx_len = 0U;
 static wifi_tx_if_t s_host_last_tx_if = WIFI_TX_IF_AP;
 #endif
@@ -529,8 +536,50 @@ static void wifi_set_world_safe_country(void)
 }
 #endif
 
+/* Another try after a failed driver init starts from a reset: see s_wifi_init_failed */
+static void wifi_init_retry_by_reset(void)
+{
+    uint32_t v = power_read_retained_store(WIFI_INIT_RESET_STORE);
+    uint32_t resets = ((v & ~WIFI_INIT_RESET_COUNT_MASK) == WIFI_INIT_RESET_MAGIC)
+                          ? (v & WIFI_INIT_RESET_COUNT_MASK) : 0U;
+    if (resets >= WIFI_INIT_MAX_RESETS)
+    {
+        return;
+    }
+    resets++;
+    (void)power_write_retained_store(WIFI_INIT_RESET_STORE, WIFI_INIT_RESET_MAGIC | resets);
+#if defined(__riscv)
+    console_puts("[Wi-Fi] ERROR: driver init failed; software reset ");
+    put_dec(resets);
+    console_puts(" of ");
+    put_dec(WIFI_INIT_MAX_RESETS);
+    console_puts("\r\n");
+    console_flush();
+    wdt_restart_system();
+#else
+    s_host_init_resets++;
+#endif
+}
+
+static wifi_status_t wifi_init_failed(void)
+{
+    wifi_init_retry_by_reset();
+
+    s_wifi_init_failed = true;
+    s_wifi_initialized = false;
+    s_wifi_telemetry.state = WIFI_STATE_OFF;
+#if defined(__riscv)
+    console_puts("[Wi-Fi] ERROR: driver init failed again; no Wi-Fi until a power cycle\r\n");
+#endif
+    return WIFI_ERR_DRIVER;
+}
+
 wifi_status_t wifi_init(void)
 {
+    if (s_wifi_init_failed)
+    {
+        return WIFI_ERR_DRIVER;
+    }
 #if defined(__riscv)
     if (s_wifi_initialized && s_vendor_wifi_inited)
     {
@@ -578,13 +627,10 @@ wifi_status_t wifi_init(void)
         cfg.nvs_enable = 1;
         cfg.feature_caps &= ~(CONFIG_FEATURE_FTM_INITIATOR_BIT);
         console_puts("[wifi] calling esp_wifi_init_internal...\r\n");
-        lp_wdt_feed();
-        lp_wdt_disable();
-        wdt_disable();
+        /* TIMG0 stays armed (5 s; the call takes well under 1 s): a hang in the blob resets */
+        wdt_feed();
         esp_err_t err = esp_wifi_init_internal(&cfg);
-        wdt_enable();
-        lp_wdt_enable();
-        lp_wdt_feed();
+        wdt_feed();
         console_puts("[wifi] esp_wifi_init_internal err=");
         put_dec((uint32_t)err);
         console_puts("\r\n");
@@ -612,12 +658,73 @@ wifi_status_t wifi_init(void)
             wifi_os_adapter_register_wpa_stubs();
             s_vendor_wifi_inited = true;
         }
+        else
+        {
+            return wifi_init_failed();
+        }
+    }
+#else
+    if (s_host_init_err != 0)
+    {
+        return wifi_init_failed();
     }
 #endif
 
+    (void)power_write_retained_store(WIFI_INIT_RESET_STORE, 0U);
     return WIFI_OK;
 }
 
+/* SoftAP start that the driver refused: no AP state stays set */
+static wifi_status_t wifi_ap_failed(const char *call, int32_t err)
+{
+#if defined(__riscv)
+    console_puts("[Wi-Fi] ERROR: SoftAP not started, ");
+    console_puts(call);
+    console_puts(" err=");
+    put_dec((uint32_t)err);
+    console_puts("\r\n");
+    esp_wifi_stop();
+    esp_wifi_set_mode(WIFI_MODE_STA);
+#else
+    (void)call;
+    (void)err;
+#endif
+    s_wifi_ap_running = false;
+    s_wifi_ap_stations = 0U;
+    s_wifi_sta_keep_ap = false;
+    s_wifi_sta_connected = false;
+    s_wifi_telemetry.state = WIFI_STATE_IDLE;
+
+    uint8_t sta_mac[WIFI_MAC_ADDR_LEN];
+    if (wifi_get_mac_addr(sta_mac) == WIFI_OK)
+    {
+        net_set_mac(sta_mac);
+    }
+    return WIFI_ERR_DRIVER;
+}
+
+
+void wifi_ssid_printable(const char *ssid, char out[WIFI_MAX_SSID_LEN + 1U])
+{
+    size_t n = 0U;
+    while (n < WIFI_MAX_SSID_LEN && ssid[n] != '\0')
+    {
+        uint8_t c = (uint8_t)ssid[n];
+        out[n++] = (c < WIFI_SSID_PRINT_MIN || c > WIFI_SSID_PRINT_MAX) ? '?' : (char)c;
+    }
+    out[n] = '\0';
+}
+
+void wifi_print_ssid(const char *ssid)
+{
+#if defined(__riscv)
+    char safe[WIFI_MAX_SSID_LEN + 1U];
+    wifi_ssid_printable(ssid, safe);
+    console_puts(safe);
+#else
+    (void)ssid;
+#endif
+}
 
 /* ========================================================================= */
 /* Zero-Copy Packet Reception & Transmission                                 */
@@ -729,6 +836,22 @@ wifi_status_t wifi_tx_packet(wifi_tx_if_t ifx, const uint8_t *payload, uint16_t 
 }
 
 #if !defined(__riscv)
+void wifi_host_set_driver_errors(int32_t init_err, int32_t ap_err)
+{
+    s_host_init_err = init_err;
+    s_host_ap_err = ap_err;
+    s_wifi_init_failed = false;
+    if (init_err != 0)
+    {
+        s_wifi_initialized = false;
+    }
+}
+
+uint32_t wifi_host_init_resets(void)
+{
+    return s_host_init_resets;
+}
+
 void wifi_host_set_tx_hook(wifi_host_tx_hook_t hook)
 {
     s_host_tx_hook = hook;
@@ -834,9 +957,9 @@ wifi_status_t wifi_scan(const char *ssid, uint8_t channel, bool passive, uint32_
         return WIFI_ERR_OUT_OF_BOUNDS;
     }
 
-    if (!s_wifi_initialized)
+    if (!s_wifi_initialized && wifi_init() != WIFI_OK)
     {
-        wifi_init();
+        return WIFI_ERR_DRIVER;
     }
 
 #if defined(__riscv)
@@ -944,7 +1067,7 @@ wifi_status_t wifi_scan(const char *ssid, uint8_t channel, bool passive, uint32_
     if (ssid != NULL && ssid[0] != '\0')
     {
         console_puts(" for SSID '");
-        console_puts(ssid);
+        wifi_print_ssid(ssid);
         console_puts("'");
     }
     console_puts("...\r\n");
@@ -1031,7 +1154,7 @@ wifi_status_t wifi_scan(const char *ssid, uint8_t channel, bool passive, uint32_
             console_puts("  #");
             put_dec((uint32_t)(i + 1U));
             console_puts(": '");
-            console_puts((char *)recs[i].ssid);
+            wifi_print_ssid((char *)recs[i].ssid);
             console_puts("' Chan=");
             put_dec((uint32_t)recs[i].primary);
             console_puts(" RSSI=");
@@ -1127,7 +1250,7 @@ static void wifi_promiscuous_rx_callback(void *buf, wifi_promiscuous_pkt_type_t 
                     if (ssid_buf[0] != '\0')
                     {
                         console_puts(" SSID='");
-                        console_puts(ssid_buf);
+                        wifi_print_ssid(ssid_buf);
                         console_puts("'");
                     }
                     console_puts("\r\n");
@@ -1142,9 +1265,9 @@ static void wifi_promiscuous_rx_callback(void *buf, wifi_promiscuous_pkt_type_t 
 FLASH_TEXT_ATTR
 wifi_status_t wifi_sniffer(uint8_t channel, uint32_t duration_sec)
 {
-    if (!s_wifi_initialized)
+    if (!s_wifi_initialized && wifi_init() != WIFI_OK)
     {
-        wifi_init();
+        return WIFI_ERR_DRIVER;
     }
 
 #if defined(__riscv)
@@ -1299,9 +1422,9 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
         return WIFI_ERR_OUT_OF_BOUNDS;
     }
 
-    if (!s_wifi_initialized)
+    if (!s_wifi_initialized && wifi_init() != WIFI_OK)
     {
-        wifi_init();
+        return WIFI_ERR_DRIVER;
     }
 
     modem_enable_wifi_clocks();
@@ -1326,13 +1449,13 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
         {
             esp_wifi_stop();
         }
+        s_wifi_ap_running = false;      /* only AP_START sets it again */
+        s_wifi_telemetry.state = WIFI_STATE_IDLE;
 
         esp_err_t err_mode = esp_wifi_set_mode(WIFI_MODE_AP);
         if (err_mode != 0)
         {
-            console_puts("[Wi-Fi] WARN: set_mode AP err=");
-            put_dec((uint32_t)err_mode);
-            console_puts("\r\n");
+            return wifi_ap_failed("set_mode", (int32_t)err_mode);
         }
         esp_wifi_set_ps(WIFI_PS_NONE);
         esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
@@ -1378,9 +1501,7 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
         esp_err_t err_cfg = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
         if (err_cfg != 0)
         {
-            console_puts("[Wi-Fi] WARN: set_config AP err=");
-            put_dec((uint32_t)err_cfg);
-            console_puts("\r\n");
+            return wifi_ap_failed("set_config", (int32_t)err_cfg);
         }
 
         console_puts("[Wi-Fi] Starting AP stack...\r\n");
@@ -1389,9 +1510,7 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
         esp_err_t err_start = esp_wifi_start();
         if (err_start != 0)
         {
-            console_puts("[Wi-Fi] WARN: esp_wifi_start err=");
-            put_dec((uint32_t)err_start);
-            console_puts("\r\n");
+            return wifi_ap_failed("esp_wifi_start", (int32_t)err_start);
         }
         esp_wifi_set_ps(WIFI_PS_NONE);
 
@@ -1411,9 +1530,7 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
         wifi_fence();
 
         uint64_t start_wait = systimer_get_us();
-        while (!s_wifi_ap_running &&
-               s_wifi_telemetry.state != WIFI_STATE_AP_ACTIVE &&
-               (systimer_get_us() - start_wait) < WIFI_STA_START_TIMEOUT_US)
+        while (!s_wifi_ap_running && (systimer_get_us() - start_wait) < WIFI_STA_START_TIMEOUT_US)
         {
             wdt_feed();
             lp_wdt_feed();
@@ -1427,9 +1544,17 @@ wifi_status_t wifi_start_ap(const char *ssid, const char *password, uint8_t chan
     }
 #else
     (void)password;
+    if (s_host_ap_err != 0 && s_host_ap_err != WIFI_HOST_AP_NO_EVENT)
+    {
+        return wifi_ap_failed("host", s_host_ap_err);
+    }
+    s_wifi_ap_running = (s_host_ap_err == 0);
 #endif
+    if (!s_wifi_ap_running)
+    {
+        return wifi_ap_failed("no AP_START event", 0);
+    }
 
-    s_wifi_ap_running = true;
     s_wifi_telemetry.state = WIFI_STATE_AP_ACTIVE;
     s_wifi_sta_keep_ap = false;
     s_wifi_ap_stations = 0U;
@@ -1609,9 +1734,9 @@ static wifi_status_t wifi_sta_begin(const char *ssid, const char *password, uint
         return WIFI_ERR_INVALID_ARG;
     }
 
-    if (!s_wifi_initialized)
+    if (!s_wifi_initialized && wifi_init() != WIFI_OK)
     {
-        wifi_init();
+        return WIFI_ERR_DRIVER;
     }
 
     keep_ap = keep_ap && s_wifi_ap_running;
@@ -1721,7 +1846,7 @@ static wifi_status_t wifi_sta_begin(const char *ssid, const char *password, uint
         wifi_fence();
 
         console_puts("[Wi-Fi] Connecting to '");
-        console_puts(ssid);
+        wifi_print_ssid(ssid);
         if (channel > 0U)
         {
             console_puts("' on channel ");
@@ -1930,15 +2055,8 @@ wifi_status_t wifi_start_sta(const char *ssid, const char *password)
 FLASH_TEXT_ATTR
 wifi_status_t wifi_stop_sta(void)
 {
-#if defined(__riscv)
-    if (s_vendor_wifi_inited)
-    {
-        esp_wifi_disconnect();
-    }
-#endif
-    s_wifi_telemetry.state = WIFI_STATE_IDLE;
-    s_wifi_sta_connected = false;
-    return WIFI_OK;
+    /* The blob's STA stays started: IDLE here would block the next join's EAPOL frames (wifi_tx_packet) */
+    return wifi_sta_end_attempt();
 }
 
 FLASH_TEXT_ATTR

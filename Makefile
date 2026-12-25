@@ -25,6 +25,23 @@ else
   Q :=
 endif
 
+# `clean` together with other goals (make clean all): one make per goal, in the order given. In a
+# single run -j would delete $(BUILD) while the other goals write it, and the configuration headers
+# generated while this file is read would be gone before they are used. Command-line variables
+# (PROFILE=, BUILD=) reach each run.
+ifneq ($(and $(filter clean,$(MAKECMDGOALS)),$(filter-out clean,$(MAKECMDGOALS))),)
+
+.NOTPARALLEL:
+.PHONY: $(MAKECMDGOALS)
+
+$(firstword $(MAKECMDGOALS)):
+	@for g in $(MAKECMDGOALS); do $(Q)$(MAKE)$(Q) --no-print-directory $$g || exit 1; done
+
+$(filter-out $(firstword $(MAKECMDGOALS)),$(MAKECMDGOALS)):
+	@:
+
+else
+
 ifeq ($(origin CROSS_COMPILE),undefined)
 CROSS_COMPILE := $(shell \
 	if command -v riscv64-unknown-elf-gcc >/dev/null 2>&1; then \
@@ -97,7 +114,7 @@ ALL_MODULES = $(sort $(notdir $(patsubst %/module.mk,%,$(wildcard src/modules/*/
 include $(wildcard src/modules/*/module.mk)
 
 # Goals that need no profile configuration; every other goal builds $(PROFILE)
-NO_PROFILE_GOALS = clean host-test test profiles monitor erase_flash
+NO_PROFILE_GOALS = clean host-test host-test-asan test profiles monitor erase_flash
 ifneq ($(filter-out $(NO_PROFILE_GOALS),$(or $(MAKECMDGOALS),all)),)
   ifeq ($(wildcard $(PROFILE_FILE)),)
     $(error PROFILE=$(PROFILE): no $(PROFILE_FILE) (profiles: $(PROFILES)))
@@ -118,15 +135,16 @@ CFLAGS = -march=rv32imac_zicsr_zifencei -mabi=ilp32 -ffreestanding -nostdlib -Os
 DEPFLAGS = -MMD -MP
 
 # Host test build: native compiler, stub LP image (tests/host/), no cross toolchain needed.
-# Host tests always build with the defaults and every module (tests/host/config_gen.h), never with .config
+# Host tests always build with the defaults and every module (tests/host/config_gen.h), never with .config.
+# -fno-builtin: calls reach the project's own string functions instead of being folded by the compiler
 HOST_CC ?= gcc
-HOST_CFLAGS = -O2 -fno-tree-loop-distribute-patterns -Wall -Wextra -Werror -Itests/host -Isrc $(foreach m,$(ALL_MODULES),-Isrc/modules/$(m)) -I$(WEB_GEN_DIR)
+HOST_CFLAGS = -O2 -fno-builtin -fno-tree-loop-distribute-patterns -Wall -Wextra -Werror -Itests/host -Isrc $(foreach m,$(ALL_MODULES),-Isrc/modules/$(m)) -I$(WEB_GEN_DIR)
 
 # Linker flags; the main-stack budget comes from the profile (MAIN_STACK_MIN)
 LDFLAGS = -T ld/link.ld -T ld/rom/esp32c6.rom.ld -T ld/rom/esp32c6.rom.phy.ld -T ld/rom/esp32c6.rom.pp.ld -T ld/rom/esp32c6.rom.net80211.ld -T ld/rom/esp32c6.rom.coexist.ld -Llibs/esp32c6 -nostdlib -Wl,--wrap=ram_set_chan_freq_sw_start -Wl,--defsym=MAIN_STACK_MIN_SIZE=$(PROFILE_MAIN_STACK_MIN)
 
 # The core: in every image
-CORE_SRCS = src/crt0.S src/trap_entry.S src/task_switch.S src/main.c src/string.c src/utils.c src/clock.c src/mmu.c src/wdt.c src/trap.c src/panic.c src/interrupt.c src/dpc.c src/usb_serial.c src/uart.c src/console.c src/timer.c src/arena.c src/systimer.c src/task.c src/pmp.c src/lp_core.c src/power.c src/gpio.c src/gdma.c src/modem.c src/wifi.c src/net.c src/tcp.c src/dhcp.c src/wifi_os_adapter.c src/wifi_regulatory.c src/wifi_ftm_cal.c src/wifi_phy_data.c src/http_server.c src/shell.c src/efuse.c src/ota.c src/nvs.c src/provisioning.c src/wpa2_client.c src/wpa_ie.c src/mdns.c src/wifi_link.c src/button.c src/looptime.c src/flash_rom.c src/sha1_hw.c src/hw_rng.c src/json_lite.c src/api_v1.c src/memstat.c src/module.c src/device.c
+CORE_SRCS = src/crt0.S src/trap_entry.S src/task_switch.S src/main.c src/string.c src/utils.c src/format.c src/clock.c src/mmu.c src/wdt.c src/trap.c src/panic.c src/interrupt.c src/dpc.c src/usb_serial.c src/uart.c src/console.c src/line_edit.c src/timer.c src/arena.c src/systimer.c src/task.c src/pmp.c src/lp_core.c src/power.c src/gpio.c src/gdma.c src/modem.c src/wifi.c src/net.c src/tcp.c src/dhcp.c src/wifi_os_adapter.c src/wifi_regulatory.c src/wifi_ftm_cal.c src/wifi_phy_data.c src/http_server.c src/shell.c src/efuse.c src/ota.c src/nvs.c src/provisioning.c src/wpa2_client.c src/wpa_ie.c src/mdns.c src/wifi_link.c src/button.c src/looptime.c src/flash_rom.c src/sha1_hw.c src/hw_rng.c src/json_lite.c src/api_v1.c src/memstat.c src/module.c src/device.c
 
 # Sources that only make sense on the target (startup, traps, console, timers, scheduler,
 # the on-board self-test). Everything else is also compiled into the host tests.
@@ -180,7 +198,7 @@ else
 endif
 endif
 
-.PHONY: all flash erase_flash monitor clean test host-test elf-test profiles
+.PHONY: all flash erase_flash monitor clean test host-test host-test-asan elf-test profiles
 all: $(BIN)
 
 # The LP image header is generated into $(LP_DIR) (shared by all profiles); a leftover copy in src/ would shadow it
@@ -290,6 +308,11 @@ host-test: $(HOST_TEST_BIN)
 	@$(PYTHON) scripts/gen_web.py --self-test $(WEB_SRC)
 	@./$(HOST_TEST_BIN)
 
+# The host tests under AddressSanitizer and UBSan (not with MinGW); the first report stops the run
+host-test-asan:
+	@$(Q)$(MAKE)$(Q) --no-print-directory host-test HOST_DIR=$(BUILD)/host-asan \
+		HOST_CC="$(HOST_CC) -fsanitize=address,undefined -fno-sanitize-recover=all -g"
+
 # ELF/BIN checks of one profile's image (layout, budgets, which modules are linked)
 elf-test: $(ELF) $(MAP) $(BIN) $(HOST_TEST_BIN)
 	@$(PYTHON) tests/test_runner.py --elf $(ELF) --bin $(BIN) --host-test $(HOST_TEST_BIN) --objdump $(OBJDUMP) \
@@ -310,3 +333,5 @@ clean:
 
 # Optional local, untracked targets (e.g. docs)
 -include local.mk
+
+endif   # one goal, or several without clean

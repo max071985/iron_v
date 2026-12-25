@@ -129,6 +129,49 @@ void shell_get_health_telemetry(system_health_telemetry_t *out_telem)
     wifi_get_telemetry(&wtel);
     out_telem->wifi_packets_rx = wtel.rx_packets;
     out_telem->wifi_packets_tx = wtel.tx_packets;
+
+    out_telem->reset_cause = (uint32_t)wdt_get_reset_cause();
+    size_t heap_used = 0U;
+    size_t heap_peak = 0U;
+    wifi_os_adapter_get_heap_stats(&heap_used, NULL, &heap_peak);
+    out_telem->wifi_heap_used = (uint32_t)heap_used;
+    out_telem->wifi_heap_peak = (uint32_t)heap_peak;
+    wifi_os_adapter_get_fault_stats(&out_telem->wifi_alloc_failures, &out_telem->wifi_timers_peak,
+                                    &out_telem->wifi_timers_refused);
+}
+
+uint32_t shell_health_problems(const system_health_telemetry_t *h)
+{
+    uint32_t problems = 0U;
+    switch ((soc_reset_cause_t)h->reset_cause)
+    {
+        case RESET_CAUSE_MWDT0_CORE:
+        case RESET_CAUSE_MWDT1_CORE:
+        case RESET_CAUSE_RWDT_CORE:
+        case RESET_CAUSE_MWDT0_CPU:
+        case RESET_CAUSE_RWDT_CPU:
+        case RESET_CAUSE_RWDT_SYSTEM:
+        case RESET_CAUSE_MWDT1_CPU:
+        case RESET_CAUSE_SUPER_WATCHDOG:
+        case RESET_CAUSE_BROWNOUT:
+            problems |= SHELL_HEALTH_WDT_RESET;
+            break;
+        default:
+            break;
+    }
+    if (h->dpc_queue_drops != 0U)
+    {
+        problems |= SHELL_HEALTH_DPC_DROPS;
+    }
+    if (h->wifi_alloc_failures != 0U)
+    {
+        problems |= SHELL_HEALTH_HEAP_FAILURES;
+    }
+    if (h->wifi_timers_refused != 0U)
+    {
+        problems |= SHELL_HEALTH_TIMERS_REFUSED;
+    }
+    return problems;
 }
 
 void shell_print_health(void)
@@ -153,13 +196,31 @@ void shell_print_health(void)
 
     console_puts("  Watchdog Status:    ");
     put_dec(h.wdt_feeds_total);
-    console_puts(" feeds delivered (0 watchdog resets)\r\n");
+    console_puts(" feeds delivered (last reset: ");
+    console_puts(wdt_get_reset_cause_desc((soc_reset_cause_t)h.reset_cause));
+    console_puts(")\r\n");
 
     console_puts("  Memory Invariant:   Used: ");
     put_dec(h.arena_bytes_used);
     console_puts(" B | Free: ");
     put_dec(h.arena_bytes_free);
-    console_puts(" B (Zero dynamic heap leaks)\r\n");
+    console_puts(" B (static arenas)\r\n");
+
+    console_puts("  Wi-Fi Heap:         Used: ");
+    put_dec(h.wifi_heap_used);
+    console_puts(" B | Peak: ");
+    put_dec(h.wifi_heap_peak);
+    console_puts(" B | Failed: ");
+    put_dec(h.wifi_alloc_failures);
+    console_puts("\r\n");
+
+    console_puts("  Wi-Fi Timer Slots:  Peak: ");
+    put_dec(h.wifi_timers_peak);
+    console_puts("/");
+    put_dec(WIFI_MAX_ACTIVE_TIMERS);
+    console_puts(" | Refused: ");
+    put_dec(h.wifi_timers_refused);
+    console_puts("\r\n");
 
     console_puts("  DPC Queue Drops:    ");
     put_dec(h.dpc_queue_drops);
@@ -190,7 +251,21 @@ void shell_print_health(void)
     put_dec(s_shell_telemetry.unknown_commands);
     console_puts(")\r\n");
 
-    console_puts("  Stability Verdict:  [ PASS - 100% HEALTHY ]\r\n");
+    uint32_t problems = shell_health_problems(&h);
+    console_puts("  Stability Verdict:  ");
+    if (problems == 0U)
+    {
+        console_puts("[ PASS ] no fault recorded since boot\r\n");
+    }
+    else
+    {
+        console_puts("[ FAIL ]");
+        if (problems & SHELL_HEALTH_WDT_RESET) console_puts(" watchdog/brownout reset;");
+        if (problems & SHELL_HEALTH_DPC_DROPS) console_puts(" DPC drops;");
+        if (problems & SHELL_HEALTH_HEAP_FAILURES) console_puts(" Wi-Fi heap exhausted;");
+        if (problems & SHELL_HEALTH_TIMERS_REFUSED) console_puts(" timer slots exhausted;");
+        console_puts("\r\n");
+    }
     console_puts("=====================================================\r\n");
 }
 
@@ -229,8 +304,6 @@ void shell_print_help(void)
     console_puts("  tasks               - Show cooperative coroutine scheduler tasks & status\r\n");
     console_puts("  loop [reset|pbkdf2] - Main-loop latency, per-client budgets, flash IRQ-off windows\r\n");
     console_puts("  pmp                 - Show RISC-V PMP & HP_APM memory protection status\r\n");
-    console_puts("  peek <hex_addr>     - Read 32-bit word from hex address\r\n");
-    console_puts("  poke <addr> <val>   - Write 32-bit hex value to address\r\n");
     console_puts("  ecall               - Trigger controlled M-mode software trap (ECALL)\r\n");
     console_puts("  panic               - Trigger illegal instruction exception to test panic dump\r\n");
     console_puts("  timer [start|stop]  - Show or control periodic timer telemetry\r\n");
@@ -256,6 +329,7 @@ void shell_print_help(void)
     console_puts("                      anything else as text; quote the value (\"...\") to keep digits as text\r\n");
     console_puts("  prov [status|scan|set|get|clear|setup [on|off]] - Wi-Fi provisioning; setup = setup SoftAP (BOOT long press)\r\n");
     console_puts("  sta [status|connect|disconnect|mdns|eapol] - WPA2 Station & mDNS Client\r\n");
+    console_puts("                      names and passphrases with spaces go in quotes: prov set \"My Net\" \"pass word\"\r\n");
     console_puts("  seal                - Run Golden Master system-wide integrity seal audit\r\n");
 
     /* Commands of the modules linked into this image (REV-33) */
@@ -400,7 +474,7 @@ void shell_print_info(void)
     console_puts(" APB:     ");
     put_dec(clk.apb_mhz);
     console_puts(" MHz\r\n");
-    console_puts(" Memory:  HP SRAM 512KB (Harvard Split)\r\n");
+    console_puts(" Memory:  HP SRAM 512KB (code and data)\r\n");
     console_puts(" Flash:   8 MB SPI NOR Flash (DIO @ 80M)\r\n");
 
     wdt_supervisor_t wdt;
@@ -699,6 +773,23 @@ int shell_parse_uint(char **str, uint32_t *out)
     return 0;
 }
 
+/* True if a `gpio set|get|dir|pull` argument names a pin the shell must not touch */
+static bool shell_gpio_refused(char *subcmd)
+{
+    static const char *const words[] = { "set", "get", "dir", "pull" };
+    for (uint32_t i = 0U; i < sizeof(words) / sizeof(words[0]); i++)
+    {
+        size_t len = strlen(words[i]);
+        if (strncmp(subcmd, words[i], len) == 0)
+        {
+            char *args = subcmd + len;
+            uint32_t pin = 0U;
+            return shell_parse_uint(&args, &pin) && !gpio_pin_usable(pin);
+        }
+    }
+    return false;
+}
+
 #define SHELL_U32_HEX_MAX_DIGITS 8U
 
 /* True when the whole token is one number that fits in 32 bits: decimal, or 0x with at most 8 hex digits */
@@ -728,6 +819,68 @@ static int shell_token_is_u32(const char *token)
     }
     skip_space(&p);
     return *p == '\0';
+}
+
+/* Takes the next argument of a command: a word, or text in double quotes, which may hold spaces (it
+ * ends at the first quote followed by a space or the end). 1: in out; 0: none left; -1: unfinished
+ * quote, or longer than out holds (never cut: the rest would be taken for the next argument) */
+static int shell_next_arg(char **args, char *out, size_t out_size)
+{
+    char *p = *args;
+    while (*p == ' ') p++;
+    out[0] = '\0';
+    if (*p == '\0')
+    {
+        return 0;
+    }
+    bool quoted = (*p == '"');
+    if (quoted) p++;
+    size_t len = 0U;
+    while (*p != '\0' && !(quoted ? (*p == '"' && (p[1] == ' ' || p[1] == '\0')) : (*p == ' ')))
+    {
+        if (len >= out_size - 1U)
+        {
+            out[0] = '\0';
+            return -1;
+        }
+        out[len++] = *p++;
+    }
+    if (quoted && *p++ != '"')
+    {
+        out[0] = '\0';
+        return -1;
+    }
+    out[len] = '\0';
+    *args = p;
+    return 1;
+}
+
+/* Nothing but spaces is left of the command line */
+static bool shell_args_done(const char *args)
+{
+    while (*args == ' ') args++;
+    return *args == '\0';
+}
+
+/* Optional channel number, the last argument: false if it is anything else */
+static bool shell_last_channel(char *args, uint8_t *channel)
+{
+    char text[3];
+    int got = shell_next_arg(&args, text, sizeof(text));
+    if (got == 1)
+    {
+        uint32_t val = 0U;
+        for (const char *p = text; *p != '\0'; p++)
+        {
+            if (*p < '0' || *p > '9')
+            {
+                return false;
+            }
+            val = val * 10U + (uint32_t)(*p - '0');
+        }
+        *channel = (uint8_t)val;
+    }
+    return got >= 0 && shell_args_done(args);
 }
 
 void shell_execute(char *input_buffer)
@@ -895,7 +1048,15 @@ void shell_execute(char *input_buffer)
 
             char val_str[NVS_VAL_MAX_LEN];
             nvs_status_t rc = nvs_get_str(key, val_str, sizeof(val_str));
-            if (rc == NVS_OK)
+            if (nvs_key_is_secret(key))
+            {
+                uint32_t val_u32 = 0U;
+                bool found = (rc == NVS_OK) || (nvs_get_u32(key, &val_u32) == NVS_OK);
+                console_puts(found ? "NVS [" : "Key '");
+                console_puts(key);
+                console_puts(found ? "] = " NVS_SECRET_MASK "\r\n" : "' not found in NVS.\r\n");
+            }
+            else if (rc == NVS_OK)
             {
                 console_puts("NVS [");
                 console_puts(key);
@@ -1020,77 +1181,6 @@ void shell_execute(char *input_buffer)
     else if (strncmp(input_buffer, "seal", 4) == 0 || strncmp(input_buffer, "golden", 6) == 0)
     {
         golden_master_print_report();
-    }
-    else if (strncmp(input_buffer, "peek", 4) == 0 && (input_buffer[4] == ' ' || input_buffer[4] == '\0'))
-    {
-        uint32_t addr = 0;
-        char *arg = input_buffer + 4;
-        if (s_htoi(&arg, &addr))
-        {
-            mem_access_t access = check_mem_access(addr);
-            if (access == MEM_ACCESS_INVALID)
-            {
-                console_puts("ERROR: Address ");
-                put_hex(addr);
-                console_puts(" is out of bounds or not 4-byte aligned. Read rejected.\r\n");
-            }
-            else
-            {
-                uint32_t val = *(volatile uint32_t *)(uintptr_t)addr;
-                console_puts("[");
-                put_hex(addr);
-                console_puts("] = ");
-                put_hex(val);
-                if (access == MEM_ACCESS_READONLY)
-                {
-                    console_puts(" (READ-ONLY)");
-                }
-                else if (access == MEM_ACCESS_MMIO)
-                {
-                    console_puts(" (MMIO)");
-                }
-                console_puts("\r\n");
-            }
-        }
-        else
-        {
-            console_puts("Usage: peek <hex_address>\r\n");
-        }
-    }
-    else if (strncmp(input_buffer, "poke", 4) == 0 && (input_buffer[4] == ' ' || input_buffer[4] == '\0'))
-    {
-        uint32_t addr = 0, val = 0;
-        char *arg = input_buffer + 4;
-        if (s_htoi(&arg, &addr) && s_htoi(&arg, &val))
-        {
-            mem_access_t access = check_mem_access(addr);
-            if (access == MEM_ACCESS_INVALID)
-            {
-                console_puts("ERROR: Address ");
-                put_hex(addr);
-                console_puts(" is out of bounds or not 4-byte aligned. Write rejected.\r\n");
-            }
-            else if (access == MEM_ACCESS_READONLY)
-            {
-                console_puts("ERROR: Address ");
-                put_hex(addr);
-                console_puts(" is in READ-ONLY memory. Write prohibited to prevent crash/corruption.\r\n");
-            }
-            else
-            {
-                *(volatile uint32_t *)(uintptr_t)addr = val;
-                FENCE();
-                console_puts("Written [");
-                put_hex(addr);
-                console_puts("] = ");
-                put_hex(val);
-                console_puts("\r\n");
-            }
-        }
-        else
-        {
-            console_puts("Usage: poke <hex_address> <hex_value>\r\n");
-        }
     }
     else if (strcmp(input_buffer, "ecall") == 0)
     {
@@ -1673,7 +1763,11 @@ void shell_execute(char *input_buffer)
         char *subcmd = input_buffer + 4;
         while (*subcmd == ' ') subcmd++;
 
-        if (strncmp(subcmd, "set", 3) == 0)
+        if (shell_gpio_refused(subcmd))
+        {
+            console_puts("GPIO pin refused: 12-13 are USB, 24-30 the SPI flash, pins above 30 do not exist\r\n");
+        }
+        else if (strncmp(subcmd, "set", 3) == 0)
         {
             char *args = subcmd + 3;
             while (*args == ' ') args++;
@@ -2144,31 +2238,15 @@ void shell_execute(char *input_buffer)
                 char ssid_buf[WIFI_MAX_SSID_LEN + 1U] = {0};
                 uint8_t chan = WIFI_DEFAULT_AP_CHANNEL;
 
-                if (*p != '\0')
+                if (shell_next_arg(&p, ssid_buf, sizeof(ssid_buf)) < 0 || !shell_last_channel(p, &chan))
                 {
-                    uint32_t idx = 0U;
-                    while (*p != '\0' && *p != ' ' && idx < WIFI_MAX_SSID_LEN)
-                    {
-                        ssid_buf[idx++] = *p++;
-                    }
-                    ssid_buf[idx] = '\0';
-
-                    while (*p == ' ') p++;
-                    if (*p >= '0' && *p <= '9')
-                    {
-                        chan = (uint8_t)(*p - '0');
-                        p++;
-                        if (*p >= '0' && *p <= '9')
-                        {
-                            chan = (uint8_t)(chan * 10U + (*p - '0'));
-                            p++;
-                        }
-                    }
+                    console_puts("Usage: wifi ap start [ssid|\"ssid\"] [channel]\r\n");
+                    return;
                 }
 
                 const char *use_ssid = (ssid_buf[0] != '\0') ? ssid_buf : WIFI_DEFAULT_AP_SSID;
                 console_puts("Starting SoftAP (SSID: '");
-                console_puts(use_ssid);
+                wifi_print_ssid(use_ssid);
                 console_puts("', Channel: ");
                 put_dec((uint32_t)chan);
                 console_puts(")...\r\n");
@@ -2237,7 +2315,7 @@ void shell_execute(char *input_buffer)
                 console_puts("SoftAP Status: ");
                 console_puts(active ? "ACTIVE\r\n" : "INACTIVE\r\n");
                 console_puts("  SSID:        ");
-                console_puts(wifi_get_ap_ssid());
+                wifi_print_ssid(wifi_get_ap_ssid());
                 console_puts("\r\n  Channel:     ");
                 put_dec((uint32_t)wifi_get_ap_channel());
 #if defined(__riscv)
@@ -2878,26 +2956,11 @@ void shell_execute(char *input_buffer)
             char *args = subcmd + 3;
             while (*args == ' ') args++;
             char ssid[PROVISIONING_MAX_SSID_LEN + 1U];
-            char pass[PROVISIONING_MAX_PASS_LEN + 1U];
-            memset(ssid, 0, sizeof(ssid));
-            memset(pass, 0, sizeof(pass));
+            char pass[PROVISIONING_MAX_PASSPHRASE_LEN + 1U];
+            bool parsed = shell_next_arg(&args, ssid, sizeof(ssid)) == 1 &&
+                          shell_next_arg(&args, pass, sizeof(pass)) >= 0 && shell_args_done(args);
 
-            size_t sidx = 0U;
-            while (*args != ' ' && *args != '\0' && sidx < sizeof(ssid) - 1U)
-            {
-                ssid[sidx++] = *args++;
-            }
-            ssid[sidx] = '\0';
-            while (*args == ' ') args++;
-
-            size_t pidx = 0U;
-            while (*args != ' ' && *args != '\0' && pidx < sizeof(pass) - 1U)
-            {
-                pass[pidx++] = *args++;
-            }
-            pass[pidx] = '\0';
-
-            if (ssid[0] != '\0')
+            if (parsed && ssid[0] != '\0')
             {
                 provisioning_status_t rc = provisioning_set_credentials(ssid, pass);
                 if (rc == PROV_OK)
@@ -2907,7 +2970,7 @@ void shell_execute(char *input_buffer)
                         console_puts("Warning: flash write failed, not saved yet (will retry).\r\n");
                     }
                     console_puts("Provisioning credentials saved to NVS for SSID: '");
-                    console_puts(ssid);
+                    wifi_print_ssid(ssid);
                     console_puts("'\r\n");
                 }
                 else
@@ -2919,7 +2982,8 @@ void shell_execute(char *input_buffer)
             }
             else
             {
-                console_puts("Usage: prov set <ssid> [passphrase]\r\n");
+                console_puts("Usage: prov set <ssid> [passphrase]  (quote values with spaces; "
+                             "SSID up to 32, passphrase up to 63 characters)\r\n");
             }
         }
         else if (strncmp(subcmd, "get", 3) == 0)
@@ -2929,7 +2993,7 @@ void shell_execute(char *input_buffer)
             {
                 console_puts("Configured Wi-Fi Credentials:\r\n");
                 console_puts("  SSID:        '");
-                console_puts(creds.ssid);
+                wifi_print_ssid(creds.ssid);
                 console_puts("'\r\n");
                 console_puts("  Provisioned: YES\r\n");
             }
@@ -2986,36 +3050,11 @@ void shell_execute(char *input_buffer)
             while (*args == ' ') args++;
             char ssid[WPA2_MAX_SSID_LEN + 1U];
             char pass[WPA2_MAX_PASS_LEN + 1U];
-            memset(ssid, 0, sizeof(ssid));
-            memset(pass, 0, sizeof(pass));
-
-            size_t sidx = 0U;
-            while (*args != ' ' && *args != '\0' && sidx < sizeof(ssid) - 1U)
-            {
-                ssid[sidx++] = *args++;
-            }
-            ssid[sidx] = '\0';
-            while (*args == ' ') args++;
-
-            size_t pidx = 0U;
-            while (*args != ' ' && *args != '\0' && pidx < sizeof(pass) - 1U)
-            {
-                pass[pidx++] = *args++;
-            }
-            pass[pidx] = '\0';
-
-            while (*args == ' ') args++;
             uint8_t chan = 0U;
-            if (*args >= '0' && *args <= '9')
-            {
-                chan = (uint8_t)(*args++ - '0');
-                if (*args >= '0' && *args <= '9')
-                {
-                    chan = (uint8_t)(chan * 10U + (*args++ - '0'));
-                }
-            }
+            bool parsed = shell_next_arg(&args, ssid, sizeof(ssid)) == 1 &&
+                          shell_next_arg(&args, pass, sizeof(pass)) >= 0 && shell_last_channel(args, &chan);
 
-            if (ssid[0] != '\0')
+            if (parsed && ssid[0] != '\0')
             {
                 size_t plen = strlen(pass);
                 if (plen < 8U || plen > 64U)
@@ -3025,7 +3064,7 @@ void shell_execute(char *input_buffer)
                 else
                 {
                     console_puts("Initiating WPA2-PSK connection to '");
-                    console_puts(ssid);
+                    wifi_print_ssid(ssid);
                     if (chan > 0U)
                     {
                         console_puts("' (channel ");
@@ -3047,7 +3086,7 @@ void shell_execute(char *input_buffer)
             }
             else
             {
-                console_puts("Usage: sta connect <ssid> <passphrase> [channel]\r\n");
+                console_puts("Usage: sta connect <ssid> <passphrase> [channel]  (quote values with spaces)\r\n");
             }
         }
         else if (strncmp(subcmd, "disconnect", 10) == 0)

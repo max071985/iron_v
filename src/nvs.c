@@ -40,22 +40,24 @@ typedef struct __attribute__((packed, aligned(4))) {
     uint32_t magic;             /* NVS_SECTOR_MAGIC (0x4E565331) */
     uint32_t seq;               /* Monotonic write sequence counter */
     uint32_t entry_count;       /* Total active valid entries */
-    uint32_t commit;            /* CRC over the entry CRCs; 0 in sectors written by older firmware */
+    uint32_t commit;            /* commit_value() of the entries; 0 in sectors written by older firmware */
     uint32_t crc32;             /* Header integrity CRC32 */
 } nvs_sector_hdr_t;
 
-/* The store lives in one of two sectors. A commit rewrites the other one and writes its header
- * last, so the live copy stays intact until the new one has been read back. */
-#define NVS_SECTOR_COUNT        (2U)
+/* The store lives in one sector; commits rotate over NVS_SECTOR_COUNT of them to spread the wear. A
+ * commit rewrites the one after the live copy and writes its header last, so the live copy stays
+ * intact until the new one has been read back. */
 #define NVS_NO_SECTOR           (NVS_SECTOR_COUNT)
 #define NVS_COMMIT_LEGACY       (0U)
 #define NVS_READ_ATTEMPTS       (3U)
+#define NVS_BLANK_CHUNK_WORDS   (64U)     /* divides the sector size */
 
 /* What one sector holds, as found at load */
 typedef struct {
     bool     present;           /* header verified */
     bool     complete;          /* every entry verified too */
     bool     legacy;            /* written without a commit field */
+    bool     scrub;             /* older copies must be erased */
     uint32_t seq;
     uint32_t count;
 } nvs_sector_info_t;
@@ -77,13 +79,20 @@ static uint32_t          s_flash_crc = 0U;
 static nvs_commit_gate_t s_commit_gate = NULL;
 static uint32_t          s_live_sector = NVS_NO_SECTOR;
 static bool              s_read_failed = false;     /* a sector could not be read: no writes */
-static bool              s_scrub_pending = false;   /* erase the old copy after the next commit */
+static bool              s_flash_unsure = false;    /* a commit failed: flash may differ from s_flash_crc */
+/* Older copies hold deleted values. The live header says so (s_live_scrub), which lets a boot finish
+ * the job; nvs_tick() looks at one sector per call. */
+static bool              s_scrub_pending = false;
+static bool              s_live_scrub = false;
+static uint32_t          s_scrub_next = 0U;
+static bool              s_scrub_failed = false;    /* a sector of this pass could not be erased */
+static uint64_t          s_scrub_wait_us = 0U;
 static uint64_t          s_retry_delay_us = 0U;     /* non-zero after a failed commit */
 static uint64_t          s_retry_at_us = 0U;
 static bool              s_retry_armed = false;
 
 #if !defined(__riscv)
-/* Host Mock of the two NVS sectors, with fault injection */
+/* Host Mock of the NVS sectors, with fault injection */
 #define MOCK_NO_FAULT           (UINT32_MAX)
 
 static uint8_t s_mock_nvs_flash[NVS_SECTOR_COUNT][NVS_FLASH_SECTOR_SIZE];
@@ -267,10 +276,12 @@ static uint32_t entry_offset(uint32_t sector, uint32_t index)
     return sector_offset(sector) + sizeof(nvs_sector_hdr_t) + (index * sizeof(nvs_entry_t));
 }
 
-/* The commit field for the CRC of an entry image; NVS_COMMIT_LEGACY is reserved */
-static uint32_t commit_value(uint32_t image_crc)
+/* The commit field for the CRC of an entry image; NVS_COMMIT_LEGACY is reserved. The inverted CRC
+ * marks a copy whose predecessors must be erased. */
+static uint32_t commit_value(uint32_t image_crc, bool scrub)
 {
-    return (image_crc == NVS_COMMIT_LEGACY) ? 1U : image_crc;
+    uint32_t value = scrub ? ~image_crc : image_crc;
+    return (value == NVS_COMMIT_LEGACY) ? 1U : value;
 }
 
 /* Reads back what was just written, one entry at a time */
@@ -315,7 +326,7 @@ static nvs_status_t commit_failed(void)
     return NVS_ERR_FLASH_IO;
 }
 
-/* Commit Entire In-Memory State to the sector that does not hold the live copy */
+/* Commit Entire In-Memory State to the sector after the live copy */
 static nvs_status_t flush_cache_to_flash(void)
 {
     if (s_read_failed)
@@ -323,14 +334,14 @@ static nvs_status_t flush_cache_to_flash(void)
         return commit_failed();   /* the unreadable sector may hold the newest copy */
     }
 
-    uint32_t target = (s_live_sector == 0U) ? 1U : 0U;
+    uint32_t target = (s_live_sector == NVS_NO_SECTOR) ? 0U : (s_live_sector + 1U) % NVS_SECTOR_COUNT;
     uint32_t image_crc = cache_image_crc();
     nvs_sector_hdr_t hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = NVS_SECTOR_MAGIC;
     hdr.seq = s_sector_seq + 1U;
     hdr.entry_count = s_active_entries_count;
-    hdr.commit = commit_value(image_crc);
+    hdr.commit = commit_value(image_crc, s_scrub_pending);
     hdr.crc32 = calc_crc32(&hdr, offsetof(nvs_sector_hdr_t, crc32));
 
     /* Entries first, header last: a sector with a header is completely written */
@@ -350,22 +361,22 @@ static nvs_status_t flush_cache_to_flash(void)
     }
     if (res != NVS_OK)
     {
+        /* A copy reported as failed must not win at the next boot; clearing its magic needs no erase */
+        uint32_t cleared = 0U;
+        (void)flash_write(sector_offset(target), &cleared, sizeof(cleared));
+        s_flash_unsure = true;
         return commit_failed();
     }
 
     s_live_sector = target;
     s_sector_seq = hdr.seq;
     s_flash_crc = image_crc;
+    s_flash_unsure = false;
+    s_live_scrub = s_scrub_pending;
+    s_scrub_next = 0U;
+    s_scrub_failed = false;
+    s_scrub_wait_us = 0U;
     s_stats.commits_count++;
-
-    if (s_scrub_pending)
-    {
-        if (flash_erase_sector(sector_offset(1U - target)) != NVS_OK)
-        {
-            return commit_failed();
-        }
-        s_scrub_pending = false;
-    }
 
     s_dirty = false;
     s_dirty_seen = false;
@@ -400,7 +411,7 @@ nvs_status_t nvs_commit(void)
     {
         return NVS_OK;
     }
-    if (!s_scrub_pending && cache_image_crc() == s_flash_crc)
+    if (!s_flash_unsure && (!s_scrub_pending || s_live_scrub) && cache_image_crc() == s_flash_crc)
     {
         s_dirty = false;
         s_dirty_seen = false;
@@ -422,10 +433,62 @@ bool nvs_commit_pending(void)
     return s_dirty;
 }
 
+static bool sector_is_blank(uint32_t sector)
+{
+    uint32_t words[NVS_BLANK_CHUNK_WORDS];
+    for (uint32_t pos = 0U; pos < NVS_FLASH_SECTOR_SIZE; pos += sizeof(words))
+    {
+        if (flash_read(sector_offset(sector) + pos, words, sizeof(words)) != NVS_OK)
+        {
+            return false;
+        }
+        for (uint32_t i = 0U; i < NVS_BLANK_CHUNK_WORDS; i++)
+        {
+            if (words[i] != UINT32_MAX)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* At most one erase per call: each blocks the main loop for some 40 ms */
+static void scrub_step(uint64_t now_us)
+{
+    if (!s_scrub_pending || s_read_failed || now_us < s_scrub_wait_us ||
+        (s_commit_gate != NULL && s_commit_gate()))
+    {
+        return;
+    }
+    if (s_scrub_next == s_live_sector)
+    {
+        s_scrub_next++;
+    }
+    if (s_scrub_next < NVS_SECTOR_COUNT)
+    {
+        if (!sector_is_blank(s_scrub_next) && flash_erase_sector(sector_offset(s_scrub_next)) != NVS_OK)
+        {
+            s_scrub_failed = true;   /* go on: the other sectors can still be erased */
+        }
+        s_scrub_next++;
+        return;
+    }
+    s_scrub_next = 0U;
+    if (s_scrub_failed)
+    {
+        s_scrub_failed = false;
+        s_scrub_wait_us = now_us + NVS_RETRY_MIN_US;
+        return;
+    }
+    s_scrub_pending = false;
+}
+
 void nvs_tick(uint64_t now_us)
 {
     if (!s_dirty)
     {
+        scrub_step(now_us);
         return;
     }
     if (!s_dirty_seen)
@@ -495,6 +558,7 @@ static nvs_status_t read_retry(uint32_t offset, void *dest, size_t len)
 static bool entry_is_valid(const nvs_entry_t *ent)
 {
     return ent->magic == NVS_MAGIC && ent->flags == NVS_FLAG_VALID &&
+           ent->val_len <= NVS_VAL_MAX_LEN && ent->key[NVS_KEY_MAX_LEN - 1U] == '\0' &&
            ent->crc32 == calc_crc32(ent, offsetof(nvs_entry_t, crc32));
 }
 
@@ -531,9 +595,9 @@ static nvs_status_t scan_sector(uint32_t sector, nvs_sector_info_t *info)
         all_valid = all_valid && entry_is_valid(&ent);
         sums[i + 1U] = ent.crc32;
     }
-    info->complete = all_valid &&
-                     (info->legacy ||
-                      hdr.commit == commit_value(calc_crc32(sums, sizeof(uint32_t) * (hdr.entry_count + 1U))));
+    uint32_t image_crc = calc_crc32(sums, sizeof(uint32_t) * (hdr.entry_count + 1U));
+    info->scrub = !info->legacy && hdr.commit == commit_value(image_crc, true);
+    info->complete = all_valid && (info->legacy || info->scrub || hdr.commit == commit_value(image_crc, false));
     return NVS_OK;
 }
 
@@ -569,7 +633,12 @@ nvs_status_t nvs_init(void)
     s_dirty = false;
     s_dirty_seen = false;
     s_read_failed = false;
+    s_flash_unsure = false;
     s_scrub_pending = false;
+    s_live_scrub = false;
+    s_scrub_next = 0U;
+    s_scrub_failed = false;
+    s_scrub_wait_us = 0U;
     s_retry_delay_us = 0U;
     s_retry_armed = false;
     memset(&s_stats, 0, sizeof(s_stats));
@@ -579,21 +648,30 @@ nvs_status_t nvs_init(void)
     s_live_sector = NVS_NO_SECTOR;
 
     /* Nothing is written here: a blank or damaged partition is replaced by the first real change */
-    nvs_sector_info_t info[NVS_SECTOR_COUNT];
+    nvs_sector_info_t best;
+    memset(&best, 0, sizeof(best));
+    uint32_t live = 0U;
     for (uint32_t i = 0U; i < NVS_SECTOR_COUNT; i++)
     {
-        if (scan_sector(i, &info[i]) != NVS_OK)
+        nvs_sector_info_t info;
+        if (scan_sector(i, &info) != NVS_OK)
         {
             s_read_failed = true;
         }
+        else if (sector_preferred(&info, &best))
+        {
+            best = info;
+            live = i;
+        }
     }
 
-    uint32_t live = sector_preferred(&info[1], &info[0]) ? 1U : 0U;
-    if (info[live].present)
+    if (best.present)
     {
         s_live_sector = live;
-        s_sector_seq = info[live].seq;
-        for (uint32_t i = 0U; i < info[live].count; i++)
+        s_sector_seq = best.seq;
+        s_live_scrub = best.scrub;
+        s_scrub_pending = best.scrub;   /* the erasing may have been interrupted */
+        for (uint32_t i = 0U; i < best.count; i++)
         {
             nvs_entry_t ent;
             if (read_retry(entry_offset(live, i), &ent, sizeof(ent)) != NVS_OK)
@@ -877,7 +955,7 @@ nvs_status_t nvs_erase_key(const char *key)
 
     s_active_entries_count--;
     memset(&s_nvs_cache[s_active_entries_count], 0, sizeof(nvs_entry_t));
-    s_scrub_pending = true;   /* the previous copy still holds the deleted value */
+    s_scrub_pending = true;   /* older copies still hold the deleted value */
 
     return nvs_mark_dirty();
 }
@@ -891,7 +969,7 @@ nvs_status_t nvs_erase_all(void)
     memset(s_nvs_cache, 0, sizeof(s_nvs_cache));
     s_active_entries_count = 0U;
     s_dirty = true;
-    s_scrub_pending = true;   /* the previous copy still holds the old values, passwords included */
+    s_scrub_pending = true;   /* older copies still hold the old values, passwords included */
     return flush_cache_to_flash();
 }
 
@@ -918,7 +996,7 @@ void nvs_print_stats(void)
     nvs_get_stats(&st);
 
     console_puts("================ Non-Volatile Storage (NVS) Telemetry ================\r\n");
-    console_puts("  Partition Origin:   0x00790000 (2 x 4 KB sectors, alternating)\r\n");
+    console_puts("  Partition Origin:   0x00790000 (32 x 4 KB sectors, rotating)\r\n");
     console_puts("  Active Keys:        ");
     put_dec(st.total_keys);
     console_puts(" / ");
@@ -950,8 +1028,17 @@ void nvs_print_stats(void)
     put_dec(st.commit_max_hold_us / (uint32_t)US_PER_MS);
     console_puts(" ms, Pending=");
     console_puts(s_dirty ? "yes" : "no");
+    console_puts(", Erasing old copies=");
+    console_puts(s_scrub_pending ? "yes" : "no");
     console_puts("\r\n");
     console_puts("======================================================================\r\n");
+}
+
+bool nvs_key_is_secret(const char *key)
+{
+    size_t len = strlen(key);
+    size_t suffix = strlen(NVS_SECRET_KEY_SUFFIX);
+    return len >= suffix && strcmp(key + len - suffix, NVS_SECRET_KEY_SUFFIX) == 0;
 }
 
 __attribute__((section(".flash.text")))
@@ -972,7 +1059,11 @@ void nvs_print_keys(void)
             console_puts((const char *)s_nvs_cache[i].key);
             console_puts(" = ");
 
-            if (s_nvs_cache[i].type == NVS_TYPE_U32)
+            if (nvs_key_is_secret((const char *)s_nvs_cache[i].key))
+            {
+                console_puts(NVS_SECRET_MASK);
+            }
+            else if (s_nvs_cache[i].type == NVS_TYPE_U32)
             {
                 uint32_t v = 0U;
                 memcpy(&v, s_nvs_cache[i].val, sizeof(uint32_t));

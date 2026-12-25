@@ -35,6 +35,33 @@ static inline bool wdt_progress_recent(uint64_t now_us, uint64_t last_progress_u
     return (now_us - last_progress_us) < WDT_PROGRESS_LIMIT_US;
 }
 
+/* A task that waits for work in one known place marks every pass there; round-robin lets it run on
+ * every main-loop iteration, so an idle task marks all the time. Blocked: no mark for
+ * WDT_TASK_LIMIT_US of main-loop time. A long iteration counts as WDT_TASK_STEP_MAX_US only,
+ * because the task cannot run during it. */
+#define WDT_TASK_LIMIT_US               60000000ULL
+#define WDT_TASK_STEP_MAX_US            10000ULL
+
+typedef struct {
+    uint32_t marks;
+    uint64_t last_us;
+    uint64_t silent_us;
+} wdt_task_watch_t;
+
+static inline bool wdt_task_blocked(wdt_task_watch_t *w, uint32_t marks, uint64_t now_us)
+{
+    uint64_t step_us = now_us - w->last_us;
+    w->last_us = now_us;
+    if (marks != w->marks)
+    {
+        w->marks = marks;
+        w->silent_us = 0ULL;
+        return false;
+    }
+    w->silent_us += (step_us < WDT_TASK_STEP_MAX_US) ? step_us : WDT_TASK_STEP_MAX_US;
+    return w->silent_us >= WDT_TASK_LIMIT_US;
+}
+
 /* Watchdog stage timeout actions (TRM Table 15.2-1) */
 typedef enum {
     WDT_ACTION_NO_EFFECT    = 0,
@@ -99,6 +126,9 @@ void wdt_enable(void);
 void lp_wdt_feed(void);
 void lp_wdt_disable(void);
 void lp_wdt_enable(void);
+
+/* Software system reset, as after a panic; flush the console first */
+void wdt_restart_system(void) __attribute__((noreturn));
 
 /* Query supervisor telemetry */
 void wdt_get_status(wdt_supervisor_t *status);

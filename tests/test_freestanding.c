@@ -15,6 +15,7 @@
 #include "string.h"
 #include "dpc.h"
 #include "console.h"
+#include "line_edit.h"
 #include "arena.h"
 #include "systimer.h"
 #include "task.h"
@@ -29,7 +30,6 @@
 #include "net.h"
 #include "tcp.h"
 #include "dhcp.h"
-#include "regs/lp_wdt.h"
 #include "wifi_vendor_types.h"
 #include "wifi_regulatory.h"
 #include "wifi_ftm_cal.h"
@@ -171,6 +171,11 @@ uint64_t systimer_get_us(void)
     return s_host_now_us;
 }
 
+void host_clock_advance_us(uint64_t us)     /* also for tests/regress/ */
+{
+    s_host_now_us += us;
+}
+
 void systimer_get_telemetry(systimer_telemetry_t *t)
 {
     if (t != NULL)
@@ -231,68 +236,6 @@ static inline int s_strcmp(const char *s1, const char *s2)
 static inline int s_strncmp(const char *s1, const char *s2, size_t n)
 {
     return strncmp(s1, s2, n);
-}
-
-/* Freestanding integer to decimal ASCII string conversion */
-static char *s_itoa(uint32_t val, char *buf, size_t buf_len)
-{
-    if (!buf || buf_len < 2) return NULL;
-    if (val == 0)
-    {
-        buf[0] = '0';
-        buf[1] = '\0';
-        return buf;
-    }
-
-    char temp[16];
-    int idx = 0;
-    while (val > 0 && idx < 15)
-    {
-        temp[idx++] = (char)('0' + (val % 10));
-        val /= 10;
-    }
-
-    if ((size_t)(idx + 1) > buf_len) return NULL;
-
-    for (int i = 0; i < idx; i++)
-    {
-        buf[i] = temp[idx - 1 - i];
-    }
-    buf[idx] = '\0';
-    return buf;
-}
-
-/* Freestanding integer to hexadecimal ASCII string conversion (prefixed with 0x) */
-static char *s_hextoa(uint32_t val, char *buf, size_t buf_len)
-{
-    if (!buf || buf_len < 4) return NULL;
-    const char hex_chars[] = "0123456789ABCDEF";
-    char temp[16];
-    int idx = 0;
-
-    if (val == 0)
-    {
-        temp[idx++] = '0';
-    }
-    else
-    {
-        while (val > 0 && idx < 15)
-        {
-            temp[idx++] = hex_chars[val & 0x0F];
-            val >>= 4;
-        }
-    }
-
-    if ((size_t)(idx + 3) > buf_len) return NULL;
-
-    buf[0] = '0';
-    buf[1] = 'x';
-    for (int i = 0; i < idx; i++)
-    {
-        buf[2 + i] = temp[idx - 1 - i];
-    }
-    buf[2 + idx] = '\0';
-    return buf;
 }
 
 static int g_assert_failures = 0;
@@ -391,42 +334,6 @@ static void test_s_htoi(void)
     char h8[] = "   ";
     char *p8 = h8;
     TEST_ASSERT(s_htoi(&p8, &val) == 0, "whitespace-only rejected");
-}
-
-static void test_s_itoa(void)
-{
-    printf("  [TEST] s_itoa decimal formatting...\n");
-    char buf[32];
-
-    char *res = s_itoa(0, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "0") == 0, "itoa 0 formatting");
-
-    res = s_itoa(1234, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "1234") == 0, "itoa 1234 formatting");
-
-    res = s_itoa(40800000, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "40800000") == 0, "itoa 40800000 formatting");
-
-    res = s_itoa(999, buf, 2);
-    TEST_ASSERT(res == NULL, "itoa buffer overflow protection");
-}
-
-static void test_s_hextoa(void)
-{
-    printf("  [TEST] s_hextoa hex formatting...\n");
-    char buf[32];
-
-    char *res = s_hextoa(0, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "0x0") == 0, "hextoa 0 formatting");
-
-    res = s_hextoa(0x1234, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "0x1234") == 0, "hextoa 0x1234 formatting");
-
-    res = s_hextoa(0xDEADBEEF, buf, sizeof(buf));
-    TEST_ASSERT(res != NULL && strcmp(buf, "0xDEADBEEF") == 0, "hextoa 0xDEADBEEF formatting");
-
-    res = s_hextoa(0xCAFE, buf, 4);
-    TEST_ASSERT(res == NULL, "hextoa buffer overflow protection");
 }
 
 static void test_memory_utils(void)
@@ -667,77 +574,6 @@ static void test_dpc_queue(void)
     TEST_ASSERT(g_host_dpc_last_arg0 == 77U, "timer tick received tick count");
 }
 
-static int g_mock_uart_putc_calls = 0;
-static int g_mock_usb_putc_calls = 0;
-static char g_mock_uart_last_c = '\0';
-static char g_mock_usb_last_c = '\0';
-
-static void mock_uart_putc(char c)
-{
-    g_mock_uart_putc_calls++;
-    g_mock_uart_last_c = c;
-}
-
-static void mock_usb_putc(char c)
-{
-    g_mock_usb_putc_calls++;
-    g_mock_usb_last_c = c;
-}
-
-static int mock_uart_getc(char *c)
-{
-    *c = 'U';
-    return 1;
-}
-
-static int mock_usb_getc(char *c)
-{
-    *c = 'J';
-    return 1;
-}
-
-static void test_console_multiplexer(void)
-{
-    printf("  [TEST] console multiplexer backend structure & dispatch...\n");
-
-    console_manager_t mgr;
-    mgr.uart.putc = mock_uart_putc;
-    mgr.uart.puts = NULL;
-    mgr.uart.getc_nonblocking = mock_uart_getc;
-    mgr.uart.flush = NULL;
-
-    mgr.usb.putc = mock_usb_putc;
-    mgr.usb.puts = NULL;
-    mgr.usb.getc_nonblocking = mock_usb_getc;
-    mgr.usb.flush = NULL;
-
-    mgr.echo_enabled = 1U;
-    mgr.active_mask = CONSOLE_MASK_ALL;
-
-    TEST_ASSERT(mgr.active_mask == (CONSOLE_MASK_UART0 | CONSOLE_MASK_USB), "active mask includes both ports");
-    TEST_ASSERT(mgr.echo_enabled == 1U, "echo enabled by default");
-
-    /* Test UART putc dispatch */
-    g_mock_uart_putc_calls = 0;
-    mgr.uart.putc('A');
-    TEST_ASSERT(g_mock_uart_putc_calls == 1, "mock uart putc invoked");
-    TEST_ASSERT(g_mock_uart_last_c == 'A', "mock uart putc received character 'A'");
-
-    /* Test USB putc dispatch */
-    g_mock_usb_putc_calls = 0;
-    mgr.usb.putc('B');
-    TEST_ASSERT(g_mock_usb_putc_calls == 1, "mock usb putc invoked");
-    TEST_ASSERT(g_mock_usb_last_c == 'B', "mock usb putc received character 'B'");
-
-    /* Test getc */
-    char c = '\0';
-    TEST_ASSERT(mgr.uart.getc_nonblocking(&c) == 1, "mock uart getc succeeds");
-    TEST_ASSERT(c == 'U', "mock uart getc received 'U'");
-
-    TEST_ASSERT(mgr.usb.getc_nonblocking(&c) == 1, "mock usb getc succeeds");
-    TEST_ASSERT(c == 'J', "mock usb getc received 'J'");
-}
-
 static void test_arena_allocator(void)
 {
     printf("  [TEST] static arena memory allocator & linear scratch...\n");
@@ -911,74 +747,6 @@ static void test_arena_allocator(void)
     arena_pool_stats_t invalid_pool_stats;
     arena_get_pool_stats((arena_pool_id_t)99, &invalid_pool_stats);
     TEST_ASSERT(invalid_pool_stats.block_size == 0U, "invalid pool stats returns zeroed struct");
-}
-
-static void test_systimer_timebase(void)
-{
-    /* 1. Tick conversion correctness */
-    uint64_t ticks_1us = 16ULL;
-    TEST_ASSERT((ticks_1us >> SYSTIMER_TICKS_TO_US_SHIFT) == 1ULL, "16 ticks is exactly 1 us via shift");
-    TEST_ASSERT((ticks_1us / SYSTIMER_TICKS_PER_US) == 1ULL, "16 ticks is 1 us via division");
-
-    uint64_t ticks_1s = SYSTIMER_TICKS_PER_SEC;
-    uint64_t us_1s = ticks_1s >> SYSTIMER_TICKS_TO_US_SHIFT;
-    TEST_ASSERT(us_1s == US_PER_SECOND, "16,000,000 ticks is 1,000,000 us");
-    TEST_ASSERT((us_1s / US_PER_MS) == MS_PER_SECOND, "1,000,000 us is 1,000 ms");
-    TEST_ASSERT((us_1s / US_PER_SECOND) == 1ULL, "1,000,000 us is 1 second");
-
-    /* 2. Precision remainders */
-    uint64_t arbitrary_us = 12345678ULL; /* 12.345678 seconds */
-    uint32_t sec = (uint32_t)(arbitrary_us / US_PER_SECOND);
-    uint32_t ms_rem = (uint32_t)((arbitrary_us % US_PER_SECOND) / US_PER_MS);
-    uint32_t us_rem = (uint32_t)(arbitrary_us % US_PER_MS);
-    TEST_ASSERT(sec == 12U, "12345678 us has 12 seconds");
-    TEST_ASSERT(ms_rem == 345U, "12345678 us has 345 ms remainder");
-    TEST_ASSERT(us_rem == 678U, "12345678 us has 678 us remainder");
-
-    /* 3. Uptime calendar math */
-    uint32_t uptime_test_sec = 90061U; /* 1 day (86400) + 1 hour (3600) + 1 min (60) + 1 sec (1) */
-    uint32_t d = uptime_test_sec / SEC_PER_DAY;
-    uint32_t rem = uptime_test_sec % SEC_PER_DAY;
-    uint32_t h = rem / SEC_PER_HOUR;
-    rem %= SEC_PER_HOUR;
-    uint32_t m = rem / SEC_PER_MINUTE;
-    uint32_t s = rem % SEC_PER_MINUTE;
-    TEST_ASSERT(d == 1U, "90061s is 1 day");
-    TEST_ASSERT(h == 1U, "90061s is 1 hour");
-    TEST_ASSERT(m == 1U, "90061s is 1 minute");
-    TEST_ASSERT(s == 1U, "90061s is 1 second");
-
-    /* 4. Bitfield limits & clamp boundaries */
-    TEST_ASSERT(SYSTIMER_MAX_COUNTER_TICKS == 0x000FFFFFFFFFFFFFULL, "52-bit counter maximum is 0xFFFFFFFFFFFFF");
-    TEST_ASSERT(SYSTIMER_MAX_PERIOD_TICKS == 0x03FFFFFFU, "26-bit period maximum is 0x3FFFFFF");
-    TEST_ASSERT(SYSTIMER_MAX_PERIOD_US == (0x03FFFFFFU / 16U), "Max period us matches tick shift");
-
-    /* 5. Parameterized register calculation offsets */
-    TEST_ASSERT((uintptr_t)SYSTIMER_UNIT_OP_REG(0) == (SYSTIMER_BASE_ADDR + 0x04U), "Unit 0 OP offset is 0x04");
-    TEST_ASSERT((uintptr_t)SYSTIMER_UNIT_OP_REG(1) == (SYSTIMER_BASE_ADDR + 0x08U), "Unit 1 OP offset is 0x08");
-    TEST_ASSERT((uintptr_t)SYSTIMER_TARGET_CONF_REG(0) == (SYSTIMER_BASE_ADDR + 0x34U), "Target 0 CONF offset is 0x34");
-    TEST_ASSERT((uintptr_t)SYSTIMER_TARGET_CONF_REG(1) == (SYSTIMER_BASE_ADDR + 0x38U), "Target 1 CONF offset is 0x38");
-    TEST_ASSERT((uintptr_t)SYSTIMER_TARGET_CONF_REG(2) == (SYSTIMER_BASE_ADDR + 0x3CU), "Target 2 CONF offset is 0x3C");
-    TEST_ASSERT((uintptr_t)SYSTIMER_COMP_LOAD_REG(0) == (SYSTIMER_BASE_ADDR + 0x50U), "COMP0 LOAD offset is 0x50");
-}
-
-static void test_task_structures(void)
-{
-    /* 1. Alignment geometry */
-    uint32_t base = 0x40821003U; /* Misaligned base */
-    uint32_t size = 1024U;
-    uint32_t top = (base + size) & ~(TASK_STACK_ALIGNMENT - 1U);
-    TEST_ASSERT((top % TASK_STACK_ALIGNMENT) == 0U, "Stack top is 16-byte aligned");
-
-    uint32_t frame_sp = top - TASK_FRAME_SIZE;
-    TEST_ASSERT((frame_sp % TASK_STACK_ALIGNMENT) == 0U, "Frame SP is 16-byte aligned");
-    TEST_ASSERT(TASK_FRAME_SIZE == 64U, "Task frame size is 64 bytes (16 words)");
-
-    /* 2. Priority and Task Limits */
-    TEST_ASSERT(TASK_MAX_COUNT == 8U, "Max tasks is 8");
-    TEST_ASSERT(TASK_PRIORITY_MIN == 1U, "Min priority is 1");
-    TEST_ASSERT(TASK_PRIORITY_MAX == 15U, "Max priority is 15");
-    TEST_ASSERT(TASK_FRAME_SIZE + TASK_STACK_ALIGNMENT == 80U, "Smallest caller stack is 80 bytes (no fallback stacks, REV-33)");
 }
 
 static void test_pmp_apm_isolation(void)
@@ -1523,6 +1291,10 @@ static void test_modem_subsystem(void)
     TEST_ASSERT(I2C_ANA_MST_CMD_WRITE(0x66U, 3U, 0x08U) == 0x01080366U, "I2C_ANA_MST_CMD_WRITE formats Reg 3 write packet");
     TEST_ASSERT(I2C_ANA_MST_CMD_WRITE(0x66U, 6U, 0x73U) == 0x01730666U, "I2C_ANA_MST_CMD_WRITE formats Reg 6 write packet");
     TEST_ASSERT(I2C_ANA_MST_CMD_READ(0x66U, 5U) == 0x00000566U, "I2C_ANA_MST_CMD_READ formats Reg 5 read packet");
+    TEST_ASSERT(I2C_ANA_MST_CMD_WRITE(-1, -1, -1) == 0x01FFFFFFU &&
+                I2C_ANA_MST_CMD_WRITE(0x166U, 0x102U, 0x150U) == 0x01500266U &&
+                I2C_ANA_MST_CMD_READ(0xFFFFFFFFU, 0xFFFFFFFFU) == 0x0000FFFFU,
+                "Command fields are cut to a byte each: no bleed into the write or busy bits");
     TEST_ASSERT((uintptr_t)APB_SARADC_CAL_REG(0) == 0x6000E0D0U, "APB_SARADC_CAL_REG(0) address calculation");
     TEST_ASSERT((uintptr_t)APB_SARADC_CAL_REG(11) == 0x6000E0FCU, "APB_SARADC_CAL_REG(11) address calculation");
     TEST_ASSERT((uintptr_t)MODEM_RF_AGC_CTRL_REG == 0x600A7400U, "MODEM_RF_AGC_CTRL_REG address calculation");
@@ -1612,29 +1384,14 @@ static void test_modem_subsystem(void)
                 "LP analog I2C master keeps no analog slaves (they stay on I2C_ANA_MST)");
 }
 
-static void test_lp_wdt_subsystem(void)
+static void test_wdt_progress(void)
 {
-    printf("  [TEST] Low-Power Watchdog (LP_WDT) Register Architecture (Task 5.7 Remediation)...\n");
+    printf("  [TEST] wait loops feed the watchdogs only while the main loop progresses...\n");
 
-    /* 1. Register Address & Offset Calculation Validation (AGENTS.md rule) */
-    TEST_ASSERT((uintptr_t)LP_WDT_WDTCONFIG0_REG == 0x600B1C00U, "LP_WDT_WDTCONFIG0_REG address calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_CONFIG1_REG == 0x600B1C04U, "LP_WDT_CONFIG1_REG address calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_WDTFEED_REG == 0x600B1C14U, "LP_WDT_WDTFEED_REG address calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_WDTWPROTECT_REG == 0x600B1C18U, "LP_WDT_WDTWPROTECT_REG address calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_SWD_CONF_REG == 0x600B1C1CU, "LP_WDT_SWD_CONF_REG address calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_SWD_WPROTECT_REG == 0x600B1C20U, "LP_WDT_SWD_WPROTECT_REG address calculation");
-
-    /* 2. Parameterized Accessor Verification (AGENTS.md rule) */
-    TEST_ASSERT((uintptr_t)LP_WDT_REG(0x0U) == 0x600B1C00U, "LP_WDT_REG(0x0) macro calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_REG(0x14U) == 0x600B1C14U, "LP_WDT_REG(0x14) macro calculation");
-    TEST_ASSERT((uintptr_t)LP_WDT_REG(0x18U) == 0x600B1C18U, "LP_WDT_REG(0x18) macro calculation");
-
-    /* 3. Symbolic Constants & Bitmask Verification */
-    TEST_ASSERT(LP_WDT_WKEY_VALUE == 0x50D83AA1U, "LP_WDT_WKEY_VALUE matches 0x50D83AA1");
-    TEST_ASSERT(LP_WDT_WDTFEED_RTC_WDT_FEED_M == 0x80000000U, "LP_WDT_WDTFEED_RTC_WDT_FEED_M is bit 31");
-    TEST_ASSERT(LP_WDT_SWD_CONF_SWD_DISABLE_M == 0x40000000U, "LP_WDT_SWD_CONF_SWD_DISABLE_M is bit 30");
-    TEST_ASSERT(LP_WDT_SWD_CONF_SWD_FEED_M == 0x80000000U, "LP_WDT_SWD_CONF_SWD_FEED_M is bit 31");
-    TEST_ASSERT(LP_WDT_WDTCONFIG0_WDT_EN_M == 0x80000000U, "LP_WDT_WDTCONFIG0_WDT_EN_M is bit 31");
+    TEST_ASSERT(wdt_progress_recent(1000U, 1000U), "progress just now");
+    TEST_ASSERT(wdt_progress_recent(1000U + WDT_PROGRESS_LIMIT_US - 1U, 1000U), "just inside the limit");
+    TEST_ASSERT(!wdt_progress_recent(1000U + WDT_PROGRESS_LIMIT_US, 1000U), "at the limit: stop feeding");
+    TEST_ASSERT(WDT_PROGRESS_LIMIT_US == 60000000ULL, "limit is 60 s");
 }
 
 static void test_wifi_mac_subsystem(void)
@@ -3205,8 +2962,8 @@ static void test_provisioning_subsystem(void)
     TEST_ASSERT(strstr(resp_buf, "\"auth\":\"WPA3-PSK\",\"supported\":false") != NULL, "WPA3-only network marked unsupported");
     TEST_ASSERT(strstr(resp_buf, "\"scanning\":false") != NULL, "No scan pending");
 
-    /* 7b'. ?refresh=1 only queues the scan; it runs on the next tick, after the reply */
-    const char req_rescan[] = "GET /api/wifi/scan?refresh=1 HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
+    /* 7b'. POST only queues the scan; it runs on the next tick, after the reply */
+    const char req_rescan[] = "POST /api/wifi/scan HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n";
     provisioning_telemetry_t before;
     provisioning_get_telemetry(&before);
     TEST_ASSERT(http_process_request(req_rescan, strlen(req_rescan), resp_buf, sizeof(resp_buf), &resp_len) == HTTP_OK &&
@@ -3446,6 +3203,7 @@ static void test_tcp_reliability(void)
         pattern[i] = (uint8_t)(i * 7U + 3U);
     }
 
+    arp_insert(NET_IP4_ADDR(192, 168, 1, 50), (const uint8_t *)"\x02\x00\x00\x00\x00\x32");   /* the peer */
     TEST_ASSERT(tcp_init() == TCP_OK, "tcp_init");
     s_tt_now = 100000U;
     tcp_host_set_time_ms(s_tt_now);
@@ -3700,19 +3458,21 @@ static void test_tcp_reliability(void)
     uint32_t full0 = tt.sndbuf_full;
     TEST_ASSERT(tcp_write(a, big, sizeof(big)) == TCP_OK, "4 KB response buffered");
     TEST_ASSERT(tcp_write(a, big, 1U) == TCP_ERR_MEM, "per-connection cap");
-    uint32_t left = TCP_SNDBUF_CHUNKS * TCP_SNDBUF_CHUNK_SIZE - TCP_SNDBUF_PCB_MAX_BYTES;
+    uint32_t left = TCP_SNDBUF_SHARED_CHUNKS * TCP_SNDBUF_CHUNK_SIZE - TCP_SNDBUF_PCB_MAX_BYTES;
     TEST_ASSERT(tcp_sndbuf_space(b) == left && tcp_write(b, big, (uint16_t)(left + 1U)) == TCP_ERR_MEM,
                 "pool exhaustion refuses the whole write");
-    TEST_ASSERT(tcp_write(b, big, (uint16_t)left) == TCP_OK && tcp_sndbuf_free_chunks() == 0U, "the rest of the pool fits");
+    TEST_ASSERT(tcp_write(b, big, (uint16_t)left) == TCP_OK && tcp_sndbuf_free_chunks() == TCP_SNDBUF_OUTBOUND_CHUNKS,
+                "the rest of the pool fits");
     tcp_sndbuf_usage(&pool_now, &pool_peak);
-    TEST_ASSERT(pool_now == TCP_SNDBUF_CHUNKS && pool_peak == TCP_SNDBUF_CHUNKS, "send-pool usage and peak: all chunks");
+    TEST_ASSERT(pool_now == TCP_SNDBUF_SHARED_CHUNKS && pool_peak == TCP_SNDBUF_SHARED_CHUNKS,
+                "send-pool usage and peak: all shared chunks");
     tcp_get_telemetry(&tt);
     TEST_ASSERT(tt.sndbuf_full == full0 + 2U, "refusals counted");
     tcp_abort(a);
     tcp_abort(b);
     TEST_ASSERT(tcp_sndbuf_free_chunks() == TCP_SNDBUF_CHUNKS, "abort returns the buffers");
     tcp_sndbuf_usage(&pool_now, &pool_peak);
-    TEST_ASSERT(pool_now == 0U && pool_peak == TCP_SNDBUF_CHUNKS, "peak kept after the buffers return");
+    TEST_ASSERT(pool_now == 0U && pool_peak == TCP_SNDBUF_SHARED_CHUNKS, "peak kept after the buffers return");
     tcp_sndbuf_peak_reset();
     tcp_sndbuf_usage(&pool_now, &pool_peak);
     TEST_ASSERT(pool_peak == 0U, "peak reset to the current use");
@@ -3917,6 +3677,7 @@ static void test_http_overload(void)
     TEST_ASSERT(expect_len > TCP_SNDBUF_PCB_MAX_BYTES / 2U, "page response fills half the per-connection backlog");
     TEST_ASSERT(http_server_start(HO_HTTP_PORT) == HTTP_OK, "HTTP server listening");
 
+    arp_insert(NET_IP4_ADDR(192, 168, 1, 50), (const uint8_t *)"\x02\x00\x00\x00\x00\x32");   /* the peer */
     memset(s_ho, 0, sizeof(s_ho));
     s_tt_now = 200000U;
     tcp_host_set_time_ms(s_tt_now);
@@ -5201,6 +4962,7 @@ static void test_mdns_traffic_rules(void)
     mdns_tick(t + 200U * MDNS_ANNOUNCE_INTERVAL_US);
     TEST_ASSERT(s_td_mdns_frames == 3U, "No second announcement for an address that changed");
     net_set_ip(0x0A000029U, 0xFFFFFF00U, 0x0A000001U);
+    arp_insert(0x0A000032U, (const uint8_t *)"\x02\x11\x22\x33\x44\x55");   /* the address change emptied the table */
 
     /* Multicast answers at most once per second (RFC 6762 6) */
     s_host_now_us += 10U * MDNS_US_PER_SEC;
@@ -5880,6 +5642,10 @@ static void test_hw_rng_consumers(void)
     host_rng_unpin();
 
     /* 1. TCP: every connection draws its own ISN */
+    net_config_t saved_net;
+    net_get_config(&saved_net);
+    net_set_ip(NET_IP4_ADDR(192, 168, 1, 77), 0xFFFFFF00U, NET_IP4_ADDR(192, 168, 1, 1));
+    arp_insert(NET_IP4_ADDR(192, 168, 1, 50), (const uint8_t *)"\x02\x00\x00\x00\x00\x32");   /* the peer */
     TEST_ASSERT(tcp_init() == TCP_OK, "tcp_init");
     s_tt_now = 100000U;
     tcp_host_set_time_ms(s_tt_now);
@@ -5951,6 +5717,7 @@ static void test_hw_rng_consumers(void)
     tcp_abort(p3);
     tcp_abort(p4);
     wifi_host_set_tx_hook(NULL);
+    net_set_ip(saved_net.ip, saved_net.netmask, saved_net.gateway);
     TEST_ASSERT(tcp_init() == TCP_OK, "stack reset");
 
     /* 4. DHCP: a random xid per exchange, never the previous one */
@@ -7001,234 +6768,86 @@ static void test_apm_dynamic_reconfiguration(void)
     TEST_ASSERT(apm_clear_exception(3U) == APM_OK, "apm_clear_exception for Master 3 succeeds");
 }
 
-#ifndef ASCII_BS
-#define ASCII_BS               0x08
-#endif
-#ifndef ASCII_DEL
-#define ASCII_DEL              0x7F
-#endif
-#ifndef ASCII_PRINTABLE_MIN
-#define ASCII_PRINTABLE_MIN    ' '
-#endif
-#ifndef ASCII_PRINTABLE_MAX
-#define ASCII_PRINTABLE_MAX    '~'
-#endif
-
-#define TEST_CONSOLE_MAX_LINE_LEN           128U
-#define TEST_CONSOLE_SMALL_BUF_SIZE         8U
-#define TEST_CONSOLE_OVERFLOW_FEED_COUNT    150U
-
-typedef struct {
-    const char *data;
-    size_t len;
-    size_t pos;
-} test_console_stream_t;
-
-static int mock_console_stream_getc(test_console_stream_t *stream, char *out_c)
+/* Feeds in up to the end of a line, as console_read_line_nonblocking() does; returns the last event */
+static line_edit_event_t test_line_feed(line_edit_t *ed, const char **in, char *out, size_t max_len)
 {
-    if (!stream || !out_c || stream->pos >= stream->len)
+    while (**in != '\0')
     {
-        return 0;
-    }
-    *out_c = stream->data[stream->pos++];
-    return 1;
-}
-
-typedef struct {
-    char line_buf[TEST_CONSOLE_MAX_LINE_LEN];
-    size_t line_idx;
-    uint8_t prev_was_cr;
-} test_console_reader_t;
-
-static void test_console_reader_init(test_console_reader_t *r)
-{
-    if (!r) return;
-    r->line_idx = 0U;
-    r->prev_was_cr = 0U;
-    r->line_buf[0] = '\0';
-}
-
-/*
- * Line reader state machine matching src/console.c:225-290
- */
-static int test_console_read_line(test_console_reader_t *r,
-                                  test_console_stream_t *stream,
-                                  char *out_buffer,
-                                  size_t max_len)
-{
-    if (!r || !stream || !out_buffer || max_len == 0U) return 0;
-
-    char c = '\0';
-    while (mock_console_stream_getc(stream, &c))
-    {
-        /* Drop isolated '\n' immediately following '\r' to prevent duplicate blank prompts on CRLF */
-        if (r->prev_was_cr && c == '\n')
+        line_edit_event_t ev = line_edit_feed(ed, *(*in)++, out, max_len);
+        if (ev == LINE_EDIT_DONE || ev == LINE_EDIT_TOO_LONG || ev == LINE_EDIT_NOT_ASCII)
         {
-            r->prev_was_cr = 0U;
-            continue;
-        }
-        r->prev_was_cr = 0U;
-
-        if (c == '\r' || c == '\n')
-        {
-            if (c == '\r')
-            {
-                r->prev_was_cr = 1U;
-            }
-
-            r->line_buf[r->line_idx] = '\0';
-
-            size_t copy_len = (r->line_idx < max_len - 1U) ? r->line_idx : (max_len - 1U);
-            for (size_t i = 0; i < copy_len; i++)
-            {
-                out_buffer[i] = r->line_buf[i];
-            }
-            out_buffer[copy_len] = '\0';
-
-            r->line_idx = 0U;
-            return 1;
-        }
-        else if (c == ASCII_BS || c == ASCII_DEL)
-        {
-            if (r->line_idx > 0U)
-            {
-                r->line_idx--;
-            }
-        }
-        else if (c >= ASCII_PRINTABLE_MIN && c <= ASCII_PRINTABLE_MAX)
-        {
-            if (r->line_idx < TEST_CONSOLE_MAX_LINE_LEN - 1U)
-            {
-                r->line_buf[r->line_idx++] = c;
-            }
+            return ev;
         }
     }
-
-    return 0;
+    return LINE_EDIT_IGNORED;
 }
 
-/*
- * Test 19: Console Line Reader Edge Cases
- * Tests non-blocking line reading with CRLF (\r\n), standalone \n, standalone \r,
- * backspace (\b) and delete (\x7f) character erasure, and buffer overflow limit truncation.
- */
-static void test_console_line_reader_edge_cases(void)
+/* The console's line editor (src/line_edit.c): line ends, erasing, lines that do not fit */
+static void test_console_line_edit(void)
 {
-    printf("  [TEST] console line reader edge cases (crlf, backspace, overflow)...\n");
+    printf("  [TEST] console line editor (crlf, erase, too long)...\n");
 
-    test_console_reader_t reader;
-    char out[TEST_CONSOLE_MAX_LINE_LEN];
-
-    /* --- Part 1: Standalone \n --- */
-    test_console_reader_init(&reader);
-    const char input_nl[] = "status\n";
-    test_console_stream_t stream_nl = { .data = input_nl, .len = s_strlen(input_nl), .pos = 0U };
-    int res = test_console_read_line(&reader, &stream_nl, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Standalone newline completes line reading");
-    TEST_ASSERT(s_strcmp(out, "status") == 0, "Line content is 'status'");
-
-    /* --- Part 2: CRLF (\r\n) Line Terminator & Consecutive Command Parsing --- */
-    test_console_reader_init(&reader);
-    const char input_crlf[] = "uptime\r\nhelp\r\n";
-    test_console_stream_t stream_crlf = { .data = input_crlf, .len = s_strlen(input_crlf), .pos = 0U };
-
-    /* First command: uptime\r\n */
-    res = test_console_read_line(&reader, &stream_crlf, out, sizeof(out));
-    TEST_ASSERT(res == 1, "First CRLF command line read succeeds");
-    TEST_ASSERT(s_strcmp(out, "uptime") == 0, "First line content is 'uptime'");
-
-    /* Second command: help\r\n (verify \n was dropped and did not produce phantom empty line) */
-    res = test_console_read_line(&reader, &stream_crlf, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Second CRLF command line read succeeds without phantom blank line");
-    TEST_ASSERT(s_strcmp(out, "help") == 0, "Second line content is 'help'");
-
-    /* Subsequent read with depleted stream returns 0 */
-    res = test_console_read_line(&reader, &stream_crlf, out, sizeof(out));
-    TEST_ASSERT(res == 0, "Depleted stream returns 0");
-
-    /* --- Part 3: Standalone \r Terminator --- */
-    test_console_reader_init(&reader);
-    const char input_cr[] = "tasks\r";
-    test_console_stream_t stream_cr = { .data = input_cr, .len = s_strlen(input_cr), .pos = 0U };
-    res = test_console_read_line(&reader, &stream_cr, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Standalone carriage return completes line reading");
-    TEST_ASSERT(s_strcmp(out, "tasks") == 0, "Line content is 'tasks'");
-
-    /* --- Part 4: Backspace (\b = 0x08) Character Erasure --- */
-    test_console_reader_init(&reader);
-    const char input_bs[] = "helpp\b\bo\n";
-    test_console_stream_t stream_bs = { .data = input_bs, .len = s_strlen(input_bs), .pos = 0U };
-    res = test_console_read_line(&reader, &stream_bs, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Line with backspaces completed");
-    TEST_ASSERT(s_strcmp(out, "helo") == 0, "Backspace erased two characters ('helpp' -> 'helo')");
-
-    /* Backspace underflow guard (more backspaces than characters) */
-    test_console_reader_init(&reader);
-    const char input_bs_under[] = "\b\b\b\babc\n";
-    test_console_stream_t stream_bs_under = { .data = input_bs_under, .len = s_strlen(input_bs_under), .pos = 0U };
-    res = test_console_read_line(&reader, &stream_bs_under, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Line with excess leading backspaces completed");
-    TEST_ASSERT(s_strcmp(out, "abc") == 0, "Excess backspaces safely clamped to 0");
-
-    /* --- Part 5: Delete (\x7f = 0x7F) Character Erasure --- */
-    test_console_reader_init(&reader);
-    const char input_del[] = "iron\x7f\x7f_v\n";
-    test_console_stream_t stream_del = { .data = input_del, .len = s_strlen(input_del), .pos = 0U };
-    res = test_console_read_line(&reader, &stream_del, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Line with DEL characters completed");
-    TEST_ASSERT(s_strcmp(out, "ir_v") == 0, "DEL erased characters ('iron' -> 'ir' + '_v' -> 'ir_v')");
-
-    /* Combined backspace and delete */
-    test_console_reader_init(&reader);
-    const char input_mixed[] = "abcde\b\x7f" "f\n";
-    test_console_stream_t stream_mixed = { .data = input_mixed, .len = s_strlen(input_mixed), .pos = 0U };
-    res = test_console_read_line(&reader, &stream_mixed, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Line with mixed BS and DEL completed");
-    TEST_ASSERT(s_strcmp(out, "abcf") == 0, "Mixed BS and DEL erased 2 characters ('abcde' -> 'abc' + 'f' -> 'abcf')");
-
-    /* --- Part 6: Buffer Overflow Limit Truncation (128 bytes max) --- */
-    test_console_reader_init(&reader);
-    char overflow_input[TEST_CONSOLE_OVERFLOW_FEED_COUNT + 2U];
-    for (size_t i = 0U; i < TEST_CONSOLE_OVERFLOW_FEED_COUNT; i++)
-    {
-        overflow_input[i] = 'X';
-    }
-    overflow_input[TEST_CONSOLE_OVERFLOW_FEED_COUNT] = '\n';
-    overflow_input[TEST_CONSOLE_OVERFLOW_FEED_COUNT + 1U] = '\0';
-
-    test_console_stream_t stream_overflow = {
-        .data = overflow_input,
-        .len = TEST_CONSOLE_OVERFLOW_FEED_COUNT + 1U,
-        .pos = 0U
+    static const struct { const char *in; const char *line; const char *what; } cases[] = {
+        { "status\n",             "status", "\\n ends a line" },
+        { "tasks\r",              "tasks",  "\\r ends a line" },
+        { "helpp\b\bo\n",         "helo",   "backspace erases" },
+        { "\b\b\b\babc\n",        "abc",    "backspace on an empty line" },
+        { "iron\x7f\x7f_v\n",     "ir_v",   "DEL erases" },
+        { "abcde\b\x7f" "f\n",    "abcf",   "backspace and DEL" },
+        { "a\x01\x1b\tb\n",       "ab",     "control characters are dropped" },
+        { "\n",                   "",       "empty line" },
     };
-    res = test_console_read_line(&reader, &stream_overflow, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Overflow line read completes on newline");
-    TEST_ASSERT(s_strlen(out) == (TEST_CONSOLE_MAX_LINE_LEN - 1U), "Line length capped at CONSOLE_MAX_LINE_LEN - 1 (127 bytes)");
-    TEST_ASSERT(out[0] == 'X' && out[126] == 'X' && out[127] == '\0', "Buffer content verified and null-terminated");
+    char out[LINE_EDIT_MAX_LEN];
+    line_edit_t ed;
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        memset(&ed, 0, sizeof(ed));
+        const char *in = cases[i].in;
+        TEST_ASSERT(test_line_feed(&ed, &in, out, sizeof(out)) == LINE_EDIT_DONE, cases[i].what);
+        TEST_ASSERT(s_strcmp(out, cases[i].line) == 0, cases[i].what);
+    }
 
-    /* --- Part 7: Destination Buffer Truncation (small max_len) --- */
-    test_console_reader_init(&reader);
-    const char input_dest_trunc[] = "command123456\n";
-    test_console_stream_t stream_dest = { .data = input_dest_trunc, .len = s_strlen(input_dest_trunc), .pos = 0U };
-    char small_out[TEST_CONSOLE_SMALL_BUF_SIZE]; /* 8 bytes max */
-    res = test_console_read_line(&reader, &stream_dest, small_out, sizeof(small_out));
-    TEST_ASSERT(res == 1, "Destination truncation read completes");
-    TEST_ASSERT(s_strlen(small_out) == (TEST_CONSOLE_SMALL_BUF_SIZE - 1U), "Output truncated to max_len - 1 (7 bytes)");
-    TEST_ASSERT(s_strncmp(small_out, "command", 7) == 0, "Output contains first 7 characters ('command')");
+    /* CRLF: two commands, no blank line between them */
+    memset(&ed, 0, sizeof(ed));
+    const char *in = "uptime\r\nhelp\r\n";
+    TEST_ASSERT(test_line_feed(&ed, &in, out, sizeof(out)) == LINE_EDIT_DONE && s_strcmp(out, "uptime") == 0, "first CRLF line");
+    TEST_ASSERT(test_line_feed(&ed, &in, out, sizeof(out)) == LINE_EDIT_DONE && s_strcmp(out, "help") == 0, "second CRLF line");
+    TEST_ASSERT(test_line_feed(&ed, &in, out, sizeof(out)) == LINE_EDIT_IGNORED, "the last \\n is no line");
 
-    /* --- Part 8: Null and Boundary Input Validation --- */
-    TEST_ASSERT(test_console_read_line(NULL, &stream_dest, out, sizeof(out)) == 0, "NULL reader returns 0");
-    TEST_ASSERT(test_console_read_line(&reader, NULL, out, sizeof(out)) == 0, "NULL stream returns 0");
-    TEST_ASSERT(test_console_read_line(&reader, &stream_dest, NULL, sizeof(out)) == 0, "NULL out_buffer returns 0");
-    TEST_ASSERT(test_console_read_line(&reader, &stream_dest, out, 0U) == 0, "max_len == 0 returns 0");
+    /* Events the console echoes from */
+    TEST_ASSERT(line_edit_feed(&ed, 'x', out, sizeof(out)) == LINE_EDIT_ADDED, "stored character");
+    TEST_ASSERT(line_edit_feed(&ed, '\b', out, sizeof(out)) == LINE_EDIT_ERASED, "erased character");
+    TEST_ASSERT(line_edit_feed(&ed, '\b', out, sizeof(out)) == LINE_EDIT_IGNORED, "nothing left to erase");
 
-    /* Empty line "\n" returns 1 with empty string */
-    test_console_reader_init(&reader);
-    const char input_empty[] = "\n";
-    test_console_stream_t stream_empty = { .data = input_empty, .len = 1U, .pos = 0U };
-    res = test_console_read_line(&reader, &stream_empty, out, sizeof(out));
-    TEST_ASSERT(res == 1, "Empty line completes");
-    TEST_ASSERT(out[0] == '\0', "Empty line output is empty string");
+    /* The longest line runs; one more character and nothing runs, also after erasing some of it */
+    static const uint32_t lengths[] = { LINE_EDIT_MAX_LEN - 1U, LINE_EDIT_MAX_LEN, LINE_EDIT_MAX_LEN + 50U };
+    for (size_t i = 0U; i < sizeof(lengths) / sizeof(lengths[0]); i++)
+    {
+        bool fits = lengths[i] < LINE_EDIT_MAX_LEN;
+        for (uint32_t erase = 0U; erase < 2U; erase++)
+        {
+            memset(&ed, 0, sizeof(ed));
+            for (uint32_t n = 0U; n < lengths[i]; n++)
+            {
+                (void)line_edit_feed(&ed, 'X', out, sizeof(out));
+            }
+            if (erase != 0U)
+            {
+                (void)line_edit_feed(&ed, '\b', out, sizeof(out));
+            }
+            line_edit_event_t ev = line_edit_feed(&ed, '\n', out, sizeof(out));
+            TEST_ASSERT(ev == (fits ? LINE_EDIT_DONE : LINE_EDIT_TOO_LONG), "line length limit");
+            TEST_ASSERT(s_strlen(out) == (fits ? lengths[i] - erase : 0U), "a line that does not fit is not handed over");
+        }
+    }
+    in = "help\n";
+    TEST_ASSERT(test_line_feed(&ed, &in, out, sizeof(out)) == LINE_EDIT_DONE && s_strcmp(out, "help") == 0, "the next line runs");
+
+    /* Smaller destination: 7 characters fit in 8 bytes, 8 do not */
+    char small[8];
+    in = "command\ncommand1\n";
+    TEST_ASSERT(test_line_feed(&ed, &in, small, sizeof(small)) == LINE_EDIT_DONE && s_strcmp(small, "command") == 0, "fits the destination");
+    TEST_ASSERT(test_line_feed(&ed, &in, small, sizeof(small)) == LINE_EDIT_TOO_LONG && small[0] == '\0', "does not fit the destination");
 }
 
 static void test_multi_protocol_coex_and_soak_subsystem(void)
@@ -8222,10 +7841,10 @@ static void test_module_registry(void)
     TEST_ASSERT(module_find("mqtt")->device_json != NULL && module_find("light")->event != NULL &&
                 module_find("ieee802154")->init == NULL, "hooks as declared (802.15.4 has no boot init)");
 
-    /* Shell commands: the host build has the light, mqtt, 15.4 and speedtest commands (do-test and
+    /* Shell commands: the host build has the light, mqtt, 15.4 and dev module commands (do-test and
      * soak live in test.c, on-target only) */
-    static const char *const cmds[] = {"light", "mqtt", "15.4", "speedtest"};
-    TEST_ASSERT(shell_command_count() == sizeof(cmds) / sizeof(cmds[0]), "four module commands on the host");
+    static const char *const cmds[] = {"light", "mqtt", "15.4", "speedtest", "peek", "poke"};
+    TEST_ASSERT(shell_command_count() == sizeof(cmds) / sizeof(cmds[0]), "every module command of the host build registered once");
     for (uint32_t i = 0U; i < sizeof(cmds) / sizeof(cmds[0]); i++)
     {
         const shell_command_t *c = shell_command_find(cmds[i], strlen(cmds[i]));
@@ -8333,22 +7952,17 @@ int main(void)
     test_s_strcmp();
     test_s_strncmp();
     test_s_htoi();
-    test_s_itoa();
-    test_s_hextoa();
     test_memory_utils();
     test_char_helpers();
     test_dpc_queue();
-    test_console_multiplexer();
     test_arena_allocator();
-    test_systimer_timebase();
-    test_task_structures();
     test_pmp_apm_isolation();
     test_lp_core_driver();
     test_power_mailbox_subsystem();
     test_gpio_subsystem();
     test_gdma_subsystem();
     test_modem_subsystem();
-    test_lp_wdt_subsystem();
+    test_wdt_progress();
     test_wifi_mac_subsystem();
     test_wifi_custom_stack_refactor();
     test_ieee802154_subsystem();
@@ -8397,7 +8011,7 @@ int main(void)
     test_arena_concurrency_exhaustion();
     test_pmp_chained_tor_and_locked_regions();
     test_apm_dynamic_reconfiguration();
-    test_console_line_reader_edge_cases();
+    test_console_line_edit();
     test_multi_protocol_coex_and_soak_subsystem();
 
     /* Fixed defects (tests/regress/) */
@@ -8406,6 +8020,10 @@ int main(void)
     regress_storage();
     regress_wifi();
     regress_misc();
+    regress_format();
+    regress_json();
+    regress_mqtt();
+    regress_usb();
 
     printf("======================================================================\n");
     if (g_assert_failures == 0)

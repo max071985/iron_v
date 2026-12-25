@@ -60,6 +60,8 @@ int  wpa_drv_set_sta_key(int alg, const uint8_t *addr, int key_idx, int set_tx,
 /* 4-way handshake done: the blob opens the port and posts STA_CONNECTED */
 void wpa_drv_auth_done(void);
 void wpa_drv_deauthenticate(uint8_t reason);
+/* Same from outside the blob's callbacks: queued to the Wi-Fi task (esp_wifi_disconnect) */
+void wpa_drv_disconnect(void);
 /* Ethernet frame (destination, source, ethertype, 802.1X) on the STA interface */
 int  wpa_drv_tx_eapol(const uint8_t *eth_frame, uint16_t len);
 /* Hardware RNG */
@@ -77,6 +79,8 @@ typedef struct {
     uint16_t          assoc_ie_len;
     uint32_t          connect_calls;
     uint32_t          set_key_calls;
+    uint32_t          fail_set_key_call;    /* this set_key call (1-based, 0: none) returns an error */
+    uint32_t          disconnect_calls;
     uint32_t          last_key_flag;
     int               last_key_idx;
     uint8_t           last_key[32];
@@ -86,6 +90,7 @@ typedef struct {
     uint32_t          deauth_calls;
     uint8_t           last_deauth_reason;
     uint32_t          tx_calls;
+    bool              fail_tx;              /* the driver refuses EAPOL frames */
     uint8_t           last_tx[256];
     uint16_t          last_tx_len;
     uint8_t           random_fill;

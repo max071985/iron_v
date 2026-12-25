@@ -6,10 +6,15 @@
  *
  * Implements persistent, CRC32-verified key-value storage and the golden master integrity audit.
  *
- * Only the first two 4 KB sectors of the 448 KB partition at 0x00790000 are used; there is no wear
- * levelling across the partition. Commits alternate between the two sectors, so a power cut leaves
- * either the old or the new store. Boot erases nothing; a settings change erases one sector
- * (a deletion or nvs_erase_all(): two, so no old copy of the deleted value remains).
+ * Commits rotate over the first NVS_SECTOR_COUNT 4 KB sectors of the 448 KB partition at 0x00790000,
+ * so a power cut leaves either the old or the new store, and each sector sees one erase in
+ * NVS_SECTOR_COUNT commits. Boot erases nothing; a settings change erases one sector. After a
+ * deletion or nvs_erase_all(), nvs_tick() also erases every other used sector, one per call (an
+ * interrupted pass resumes at the next boot), so no old copy of the deleted value remains.
+ *
+ * Downgrading: firmware from before the rotation reads only the first sector (or the first two) and
+ * may find no settings or old ones; Wi-Fi may have to be set up again. Upgrading once more can bring
+ * back the settings saved before the downgrade, not those made with the older firmware.
  *
  * "boot_count" is counted in RAM at each nvs_init() and saved only along with a real change: it is
  * 1 + the value in the last saved copy, not the number of boots since the board was first used.
@@ -48,6 +53,7 @@ typedef enum {
 #define NVS_FLASH_BASE_OFFSET   (0x00790000U)  /* 448 KB NVS partition origin */
 #define NVS_FLASH_SECTOR_SIZE   (0x00001000U)  /* 4 KB sector size */
 #define NVS_FLASH_TOTAL_SIZE    (0x00070000U)  /* 448 KB total partition size */
+#define NVS_SECTOR_COUNT        (32U)          /* sectors the commits rotate over */
 #define NVS_MAX_ENTRIES         (32U)          /* Max active key-value pairs */
 #define NVS_KEY_MAX_LEN         (32U)          /* Max key length including null */
 #define NVS_VAL_MAX_LEN         (64U)          /* Max value payload length */
@@ -119,7 +125,7 @@ nvs_status_t nvs_erase_all(void);
 nvs_status_t nvs_get_stats(nvs_stats_t *out_stats);
 
 /* nvs_init() returns NVS_ERR_FLASH_IO if a sector could not be read; nothing is written until a
- * later nvs_init() reads both.
+ * later nvs_init() reads them all.
  * Setters and nvs_erase_key() change the RAM copy; the sector is rewritten by nvs_tick() when the
  * commit gate is not busy, or by nvs_commit() now. nvs_erase_all() and snapshot restore commit at once. */
 typedef bool (*nvs_commit_gate_t)(void);   /* true: do not erase flash now */
@@ -144,6 +150,10 @@ bool         nvs_snapshot_matches(const nvs_snapshot_t *snap);
 /* Flash XIP Diagnostic Visualizers */
 void nvs_print_stats(void);
 void nvs_print_keys(void);
+/* Keys ending in NVS_SECRET_KEY_SUFFIX hold passwords: the console shows NVS_SECRET_MASK instead */
+#define NVS_SECRET_KEY_SUFFIX   "_pass"
+#define NVS_SECRET_MASK         "********"
+bool nvs_key_is_secret(const char *key);
 
 /* Golden Master System Health & Sealing Audit */
 bool golden_master_verify(golden_master_report_t *out_report);
@@ -160,7 +170,7 @@ typedef enum {
 
 void     nvs_mock_reset(void);                              /* blank flash */
 void     nvs_mock_reboot(void);                             /* keeps flash, clears faults */
-uint8_t *nvs_mock_sector(uint32_t index);                   /* index 0 or 1 */
+uint8_t *nvs_mock_sector(uint32_t index);                   /* index < NVS_SECTOR_COUNT */
 /* Power fails after `budget` units (one per sector erase, one per byte written) */
 void     nvs_mock_power_cut(uint32_t budget);
 /* Operations of this kind fail after `after` more successful ones, until cleared */

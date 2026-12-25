@@ -22,6 +22,7 @@
 #include "net.h"
 #include "config.h"
 #include "string.h"
+#include "json_lite.h"
 #include "systimer.h"
 
 #if defined(__riscv)
@@ -44,10 +45,13 @@ static bool                    s_prov_initialized = false;
 static prov_join_info_t        s_prov_join;
 static uint32_t                s_prov_join_disc_base = 0U;  /* STA disconnect count when the phase began */
 static bool                    s_prov_scan_requested = false; /* portal rescan, run from provisioning_tick() */
+static uint64_t                s_prov_scan_allowed_us = 0U;   /* earliest time of the next portal rescan */
 static prov_setup_info_t       s_prov_setup;                 /* button setup mode (REV-15) */
 static wifi_credentials_t      s_prov_prev;                  /* proven credentials before a portal save */
+static bool                    s_prov_replaced_joined = false; /* saved during a hand-over */
 
 static void prov_rollback_unproven(void);
+static void prov_setup_start(uint64_t now_us);
 
 static inline uint64_t prov_now_us(void)
 {
@@ -234,10 +238,24 @@ static prov_param_t prov_extract_param(const char *input, const char *key, char 
             {
                 p++; /* Skip opening quote */
                 size_t idx = 0U;
-                while (*p != '\0' && *p != '"' && idx < max_len - 1U)
+                const char *end = p + strlen(p);
+                while (*p != '\0' && *p != '"')
                 {
-                    if (*p == '\\' && *(p + 1) != '\0') p++; /* Skip escape */
-                    out_val[idx++] = *p++;
+                    char utf8[JL_UTF8_MAX];
+                    size_t len = 1U;
+                    utf8[0] = *p++;
+                    if (utf8[0] == '\\')
+                    {
+                        len = jl_unescape(&p, end, utf8);
+                    }
+                    /* a bad escape, or a character that does not fit whole */
+                    if (len == 0U || idx + len >= max_len)
+                    {
+                        out_val[0] = '\0';
+                        return PROV_PARAM_BAD;
+                    }
+                    memcpy(&out_val[idx], utf8, len);
+                    idx += len;
                 }
                 out_val[idx] = '\0';
                 return (*p == '"') ? PROV_PARAM_OK : PROV_PARAM_BAD;
@@ -271,6 +289,75 @@ static void prov_json_append_str(char *dest, size_t dest_max, const char *src)
             prov_str_append(dest, dest_max, one);
         }
     }
+}
+
+/* Printable UTF-8, which a browser can show and send back unchanged. An SSID is any bytes */
+static bool prov_ssid_is_text(const char *ssid)
+{
+    const uint8_t *p = (const uint8_t *)ssid;
+    while (*p != 0U)
+    {
+        uint8_t c = *p++;
+        uint8_t lo = 0x80U;
+        uint8_t hi = 0xBFU;
+        uint32_t more = 0U;
+        if (c >= 0xC2U && c <= 0xDFU)
+        {
+            more = 1U;
+        }
+        else if (c >= 0xE0U && c <= 0xEFU)
+        {
+            more = 2U;
+            lo = (c == 0xE0U) ? 0xA0U : lo;
+            hi = (c == 0xEDU) ? 0x9FU : hi;
+        }
+        else if (c >= 0xF0U && c <= 0xF4U)
+        {
+            more = 3U;
+            lo = (c == 0xF0U) ? 0x90U : lo;
+            hi = (c == 0xF4U) ? 0x8FU : hi;
+        }
+        else if (c < 0x20U || c >= 0x80U)
+        {
+            return false;
+        }
+        for (; more > 0U; more--, p++)
+        {
+            if (*p < lo || *p > hi)
+            {
+                return false;
+            }
+            lo = 0x80U;
+            hi = 0xBFU;
+        }
+    }
+    return true;
+}
+
+static int prov_hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* hex to bytes and a NUL; false on an odd length, another character or a zero byte. out holds
+ * strlen(hex) / 2 + 1 bytes */
+static bool prov_hex_decode(const char *hex, char *out)
+{
+    for (; hex[0] != '\0'; hex += 2)
+    {
+        int hi = prov_hex_digit(hex[0]);
+        int lo = (hi < 0) ? -1 : prov_hex_digit(hex[1]);
+        if (lo < 0 || (hi | lo) == 0)
+        {
+            return false;
+        }
+        *out++ = (char)((hi << 4) | lo);
+    }
+    *out = '\0';
+    return true;
 }
 
 static uint8_t prov_auth_from_vendor(wifi_auth_mode_t mode)
@@ -353,6 +440,7 @@ provisioning_status_t provisioning_init(void)
     /* Register HTTP provisioning routes */
     http_route_register("/setup", HTTP_METHOD_GET, provisioning_http_handler_setup);
     http_route_register("/api/wifi/scan", HTTP_METHOD_GET, provisioning_http_handler_scan);
+    http_route_register("/api/wifi/scan", HTTP_METHOD_POST, provisioning_http_handler_rescan);
     http_route_register("/api/wifi/configure", HTTP_METHOD_POST, provisioning_http_handler_configure);
     http_route_register("/api/wifi/status", HTTP_METHOD_GET, provisioning_http_handler_status);
     http_route_register("/api/wifi/credentials", HTTP_METHOD_GET, provisioning_http_handler_credentials);
@@ -554,6 +642,7 @@ provisioning_status_t provisioning_clear_credentials(void)
     memset(&s_prov_creds, 0, sizeof(s_prov_creds));
     s_prov_creds.provisioned = false;
     s_prov_join.unproven = false;
+    wpa2_client_forget_pmk();
 
     s_prov_state = PROV_STATE_UNPROVISIONED;
     s_prov_telemetry.state = s_prov_state;
@@ -704,7 +793,12 @@ void provisioning_boot(void)
     {
         /* Scan before the SoftAP is up: the portal list is ready and no client is disturbed */
         (void)provisioning_start_scan();
-        wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL);
+        if (wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL) != WIFI_OK)
+        {
+#if defined(__riscv)
+            console_puts("[PROV] No setup SoftAP: configure over the serial console (prov set)\r\n");
+#endif
+        }
     }
 #endif
 }
@@ -726,7 +820,19 @@ static void prov_join_succeeded(void)
         wifi_link_on_connected(bssid, wifi_sta_get_channel());
     }
     s_prov_join.unproven = false;
+    s_prov_replaced_joined = false;
     s_prov_join.retry_delay_us = WIFI_LINK_RETRY_MIN_US;
+}
+
+/* A link that worked was lost: rejoin after the backoff, cached AP first (REV-12) */
+static void prov_join_link_lost(uint64_t now_us)
+{
+    s_prov_join.last_reason = wifi_get_sta_last_disconnect_reason();
+    s_prov_join_disc_base = wifi_get_sta_disconnect_count();
+    s_prov_join.wpa2_fail = (uint8_t)WPA2_FAIL_NONE;
+    s_prov_join.link_losses++;
+    prov_join_schedule_retry(now_us);
+    s_prov_join.retry_delay_us = wifi_link_next_backoff_us(s_prov_join.retry_delay_us);
 }
 
 /* Ends a failed attempt: a portal join gives up (SoftAP stays), a STA-only join retries with backoff */
@@ -745,6 +851,13 @@ static void prov_join_attempt_failed(uint64_t now_us, uint16_t reason)
     if (keep_ap || !s_prov_creds.provisioned)
     {
         s_prov_join.state = PROV_JOIN_FAILED;
+        /* The SoftAP must not stay for ever while working credentials go unused: from here on it
+         * closes like setup mode, which rejoins them */
+        if (s_prov_replaced_joined && !s_prov_setup.active)
+        {
+            prov_setup_start(now_us);
+        }
+        s_prov_replaced_joined = false;
         /* Setup mode: the idle time to try again starts now */
         s_prov_setup.idle_since_us = now_us;
         return;
@@ -796,6 +909,15 @@ static void prov_setup_end(prov_setup_end_t why)
     s_prov_setup.last_end = why;
 }
 
+/* Arms the timeouts that close the SoftAP and rejoin the saved network */
+static void prov_setup_start(uint64_t now_us)
+{
+    s_prov_setup.active = true;
+    s_prov_setup.started_us = now_us;
+    s_prov_setup.idle_since_us = now_us;
+    s_prov_setup.last_end = PROV_SETUP_END_NONE;
+}
+
 provisioning_status_t provisioning_setup_open(uint64_t now_us)
 {
     if (!s_prov_initialized)
@@ -808,11 +930,6 @@ provisioning_status_t provisioning_setup_open(uint64_t now_us)
     }
     console_puts("[PROV] Setup mode: station paused, setup SoftAP on\r\n");
     prov_rollback_unproven();
-    s_prov_setup.active = true;
-    s_prov_setup.started_us = now_us;
-    s_prov_setup.idle_since_us = now_us;
-    s_prov_setup.opened++;
-    s_prov_setup.last_end = PROV_SETUP_END_NONE;
     /* No STA retries while the SoftAP is up: their scans would take the radio off its channel.
      * The lease and the cached AP stay for the rejoin afterwards (INIT-REBOOT, fast path). */
     s_prov_join.state = PROV_JOIN_IDLE;
@@ -820,7 +937,14 @@ provisioning_status_t provisioning_setup_open(uint64_t now_us)
     dhcp_client_stop();
     /* Scan before the SoftAP is up, like the unprovisioned boot: the portal list is ready */
     (void)provisioning_start_scan();
-    (void)wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL);
+    if (wifi_start_ap(CONFIG_WIFI_AP_SSID, NULL, CONFIG_WIFI_AP_CHANNEL) != WIFI_OK)
+    {
+        console_puts("[PROV] Setup mode not opened: the SoftAP did not start\r\n");
+        (void)prov_join_begin(false);   /* back to the saved network */
+        return PROV_ERR_WIFI;
+    }
+    prov_setup_start(now_us);
+    s_prov_setup.opened++;
     (void)net_set_ip(NET_DEFAULT_IP, NET_DEFAULT_NETMASK, NET_DEFAULT_GATEWAY);
     return PROV_OK;
 }
@@ -939,7 +1063,12 @@ void provisioning_tick(uint64_t now_us)
         s_prov_join.state != PROV_JOIN_JOINING && s_prov_join.state != PROV_JOIN_HANDOVER)
     {
         s_prov_scan_requested = false;
-        (void)provisioning_start_scan();
+        /* Asked for again too soon (each scan blocks the main loop): the last result has to do */
+        if (now_us >= s_prov_scan_allowed_us)
+        {
+            s_prov_scan_allowed_us = now_us + PROV_SCAN_MIN_INTERVAL_US;
+            (void)provisioning_start_scan();
+        }
     }
 
     switch (s_prov_join.state)
@@ -1010,33 +1139,37 @@ void provisioning_tick(uint64_t now_us)
         case PROV_JOIN_HANDOVER:
             if (disconnected)
             {
-                prov_join_attempt_failed(now_us, wifi_get_sta_last_disconnect_reason());
+                /* The credentials are proven, so this is no failed join: stop the blob's own attempts
+                 * (they take the radio off the SoftAP's channel) and leave the portal its time */
+                s_prov_join_disc_base = wifi_get_sta_disconnect_count();
+                (void)wifi_sta_abort_keep_ap();
             }
-            else if (now_us >= s_prov_join.next_event_us)
+            if (now_us >= s_prov_join.next_event_us)
             {
-                if (wifi_sta_take_over() == WIFI_OK)
+                s_prov_join.keep_ap = false;
+                if (wifi_is_sta_connected() && wifi_sta_take_over() == WIFI_OK)
                 {
                     s_prov_join.state = PROV_JOIN_ONLINE;
-                    s_prov_join.keep_ap = false;
+                    break;
                 }
-                else
+                /* The SoftAP goes all the same, and the saved network is retried as after a boot */
+                if (wifi_is_ap_active())
                 {
-                    s_prov_join.keep_ap = false;
-                    prov_join_attempt_failed(now_us, wifi_get_sta_last_disconnect_reason());
+                    (void)wifi_stop_ap();
+                    (void)net_set_ip(0U, 0U, 0U);
                 }
+                if (s_prov_setup.active)
+                {
+                    prov_setup_end(PROV_SETUP_END_JOINED);
+                }
+                prov_join_link_lost(now_us);
             }
             break;
         case PROV_JOIN_ONLINE:
             if (disconnected)
             {
-                /* Link lost: rejoin after the shortest backoff, cached AP first (REV-12).
-                 * Never a reboot and never the SoftAP (review 7.1) */
-                s_prov_join.last_reason = wifi_get_sta_last_disconnect_reason();
-                s_prov_join_disc_base = wifi_get_sta_disconnect_count();
-                s_prov_join.wpa2_fail = (uint8_t)WPA2_FAIL_NONE;
-                s_prov_join.link_losses++;
-                prov_join_schedule_retry(now_us);
-                s_prov_join.retry_delay_us = wifi_link_next_backoff_us(s_prov_join.retry_delay_us);
+                /* Never a reboot and never the SoftAP (review 7.1) */
+                prov_join_link_lost(now_us);
             }
             break;
         case PROV_JOIN_RETRY_WAIT:
@@ -1239,7 +1372,7 @@ void provisioning_print_status(void)
     console_puts(" Active SSID:  ");
     if (s_prov_creds.provisioned && s_prov_creds.ssid[0] != '\0')
     {
-        console_puts(s_prov_creds.ssid);
+        wifi_print_ssid(s_prov_creds.ssid);
     }
     else
     {
@@ -1247,7 +1380,7 @@ void provisioning_print_status(void)
     }
     console_puts("\r\n");
     console_puts(" SoftAP SSID:  ");
-    console_puts(wifi_get_ap_ssid());
+    wifi_print_ssid(wifi_get_ap_ssid());
     console_puts("\r\n");
     console_puts(" SoftAP State: ");
     console_puts(wifi_is_ap_active() ? "BROADCASTING" : "STANDBY");
@@ -1359,7 +1492,7 @@ void provisioning_print_scan(void)
             prov_u32_to_dec((uint32_t)(i + 1U), num, sizeof(num));
             console_puts(num);
             console_puts(": '");
-            console_puts(s_prov_scan_items[i].ssid);
+            wifi_print_ssid(s_prov_scan_items[i].ssid);
             console_puts("' | RSSI: ");
             prov_i32_to_dec((int32_t)s_prov_scan_items[i].rssi, num, sizeof(num));
             console_puts(num);
@@ -1393,9 +1526,8 @@ void provisioning_http_handler_setup(const char *query_params, char *response_bo
     response_body[asset_len] = '\0';
 }
 
-/* GET /api/wifi/scan -> JSON list of networks from the last scan. ?refresh=1 queues a new
- * scan that runs from provisioning_tick() after this reply ("scanning":true until it is done);
- * scanning inside the request would block it for seconds and the client would resend it. */
+/* GET /api/wifi/scan -> JSON list of networks from the last scan ("scanning":true while a new
+ * one is queued) */
 void provisioning_http_handler_scan(const char *query_params, char *response_body, size_t max_len)
 {
     if (response_body == NULL || max_len == 0U) return;
@@ -1404,10 +1536,7 @@ void provisioning_http_handler_scan(const char *query_params, char *response_bod
     {
         provisioning_init();
     }
-    if ((query_params != NULL) && (strstr(query_params, PROV_SCAN_REFRESH_PARAM) != NULL))
-    {
-        s_prov_scan_requested = true;
-    }
+    (void)query_params;
 
     response_body[0] = '\0';
     prov_str_append(response_body, max_len, "{\"status\":\"ok\",\"scanning\":");
@@ -1423,6 +1552,17 @@ void provisioning_http_handler_scan(const char *query_params, char *response_bod
         if (i > 0U) prov_str_append(response_body, max_len, ",");
         prov_str_append(response_body, max_len, "{\"ssid\":\"");
         prov_json_append_str(response_body, max_len, s_prov_scan_items[i].ssid);
+        if (!prov_ssid_is_text(s_prov_scan_items[i].ssid))
+        {
+            /* "ssid" is only good to look at: the page sends these bytes back as ssid_hex */
+            static const char digits[] = "0123456789abcdef";
+            prov_str_append(response_body, max_len, "\",\"hex\":\"");
+            for (const char *p = s_prov_scan_items[i].ssid; *p != '\0'; p++)
+            {
+                char pair[3] = {digits[(uint8_t)*p >> 4], digits[(uint8_t)*p & 0x0FU], '\0'};
+                prov_str_append(response_body, max_len, pair);
+            }
+        }
         prov_str_append(response_body, max_len, "\",\"rssi\":");
         prov_i32_to_dec((int32_t)s_prov_scan_items[i].rssi, num, sizeof(num));
         prov_str_append(response_body, max_len, num);
@@ -1440,9 +1580,23 @@ void provisioning_http_handler_scan(const char *query_params, char *response_bod
     prov_str_append(response_body, max_len, "]}\r\n");
 }
 
-/* New credentials are taken from the setup network only: the SoftAP is up, carries the IP stack
- * (replies cannot reach a LAN client) and the request comes from its subnet */
-static bool prov_request_from_setup_ap(void)
+/* POST /api/wifi/scan -> queues a new scan and replies like GET. It runs from provisioning_tick()
+ * after this reply; scanning inside the request would block it for seconds and the client would
+ * resend it. POST, so that other web pages cannot start scans (Origin check) */
+void provisioning_http_handler_rescan(const char *query_params, char *response_body, size_t max_len)
+{
+    if (!s_prov_initialized)
+    {
+        provisioning_init();
+    }
+    s_prov_scan_requested = true;
+    provisioning_http_handler_scan(query_params, response_body, max_len);
+}
+
+/* The running request is from the setup network: the SoftAP is up, carries the IP stack
+ * (replies cannot reach a LAN client) and the peer is in its subnet. New credentials are taken
+ * from there only */
+bool provisioning_request_from_setup_ap(void)
 {
     if (!wifi_is_ap_active() || wifi_get_ip_tx_if() != WIFI_TX_IF_AP)
     {
@@ -1464,7 +1618,7 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
     memset(ssid, 0, sizeof(ssid));
     memset(pass, 0, sizeof(pass));
 
-    if (!prov_request_from_setup_ap())
+    if (!provisioning_request_from_setup_ap())
     {
         http_response_set_status(HTTP_STATUS_403_FORBIDDEN);
         response_body[0] = '\0';
@@ -1482,7 +1636,14 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
         found_pass = prov_extract_param(query_params, "pass", pass, sizeof(pass));
     }
 
-    if (found_ssid == PROV_PARAM_BAD || found_pass == PROV_PARAM_BAD)
+    char hex[2U * PROVISIONING_MAX_SSID_LEN + 1U];
+    prov_param_t found_hex = prov_extract_param(query_params, "ssid_hex", hex, sizeof(hex));
+    if (found_hex == PROV_PARAM_OK)
+    {
+        found_ssid = prov_hex_decode(hex, ssid) ? PROV_PARAM_OK : PROV_PARAM_BAD;
+    }
+
+    if (found_hex == PROV_PARAM_BAD || found_ssid == PROV_PARAM_BAD || found_pass == PROV_PARAM_BAD)
     {
         http_response_set_status(HTTP_STATUS_400_BAD_REQUEST);
         response_body[0] = '\0';
@@ -1502,6 +1663,10 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
     if (!s_prov_join.unproven)
     {
         s_prov_prev = s_prov_creds;
+    }
+    if (s_prov_join.state == PROV_JOIN_HANDOVER)
+    {
+        s_prov_replaced_joined = true;   /* these replace credentials that just worked */
     }
     provisioning_status_t status = provisioning_set_credentials(ssid, (found_pass == PROV_PARAM_OK) ? pass : "");
     if (status == PROV_OK)
@@ -1632,7 +1797,9 @@ void provisioning_mock_reset(void)
     memset(&s_prov_join, 0, sizeof(s_prov_join));
     s_prov_join_disc_base = wifi_get_sta_disconnect_count();
     s_prov_scan_requested = false;
+    s_prov_scan_allowed_us = 0U;
     memset(&s_prov_setup, 0, sizeof(s_prov_setup));
     memset(&s_prov_prev, 0, sizeof(s_prov_prev));
+    s_prov_replaced_joined = false;
 }
 #endif

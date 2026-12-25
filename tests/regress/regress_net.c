@@ -4,6 +4,7 @@
 #include "dhcp.h"
 #include "mdns.h"
 #include "net.h"
+#include "speedtest.h"
 #include "tcp.h"
 #include "wifi.h"
 
@@ -63,9 +64,53 @@ static void rn_mdns_compression(void)
     mdns_init();
 }
 
+static uint8_t s_rn_mdns_dst;      /* first octet of the destination address of the last IPv4 frame */
+static uint32_t s_rn_mdns_sent;
+
+static bool rn_mdns_hook(const uint8_t *frame, uint16_t len)
+{
+    (void)len;
+    s_rn_mdns_dst = frame[ETH_HDR_LEN + 16U];
+    s_rn_mdns_sent++;
+    return true;
+}
+
+/* Unicast answers go to hosts of our own subnet only */
+static void rn_mdns_sources(void)
+{
+    static uint8_t q[64];
+    const char *host = mdns_get_hostname();
+    size_t hlen = strlen(host);
+    size_t n = 12U;
+    q[5] = 1U;
+    q[n++] = (uint8_t)hlen;
+    memcpy(&q[n], host, hlen);
+    n += hlen;
+    memcpy(&q[n], "\x05local\0\0\x01\0\x01", 11U);
+    n += 11U;
+
+    mdns_init();
+    (void)net_set_ip(NET_IP4_ADDR(10, 0, 0, 41), 0xFFFFFF00U, NET_IP4_ADDR(10, 0, 0, 1));
+    wifi_host_set_tx_hook(rn_mdns_hook);
+    s_rn_mdns_sent = 0U;
+    (void)mdns_process_query(q, (uint16_t)n, NET_IP4_ADDR(10, 0, 0, 50), 40000U);
+    REGRESS_ASSERT(s_rn_mdns_sent == 1U && s_rn_mdns_dst == 10U, "one-shot query from our subnet answered");
+    (void)mdns_process_query(q, (uint16_t)n, NET_IP4_ADDR(8, 8, 8, 8), 40000U);
+    REGRESS_ASSERT(s_rn_mdns_sent == 1U, "one-shot query from elsewhere dropped");
+
+    (void)mdns_process_query(q, (uint16_t)n, NET_IP4_ADDR(10, 0, 0, 50), MDNS_PORT);
+    q[n - 2U] = 0x80U;   /* unicast answer requested */
+    host_clock_advance_us(2U * MDNS_MULTICAST_MIN_INTERVAL_US);
+    (void)mdns_process_query(q, (uint16_t)n, NET_IP4_ADDR(8, 8, 8, 8), MDNS_PORT);
+    REGRESS_ASSERT(s_rn_mdns_sent == 3U && s_rn_mdns_dst == 224U, "QU question from elsewhere answered by multicast");
+    wifi_host_set_tx_hook(NULL);
+    mdns_init();
+}
+
 /* ---------------------------------------------------------------- TCP ---- */
 #define RN_OUR_IP    NET_IP4_ADDR(192, 168, 1, 77)
 #define RN_PEER_IP   NET_IP4_ADDR(192, 168, 1, 50)
+#define RN_GW_IP     NET_IP4_ADDR(192, 168, 1, 1)
 #define RN_PORT      8080U
 #define RN_PEER_ISN  7000U
 #define RN_WND       4096U
@@ -82,6 +127,8 @@ static struct {
 static uint32_t s_rn_now = 1000000U;
 static uint32_t s_rn_rx;       /* bytes delivered to the application */
 static uint32_t s_rn_errs;     /* err_cb calls */
+static bool     s_rn_refuse;   /* the driver has no TX buffer */
+static uint16_t s_rn_bad_sum;  /* flips these bits in the checksum of the peer's segments */
 
 static bool rn_tx_hook(const uint8_t *frame, uint16_t len)
 {
@@ -89,6 +136,10 @@ static bool rn_tx_hook(const uint8_t *frame, uint16_t len)
     if (len < ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN || ip->protocol != IPV4_PROTO_TCP)
     {
         return true;
+    }
+    if (s_rn_refuse)
+    {
+        return false;
     }
     const tcp_header_t *t = (const tcp_header_t *)(frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN);
     uint16_t hlen = (uint16_t)((t->data_offset_reserved >> TCP_DATA_OFFSET_SHIFT) * TCP_HDR_WORD_BYTES);
@@ -149,7 +200,7 @@ static void rn_seg(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, u
     t->flags = flags;
     t->window = NET_HTONS(wnd);
     t->checksum = NET_HTONS(net_tcp_checksum(RN_PEER_IP, RN_OUR_IP, t, (uint16_t)(TCP_MIN_HDR_LEN + opt_len),
-                                             o + opt_len, len));
+                                             o + opt_len, len) ^ s_rn_bad_sum);
     (void)tcp_input(pkt, total);
 }
 
@@ -163,6 +214,8 @@ static void rn_advance(uint32_t ms)
 static tcp_pcb_t *rn_listen(void)
 {
     (void)tcp_init();
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, RN_GW_IP);
+    (void)arp_insert(RN_PEER_IP, (const uint8_t *)"\x02\x00\x00\x00\x00\x32");
     tcp_host_set_time_ms(s_rn_now);
     s_rn_rx = 0U;
     s_rn_errs = 0U;
@@ -334,8 +387,209 @@ static void rn_zero_window(void)
     REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "a peer that stops answering still times out");
 
     c = rn_stall(2202U, &s1);
-    rn_probe_for(c, 2202U, s1, TCP_PERSIST_MAX_MS + 2U * TCP_RTO_MAX_MS, true);
+    rn_probe_for(c, 2202U, s1, TCP_PERSIST_MAX_NO_IDLE_MS + 1000U, true);
     REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "a window closed beyond the overall limit drops the connection");
+
+    c = rn_stall(2203U, &s1);
+    tcp_set_idle_timeout(c, TCP_IDLE_TIMEOUT_DEFAULT_MS);
+    rn_probe_for(c, 2203U, s1, TCP_PERSIST_MAX_MS - 1000U, true);
+    REGRESS_ASSERT(c->in_use, "HTTP connection: kept for a while");
+    rn_probe_for(c, 2203U, s1, 2000U, true);
+    REGRESS_ASSERT(!c->in_use && tcp_sndbuf_free_chunks() == TCP_SNDBUF_CHUNKS, "but not for minutes");
+
+    c = rn_stall(2205U, &s1);
+    tcp_set_idle_timeout(c, TCP_IDLE_TIMEOUT_DEFAULT_MS);
+    for (uint32_t t = 0U; t < TCP_PERSIST_MAX_MS && c->in_use; t += 5000U)
+    {
+        rn_advance(5000U);   /* takes each probe byte, but never opens the window */
+        rn_seg(2205U, RN_PORT, RN_PEER_ISN + 1U, c->snd_max, TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+    }
+    REGRESS_ASSERT(!c->in_use, "nor for longer by taking the probe bytes");
+
+    /* The limit counts from the last acknowledged byte: an idle connection has not used any of it */
+    c = rn_open(2204U, &s1);
+    tcp_set_idle_timeout(c, TCP_IDLE_TIMEOUT_NEVER);
+    rn_seg(2204U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+    rn_advance(TCP_PERSIST_MAX_NO_IDLE_MS + 1000U);
+    (void)tcp_write(c, "PUBLISH", 7U);
+    rn_probe_for(c, 2204U, s1, 60000U, true);
+    REGRESS_ASSERT(c->in_use, "window closed long before there was anything to send");
+}
+
+/* Window updates without a new acknowledgement do not extend the limit; slow progress does */
+static void rn_window_toggle(uint32_t period_ms)
+{
+    uint32_t s1;
+    tcp_pcb_t *c = rn_stall(2210U, &s1);
+    tcp_set_idle_timeout(c, TCP_IDLE_TIMEOUT_DEFAULT_MS);
+    for (uint32_t t = 0U; t < TCP_PERSIST_MAX_MS && c->in_use; t += period_ms)
+    {
+        rn_seg(2210U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, 1U, NULL, 0U, NULL);
+        rn_seg(2210U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+        rn_advance(period_ms);
+    }
+    REGRESS_ASSERT(!c->in_use, "window going 1, 0, 1, 0 without progress is dropped");
+}
+
+static void rn_slow_reader(void)
+{
+    static const uint8_t page[2000];
+    uint32_t s1;
+    tcp_pcb_t *c = rn_open(2220U, &s1);
+    (void)tcp_write(c, page, sizeof(page));
+    uint32_t got = 0U;
+    for (uint32_t i = 0U; i < 40U && c->in_use && got < sizeof(page); i++)
+    {
+        rn_seg(2220U, RN_PORT, RN_PEER_ISN + 1U, s1 + got, TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+        rn_probe_for(c, 2220U, s1 + got, 20000U, true);
+        rn_seg(2220U, RN_PORT, RN_PEER_ISN + 1U, s1 + got, TCP_FLAG_ACK, 100U, NULL, 0U, NULL);
+        got += 100U;
+    }
+    rn_seg(2220U, RN_PORT, RN_PEER_ISN + 1U, s1 + got, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(got == sizeof(page) && c->in_use && c->sndbuf_len == 0U,
+                   "a client reading 100 bytes every 20 s gets the whole page");
+}
+
+/* Server connections that never read cannot use up the send pool of the outbound (MQTT) connection */
+static void rn_pool_reserve(void)
+{
+    static const uint8_t page[TCP_SNDBUF_PCB_MAX_BYTES];
+    (void)rn_listen();
+    tcp_pcb_t *m = tcp_new();
+    (void)tcp_connect(m, RN_PEER_IP, 1883U);
+    rn_seg(1883U, m->local_port, RN_PEER_ISN, m->snd_max, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    uint32_t taken = 0U;
+    for (uint16_t i = 0U; i < 6U; i++)
+    {
+        uint32_t s1 = rn_syn((uint16_t)(2230U + i));
+        rn_ack((uint16_t)(2230U + i), s1);
+        tcp_pcb_t *c = rn_find((uint16_t)(2230U + i));
+        uint32_t n = tcp_sndbuf_space(c);
+        taken += n;
+        (void)tcp_write(c, page, (uint16_t)n);
+    }
+    REGRESS_ASSERT(taken == TCP_SNDBUF_SHARED_CHUNKS * TCP_SNDBUF_CHUNK_SIZE, "six clients take the shared part");
+    REGRESS_ASSERT(tcp_write(m, page, TCP_SNDBUF_OUTBOUND_CHUNKS * TCP_SNDBUF_CHUNK_SIZE) == TCP_OK,
+                   "the outbound connection still gets its reserve");
+}
+
+/* Bare ACKs are no activity: they neither hold off the idle timeout nor keep a slot from a new client */
+static void rn_idle(void)
+{
+    uint32_t s1;
+    tcp_pcb_t *c = rn_open(2240U, &s1);
+    for (uint32_t t = 0U; t < TCP_IDLE_TIMEOUT_DEFAULT_MS - 4000U; t += 4000U)
+    {
+        rn_ack(2240U, s1);
+        rn_advance(4000U);
+    }
+    REGRESS_ASSERT(c->in_use, "idle connection kept within its timeout");
+    rn_ack(2240U, s1);
+    rn_advance(4000U);
+    REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "bare ACKs do not extend it");
+
+    c = rn_open(2241U, &s1);
+    tcp_pcb_t *m = tcp_new();
+    (void)tcp_connect(m, RN_PEER_IP, 1883U);
+    rn_seg(1883U, m->local_port, RN_PEER_ISN, m->snd_max, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    tcp_set_idle_timeout(m, TCP_IDLE_TIMEOUT_NEVER);
+    rn_advance(TCP_IDLE_TIMEOUT_DEFAULT_MS - 1000U);
+    rn_seg(2241U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, RN_WND, NULL, 0U, "GET");
+    rn_advance(TCP_IDLE_TIMEOUT_DEFAULT_MS - 1000U);
+    REGRESS_ASSERT(c->in_use, "received data does");
+    (void)tcp_write(c, "OK", 2U);
+    rn_advance(500U);
+    rn_seg(2241U, RN_PORT, RN_PEER_ISN + 4U, s1 + 2U, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    rn_advance(TCP_IDLE_TIMEOUT_DEFAULT_MS - 1U);
+    REGRESS_ASSERT(c->in_use, "and acknowledged data");
+    rn_advance(1U);
+    REGRESS_ASSERT(!c->in_use && m->in_use, "then it expires; a connection without idle timeout does not");
+
+    /* Every slot taken: one client reading slowly, the others only acknowledging */
+    static const uint8_t page[100];
+    (void)rn_listen();
+    uint32_t ack[6];
+    for (uint16_t i = 0U; i < 6U; i++)
+    {
+        ack[i] = rn_syn((uint16_t)(2260U + i));
+        rn_ack((uint16_t)(2260U + i), ack[i]);
+    }
+    (void)tcp_connect(tcp_new(), RN_PEER_IP, 1883U);
+    c = rn_find(2260U);
+    rn_seg(2260U, RN_PORT, RN_PEER_ISN + 1U, ack[0], TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+    (void)tcp_write(c, page, sizeof(page));
+    for (uint32_t t = 0U; t < TCP_STALE_RECYCLE_MS + 1000U; t += 1000U)
+    {
+        rn_advance(1000U);
+        rn_seg(2260U, RN_PORT, RN_PEER_ISN + 1U, ack[0], TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+        for (uint16_t i = 1U; i < 6U; i++)
+        {
+            rn_ack((uint16_t)(2260U + i), ack[i]);
+        }
+    }
+    uint32_t a = rn_syn(2270U);
+    rn_ack(2270U, a);
+    REGRESS_ASSERT(rn_find(2270U) != NULL && rn_find(2270U)->state == TCP_STATE_ESTABLISHED, "a new client gets a slot");
+    REGRESS_ASSERT(c->in_use && c->remote_port == 2260U, "not that of the slow reader");
+}
+
+/* Empty segments outside the window are answered, at most once per TCP_CHALLENGE_ACK_INTERVAL_MS */
+static void rn_reack(void)
+{
+    uint32_t s1;
+    const uint32_t rcv = RN_PEER_ISN + 1U;
+    (void)rn_open(2280U, &s1);
+    rn_advance(200U);
+    s_rn.frames = 0U;
+    rn_ack(2280U, s1);
+    REGRESS_ASSERT(s_rn.frames == 0U, "a plain ACK is not answered");
+    rn_seg(2280U, RN_PORT, rcv - 1U, s1, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.flags == TCP_FLAG_ACK && s_rn.ack == rcv, "keepalive probe answered");
+    rn_seg(2280U, RN_PORT, rcv - 1U, s1, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(s_rn.frames == 1U, "rate limited");
+
+    /* Our ACK of the SYN-ACK was lost: the peer repeats it */
+    tcp_pcb_t *o = tcp_new();
+    (void)tcp_connect(o, RN_PEER_IP, 1883U);
+    rn_seg(1883U, o->local_port, RN_PEER_ISN, o->snd_max, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    rn_advance(200U);
+    s_rn.frames = 0U;
+    rn_seg(1883U, o->local_port, RN_PEER_ISN, o->snd_max, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.ack == rcv && o->state == TCP_STATE_ESTABLISHED,
+                   "repeated SYN-ACK acknowledged again");
+}
+
+/* A segment the driver refuses is retried after 20 ms, whatever timer or window update comes in between */
+static void rn_tx_refused(void)
+{
+    uint32_t s1;
+    tcp_pcb_t *c = rn_stall(2250U, &s1);
+    s_rn_refuse = true;
+    rn_advance(c->rto_ms);
+    REGRESS_ASSERT(c->tx_blocked, "window probe refused by the driver");
+    s_rn_refuse = false;
+    s_rn.frames = 0U;
+    rn_seg(2250U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.len == 7U && c->rtx_armed && !c->tx_blocked,
+                   "window reopens meanwhile: the data still goes out");
+
+    c = rn_stall(2251U, &s1);
+    s_rn_refuse = true;
+    rn_advance(c->rto_ms);
+    s_rn_refuse = false;
+    s_rn.frames = 0U;
+    rn_advance(TCP_TX_BLOCKED_RETRY_MS);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.len == 1U, "refused probe repeated after the short retry");
+
+    c = rn_open(2252U, &s1);
+    (void)tcp_write(c, "LOST", 4U);
+    s_rn_refuse = true;
+    rn_advance(c->rto_ms);
+    s_rn_refuse = false;
+    s_rn.frames = 0U;
+    rn_advance(TCP_TX_BLOCKED_RETRY_MS);
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.seq == s1 && s_rn.len == 4U,
+                   "refused retransmission repeated after the short retry, not at the next RTO");
 }
 
 /* Accepts a SYN carrying opt, then sends 2000 bytes; returns the first segment's payload length */
@@ -420,6 +674,28 @@ static void rn_data_needs_ack(void)
     REGRESS_ASSERT(s_rn_rx == 4U, "data with a valid ACK delivered");
 }
 
+static void rn_checksum_and_ack_range(void)
+{
+    uint32_t s1;
+    tcp_pcb_t *c = rn_open(2410U, &s1);
+    const uint32_t rcv = RN_PEER_ISN + 1U;
+
+    s_rn_bad_sum = 0x0001U;
+    rn_seg(2410U, RN_PORT, rcv, s1, TCP_FLAG_ACK, RN_WND, NULL, 0U, "BAD");
+    s_rn_bad_sum = 0U;
+    REGRESS_ASSERT(s_rn_rx == 0U && c->rcv_nxt == rcv, "wrong TCP checksum: not taken");
+
+    (void)tcp_write(c, "DATA", 4U);
+    rn_advance(200U);
+    s_rn.frames = 0U;
+    rn_seg(2410U, RN_PORT, rcv, s1 + 5U, TCP_FLAG_ACK, 1U, NULL, 0U, "EVIL");
+    REGRESS_ASSERT(c->snd_una == s1 && c->sndbuf_len == 4U && c->snd_wnd == RN_WND && s_rn_rx == 0U,
+                   "ACK one byte above snd_max: nothing of the segment taken");
+    REGRESS_ASSERT(s_rn.frames == 1U && s_rn.flags == TCP_FLAG_ACK && s_rn.ack == rcv, "answered with our own state");
+    rn_seg(2410U, RN_PORT, rcv, s1 + 4U, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(c->snd_una == s1 + 4U && c->sndbuf_len == 0U, "ACK of exactly what was sent taken");
+}
+
 /* ---------------------------------------------------------------- IPv4 --- */
 static uint8_t s_rn_frame[ETH_HDR_LEN + IPV4_MIN_HDR_LEN + 600U];
 static uint32_t s_rn_sent;
@@ -439,6 +715,7 @@ static void rn_ip(uint32_t dest, uint8_t proto, uint16_t frag, const void *body,
     ethernet_header_t *eth = (ethernet_header_t *)s_rn_frame;
     ipv4_header_t *ip = (ipv4_header_t *)(s_rn_frame + ETH_HDR_LEN);
     eth->src_mac[0] = 2U;
+    eth->src_mac[5] = 0x32U;
     eth->ethertype = NET_HTONS(ETHERTYPE_IPV4);
     ip->ver_ihl = IPV4_VER_IHL_DEFAULT;
     ip->total_len = NET_HTONS(IPV4_MIN_HDR_LEN + plen);
@@ -457,6 +734,47 @@ static uint32_t rn_echo(uint32_t dest, uint16_t frag, net_if_t rx_if)
     s_rn_sent = 0U;
     rn_ip(dest, IPV4_PROTO_ICMP, frag, echo, sizeof(echo), rx_if);
     return s_rn_sent;
+}
+
+/* Header checks of net_input(): each frame is an echo request or datagram with one thing wrong */
+static net_status_t rn_ip_bad(uint8_t ver_ihl, uint16_t total_len, uint16_t checksum_xor, uint16_t frame_len)
+{
+    static uint8_t exact[ETH_HDR_LEN + IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN];
+    memset(exact, 0, sizeof(exact));
+    ipv4_header_t *ip = (ipv4_header_t *)(exact + ETH_HDR_LEN);
+    exact[6] = 2U;
+    ((ethernet_header_t *)exact)->ethertype = NET_HTONS(ETHERTYPE_IPV4);
+    exact[ETH_HDR_LEN + IPV4_MIN_HDR_LEN] = ICMP_TYPE_ECHO_REQUEST;
+    ip->ver_ihl = ver_ihl;
+    ip->total_len = NET_HTONS(total_len);
+    ip->protocol = IPV4_PROTO_ICMP;
+    ip->src_ip = NET_HTONL(RN_PEER_IP);
+    ip->dest_ip = NET_HTONL(RN_OUR_IP);
+    ip->checksum = NET_HTONS(net_checksum(ip, IPV4_MIN_HDR_LEN) ^ checksum_xor);
+    s_rn_sent = 0U;
+    return net_input(exact, frame_len, NET_IF_STA);
+}
+
+static void rn_ip_header(void)
+{
+    const uint16_t total = IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN;
+    const uint16_t flen = ETH_HDR_LEN + total;
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, RN_GW_IP);
+    wifi_host_set_tx_hook(rn_count_hook);
+    REGRESS_ASSERT(rn_ip_bad(0x45U, total, 0U, flen) == NET_OK && s_rn_sent == 1U, "correct header");
+    REGRESS_ASSERT(rn_ip_bad(0x65U, total, 0U, flen) == NET_ERR_FRAME_CORRUPT && s_rn_sent == 0U, "version 6 refused");
+    net_telemetry_t before, after;
+    (void)net_get_telemetry(&before);
+    REGRESS_ASSERT(rn_ip_bad(0x44U, total, 0U, flen) == NET_ERR_FRAME_CORRUPT && s_rn_sent == 0U, "IHL 4 refused");
+    (void)net_get_telemetry(&after);
+    REGRESS_ASSERT(after.dropped_packets == before.dropped_packets + 1U && after.ipv4_rx == before.ipv4_rx,
+                   "before any protocol sees it");
+    REGRESS_ASSERT(rn_ip_bad(0x4FU, total, 0U, flen) == NET_ERR_FRAME_CORRUPT, "IHL 15 in a short frame: not summed");
+    REGRESS_ASSERT(rn_ip_bad(0x45U, total, 0x0100U, flen) == NET_ERR_CHECKSUM && s_rn_sent == 0U, "wrong header checksum");
+    REGRESS_ASSERT(rn_ip_bad(0x45U, total + 1U, 0U, flen) == NET_ERR_FRAME_CORRUPT && s_rn_sent == 0U,
+                   "datagram longer than its frame");
+    REGRESS_ASSERT(rn_ip_bad(0x45U, total, 0U, flen - 1U) == NET_ERR_FRAME_CORRUPT && s_rn_sent == 0U, "truncated frame");
+    wifi_host_set_tx_hook(NULL);
 }
 
 static uint32_t s_rn_udp;
@@ -498,11 +816,335 @@ static void rn_destination(void)
                    "UDP to our address, broadcasts and mDNS group taken");
     REGRESS_ASSERT(rn_udp(NET_IP4_ADDR(192, 168, 1, 9)) == 0U && rn_udp(NET_IP4_ADDR(239, 1, 2, 3)) == 0U,
                    "UDP for others dropped");
+
+    /* Length field one byte beyond the datagram, or shorter than its own header */
+    uint8_t dgram[UDP_HDR_LEN] = { 0x9C, 0x40, 0x13, 0x89, 0, UDP_HDR_LEN + 1U, 0, 0 };
+    s_rn_udp = 0U;
+    rn_ip(RN_OUR_IP, IPV4_PROTO_UDP, 0U, dgram, sizeof(dgram), NET_IF_STA);
+    dgram[5] = UDP_HDR_LEN - 1U;
+    rn_ip(RN_OUR_IP, IPV4_PROTO_UDP, 0U, dgram, sizeof(dgram), NET_IF_STA);
+    REGRESS_ASSERT(s_rn_udp == 0U, "UDP length checked against the IP length");
     (void)net_udp_listen(5001U, NULL);
     wifi_host_set_tx_hook(NULL);
 }
 
+/* The speed-test reflector answered any source address, so a spoofed one aimed it elsewhere */
+static uint32_t rn_reflect(uint32_t src_ip)
+{
+    static uint8_t frame[ETH_HDR_LEN + IPV4_MIN_HDR_LEN + UDP_HDR_LEN + sizeof(speedtest_packet_header_t)];
+    ipv4_header_t *ip = (ipv4_header_t *)(frame + ETH_HDR_LEN);
+    udp_header_t *udp = (udp_header_t *)(frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN);
+    uint8_t *payload = (uint8_t *)udp + UDP_HDR_LEN;
+    speedtest_packet_header_t hdr;
+
+    memset(frame, 0, sizeof(frame));
+    memset(&hdr, 0, sizeof(hdr));
+    ip->ver_ihl = IPV4_VER_IHL_DEFAULT;
+    ip->src_ip = NET_HTONL(src_ip);
+    udp->src_port = NET_HTONS(40000U);
+    hdr.magic = SPEEDTEST_MAGIC_HEADER;
+    hdr.flags = SPEEDTEST_FLAG_ECHO_REQ;
+    memcpy(payload, &hdr, sizeof(hdr));
+
+    s_rn_sent = 0U;
+    (void)speedtest_process_udp_packet(frame, payload, (uint16_t)sizeof(hdr));
+    return s_rn_sent;
+}
+
+static void rn_speedtest_sources(void)
+{
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, NET_IP4_ADDR(192, 168, 1, 1));
+    wifi_host_set_tx_hook(rn_count_hook);
+    REGRESS_ASSERT(rn_reflect(RN_PEER_IP) == 1U, "echo to a host of our subnet");
+
+    const uint32_t refused[] = {
+        NET_IP4_ADDR(8, 8, 8, 8), NET_IP4_ADDR(192, 168, 2, 9),           /* other networks */
+        IPV4_BROADCAST_ADDR, NET_IP4_ADDR(192, 168, 1, 255),              /* broadcasts */
+        MDNS_MULTICAST_IPV4, 0U, NET_IP4_ADDR(192, 168, 1, 0), RN_OUR_IP, /* group, none, network, ourselves */
+    };
+    for (size_t i = 0U; i < sizeof(refused) / sizeof(refused[0]); i++)
+    {
+        REGRESS_ASSERT(rn_reflect(refused[i]) == 0U, "no echo outside the unicast hosts of our subnet");
+    }
+    (void)net_set_ip(0U, 0U, 0U);
+    REGRESS_ASSERT(rn_reflect(RN_PEER_IP) == 0U, "no echo without an address of our own");
+    wifi_host_set_tx_hook(NULL);
+}
+
+/* ---------------------------------------------------------------- ARP ---- */
+/* An echo request to dest from src with source MAC 02:..:tag */
+static void rn_ip_from(uint32_t src, uint8_t tag, uint32_t dest, net_if_t rx_if)
+{
+    uint8_t f[ETH_HDR_LEN + IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN];
+    memset(f, 0, sizeof(f));
+    ethernet_header_t *eth = (ethernet_header_t *)f;
+    ipv4_header_t *ip = (ipv4_header_t *)(f + ETH_HDR_LEN);
+    eth->src_mac[0] = 2U;
+    eth->src_mac[5] = tag;
+    eth->ethertype = NET_HTONS(ETHERTYPE_IPV4);
+    ip->ver_ihl = IPV4_VER_IHL_DEFAULT;
+    ip->total_len = NET_HTONS(IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN);
+    ip->protocol = IPV4_PROTO_ICMP;
+    ip->src_ip = NET_HTONL(src);
+    ip->dest_ip = NET_HTONL(dest);
+    ip->checksum = NET_HTONS(net_ipv4_checksum(ip));
+    f[ETH_HDR_LEN + IPV4_MIN_HDR_LEN] = ICMP_TYPE_ECHO_REQUEST;
+    (void)net_input(f, (uint16_t)sizeof(f), rx_if);
+}
+
+/* MAC tag of the entry for ip, 0: none */
+static uint8_t rn_mac_of(uint32_t ip)
+{
+    uint8_t mac[ETH_ADDR_LEN];
+    return (arp_lookup(ip, mac) == NET_OK) ? mac[5] : 0U;
+}
+
+static uint32_t s_rn_whohas;
+
+static bool rn_whohas_hook(const uint8_t *frame, uint16_t len)
+{
+    (void)len;
+    if (NET_NTOHS(((const ethernet_header_t *)frame)->ethertype) == ETHERTYPE_ARP)
+    {
+        s_rn_whohas++;
+    }
+    return true;
+}
+
+static void rn_arp_learning(void)
+{
+    const uint32_t gw = NET_IP4_ADDR(10, 1, 0, 1);
+    const uint32_t us = NET_IP4_ADDR(10, 1, 0, 2);
+    const uint32_t host = NET_IP4_ADDR(10, 1, 0, 9);
+    (void)net_init();
+    (void)net_set_ip(us, 0xFFFFFF00U, gw);
+    wifi_host_set_tx_hook(rn_whohas_hook);
+    s_rn_whohas = 0U;
+
+    /* Off-link source, gateway unknown: asked for, not guessed from the frame */
+    rn_ip_from(NET_IP4_ADDR(8, 8, 8, 8), 7U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(NET_IP4_ADDR(8, 8, 8, 8)) == 0U && rn_mac_of(gw) == 0U,
+                   "off-subnet source adds no entry");
+    REGRESS_ASSERT(s_rn_whohas == 1U, "the gateway is asked for by ARP");
+
+    (void)arp_insert(gw, (const uint8_t *)"\x02\x00\x00\x00\x00\x01");
+    rn_ip_from(gw, 0x66U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(gw) == 1U, "a spoofed IPv4 source does not move the gateway");
+    rn_ip_from(host, 3U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(host) == 3U, "a new on-link neighbour is added");
+    rn_ip_from(host, 4U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(host) == 3U, "and not changed by IPv4 afterwards");
+
+    /* The gateway's new MAC arrives by ARP */
+    arp_frame_t a;
+    memset(&a, 0, sizeof(a));
+    a.eth.ethertype = NET_HTONS(ETHERTYPE_ARP);
+    a.arp.hw_type = NET_HTONS(ARP_HW_TYPE_ETHERNET);
+    a.arp.proto_type = NET_HTONS(ARP_PROTO_IPV4);
+    a.arp.hw_size = ETH_ADDR_LEN;
+    a.arp.proto_size = IPV4_ADDR_LEN;
+    a.arp.opcode = NET_HTONS(ARP_OPCODE_REPLY);
+    a.arp.sender_mac[0] = 2U;
+    a.arp.sender_mac[5] = 0x22U;
+    a.arp.sender_ip = NET_HTONL(gw);
+    a.arp.target_ip = NET_HTONL(us);
+    (void)net_input((const uint8_t *)&a, (uint16_t)sizeof(a), NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(gw) == 0x22U, "ARP still refreshes");
+
+    /* SoftAP clients while the station address is another subnet */
+    rn_ip_from(NET_IP4_ADDR(192, 168, 1, 77), 5U, NET_IP4_ADDR(192, 168, 1, 1), NET_IF_AP);
+    REGRESS_ASSERT(rn_mac_of(NET_IP4_ADDR(192, 168, 1, 77)) == 5U, "SoftAP client learned");
+    rn_ip_from(NET_IP4_ADDR(192, 168, 1, 78), 6U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(NET_IP4_ADDR(192, 168, 1, 78)) == 0U, "not the SoftAP range on the station");
+
+    wifi_host_set_tx_hook(NULL);
+    (void)net_init();
+}
+
+/* One ARP frame to us from ip with MAC 02:..:tag */
+static void rn_arp_from(uint32_t ip, uint8_t tag, uint32_t us)
+{
+    arp_frame_t a;
+    memset(&a, 0, sizeof(a));
+    a.eth.ethertype = NET_HTONS(ETHERTYPE_ARP);
+    a.arp.hw_type = NET_HTONS(ARP_HW_TYPE_ETHERNET);
+    a.arp.proto_type = NET_HTONS(ARP_PROTO_IPV4);
+    a.arp.hw_size = ETH_ADDR_LEN;
+    a.arp.proto_size = IPV4_ADDR_LEN;
+    a.arp.opcode = NET_HTONS(ARP_OPCODE_REPLY);
+    a.arp.sender_mac[0] = 2U;
+    a.arp.sender_mac[5] = tag;
+    a.arp.sender_ip = NET_HTONL(ip);
+    a.arp.target_ip = NET_HTONL(us);
+    (void)net_input((const uint8_t *)&a, (uint16_t)sizeof(a), NET_IF_STA);
+}
+
+/* Last IPv4 frame sent: destination MAC tag, and how many went to the broadcast MAC */
+static uint8_t s_rn_dst;
+static uint32_t s_rn_ip_frames;
+static uint32_t s_rn_bcast;
+
+static bool rn_dst_hook(const uint8_t *frame, uint16_t len)
+{
+    if (NET_NTOHS(((const ethernet_header_t *)frame)->ethertype) == ETHERTYPE_IPV4)
+    {
+        s_rn_ip_frames++;
+        s_rn_dst = frame[5];
+        s_rn_bcast += (frame[0] == 0xFFU) ? 1U : 0U;
+    }
+    return rn_whohas_hook(frame, len) && rn_tx_hook(frame, len);
+}
+
+static void rn_arp_group_mac(void)
+{
+    static const uint8_t host[ETH_ADDR_LEN] = { 2U, 0U, 0U, 0U, 0U, 7U };
+    static const uint8_t all[ETH_ADDR_LEN] = { 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU };
+    uint8_t mac[ETH_ADDR_LEN];
+    (void)arp_insert(RN_PEER_IP, host);
+    REGRESS_ASSERT(arp_insert(RN_PEER_IP, all) == NET_ERR_INVALID_ARG && arp_lookup(RN_PEER_IP, mac) == NET_OK &&
+                   memcmp(mac, host, ETH_ADDR_LEN) == 0, "a group address never becomes a host's MAC");
+}
+
+static void rn_arp_table(void)
+{
+    rn_arp_group_mac();
+    const uint32_t lan = NET_IP4_ADDR(10, 1, 0, 0);
+    const uint32_t gw = lan + 1U;
+    const uint32_t us = lan + 2U;
+    const uint32_t broker = lan + 7U;
+    (void)net_init();
+    (void)tcp_init();
+    (void)net_set_ip(us, 0xFFFFFF00U, gw);
+    wifi_host_set_tx_hook(rn_dst_hook);
+
+    rn_arp_from(gw, 1U, us);
+    rn_arp_from(broker, 7U, us);
+    tcp_pcb_t *m = tcp_new();
+    (void)tcp_connect(m, broker, 1883U);
+    for (uint8_t h = 0U; h < 20U; h++)
+    {
+        rn_ip_from(lan + 100U + h, (uint8_t)(100U + h), us, NET_IF_STA);
+    }
+    REGRESS_ASSERT(rn_mac_of(gw) == 1U && rn_mac_of(broker) == 7U,
+                   "20 other hosts displace neither the gateway nor the peer of an open connection");
+    REGRESS_ASSERT(rn_mac_of(lan + 119U) == 119U && rn_mac_of(lan + 100U) == 0U, "the oldest others go");
+
+    (void)rn_mac_of(lan + 114U);   /* the oldest of the six left, now used */
+    rn_arp_from(lan + 115U, 115U, us);   /* talks, but we send nothing to it */
+    rn_ip_from(lan + 120U, 120U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(lan + 114U) == 114U && rn_mac_of(lan + 115U) == 0U, "the least recently used one goes");
+
+    (void)tcp_abort(m);
+    for (uint8_t h = 0U; h < 20U; h++)
+    {
+        rn_ip_from(lan + 100U + h, (uint8_t)(100U + h), us, NET_IF_STA);
+    }
+    REGRESS_ASSERT(rn_mac_of(broker) == 0U && rn_mac_of(gw) == 1U, "without a connection the peer goes too");
+
+    /* Multicast chatter: nothing learned, but an answer reaches the querier */
+    (void)net_init();
+    static const uint8_t dgram[UDP_HDR_LEN] = { 0x14, 0xE9, 0x14, 0xE9, 0, UDP_HDR_LEN, 0, 0 };
+    rn_ip(MDNS_MULTICAST_IPV4, IPV4_PROTO_UDP, 0U, dgram, sizeof(dgram), NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(RN_PEER_IP) == 0U, "no entry from another network");
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, RN_GW_IP);
+    rn_ip(MDNS_MULTICAST_IPV4, IPV4_PROTO_UDP, 0U, dgram, sizeof(dgram), NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(RN_PEER_IP) == 0U, "multicast adds no entry");
+
+    static uint8_t query[UDP_HDR_LEN + 64U];
+    mdns_init();
+    const char *host = mdns_get_hostname();
+    size_t hlen = strlen(host);
+    size_t n = UDP_HDR_LEN + 12U;
+    memset(query, 0, sizeof(query));
+    query[0] = 0x9CU; query[1] = 0x40U; query[2] = 0x14U; query[3] = 0xE9U;   /* 40000 -> 5353: one-shot */
+    query[UDP_HDR_LEN + 5U] = 1U;
+    query[n++] = (uint8_t)hlen;
+    memcpy(&query[n], host, hlen);
+    n += hlen;
+    memcpy(&query[n], "\x05local\0\0\x01\0\x01", 11U);
+    n += 11U;
+    query[5] = (uint8_t)n;
+    s_rn_ip_frames = 0U;
+    s_rn_dst = 0xEEU;
+    s_rn_bcast = 0U;
+    rn_ip(MDNS_MULTICAST_IPV4, IPV4_PROTO_UDP, 0U, query, (uint16_t)n, NET_IF_STA);
+    REGRESS_ASSERT(s_rn_ip_frames == 1U && s_rn_dst == 0x32U && s_rn_bcast == 0U,
+                   "multicast one-shot query answered to the sender's MAC");
+    mdns_init();
+
+    /* The setup network and the home network may use the same addresses */
+    (void)net_set_ip(RN_GW_IP, 0xFFFFFF00U, RN_GW_IP);
+    (void)arp_insert(RN_PEER_IP, (const uint8_t *)"\x02\x00\x00\x00\x00\x09");
+    (void)net_set_ip(RN_GW_IP, 0xFFFFFF00U, RN_GW_IP);
+    REGRESS_ASSERT(rn_mac_of(RN_PEER_IP) == 9U, "same configuration again (DHCP renewal): entries stay");
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, RN_GW_IP);
+    REGRESS_ASSERT(rn_mac_of(RN_PEER_IP) == 0U, "new address: table empty");
+
+    wifi_host_set_tx_hook(NULL);
+    (void)tcp_init();
+    (void)net_init();
+}
+
+/* TCP never sends to the broadcast MAC: it asks for the hop, repeats that, and sends when the answer comes */
+static void rn_arp_unresolved(void)
+{
+    (void)rn_listen();
+    (void)net_init();
+    wifi_host_set_tx_hook(rn_dst_hook);
+    s_rn_ip_frames = 0U;
+    s_rn_bcast = 0U;
+    s_rn_whohas = 0U;
+
+    tcp_pcb_t *o = tcp_new();
+    REGRESS_ASSERT(tcp_connect(o, RN_PEER_IP, 1883U) == TCP_OK, "connect with an unknown hop is no error");
+    REGRESS_ASSERT(s_rn_ip_frames == 0U && s_rn_whohas == 1U, "who-has instead of a SYN");
+    for (uint32_t i = 0U; i < 15U; i++)
+    {
+        rn_advance(100U);
+    }
+    REGRESS_ASSERT(s_rn_ip_frames == 0U && s_rn_whohas == 2U && o->in_use, "asked again after a second");
+    rn_arp_from(RN_PEER_IP, 50U, RN_OUR_IP);
+    rn_advance(1U);
+    REGRESS_ASSERT(s_rn_ip_frames == 1U && s_rn_dst == 50U && s_rn.flags == TCP_FLAG_SYN && o->rto_ms == TCP_RTO_INITIAL_MS,
+                   "the SYN leaves as soon as the hop has answered, without backoff");
+
+    /* An open connection whose neighbour entry is lost */
+    rn_seg(1883U, o->local_port, RN_PEER_ISN, o->snd_max, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    (void)net_init();
+    s_rn_ip_frames = 0U;
+    s_rn_whohas = 0U;
+    REGRESS_ASSERT(tcp_write(o, "PUBLISH", 7U) == TCP_OK && s_rn_ip_frames == 0U && s_rn_whohas == 1U,
+                   "data waits for ARP");
+    rn_arp_from(RN_PEER_IP, 51U, RN_OUR_IP);
+    rn_advance(1U);
+    REGRESS_ASSERT(s_rn_ip_frames == 1U && s_rn_dst == 51U && s_rn.len == 7U && o->retries == 0U, "then goes out");
+
+    /* A received segment is acknowledged late rather than never */
+    (void)net_init();
+    s_rn_ip_frames = 0U;
+    rn_seg(1883U, o->local_port, RN_PEER_ISN + 1U, o->snd_max, TCP_FLAG_ACK, RN_WND, NULL, 0U, "PINGRESP");
+    rn_arp_from(RN_PEER_IP, 52U, RN_OUR_IP);
+    rn_advance(1U);
+    REGRESS_ASSERT(s_rn_ip_frames == 1U && s_rn.ack == RN_PEER_ISN + 9U, "ACK sent after the ARP answer");
+
+    /* A hop that never answers ends like any dead peer */
+    (void)net_init();
+    s_rn_ip_frames = 0U;
+    (void)tcp_write(o, "PUBLISH", 7U);
+    for (uint32_t i = 0U; i < 400U && o->in_use; i++)
+    {
+        rn_advance(1000U);
+    }
+    REGRESS_ASSERT(!o->in_use && s_rn_ip_frames == 0U && s_rn_bcast == 0U, "no answer: times out, nothing broadcast");
+
+    (void)tcp_init();
+    (void)net_init();
+    wifi_host_set_tx_hook(NULL);
+}
+
 /* --------------------------------------------------------------- DHCP ---- */
+static uint32_t s_rn_xid_xor;   /* wrong transaction ID in the server's reply */
+
 /* Server reply with the client's current xid through net_input() */
 static void rn_dhcp_reply(uint8_t type, uint32_t yiaddr, uint32_t mask, uint32_t lease, net_if_t rx_if)
 {
@@ -516,7 +1158,7 @@ static void rn_dhcp_reply(uint8_t type, uint32_t yiaddr, uint32_t mask, uint32_t
     dhcp_client_telemetry_t t;
     (void)dhcp_client_get_telemetry(&t);
     p->op = DHCP_OP_BOOTREPLY;
-    p->xid = NET_HTONL(t.xid);
+    p->xid = NET_HTONL(t.xid ^ s_rn_xid_xor);
     p->yiaddr = NET_HTONL(yiaddr);
     p->magic_cookie = NET_HTONL(DHCP_MAGIC_COOKIE);
     uint8_t *o = p->options;
@@ -547,15 +1189,87 @@ static void rn_dhcp_client(void)
     rn_dhcp_reply(DHCP_MSG_OFFER, ip, 0xFF00FF00U, 600U, NET_IF_STA);
     REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_DISCOVERING,
                    "broadcast or multicast address and broken mask refused");
+    s_rn_xid_xor = 1U;
+    rn_dhcp_reply(DHCP_MSG_OFFER, ip, mask, 600U, NET_IF_STA);
+    REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_DISCOVERING, "OFFER of another exchange ignored");
+    s_rn_xid_xor = 0U;
     rn_dhcp_reply(DHCP_MSG_OFFER, ip, mask, 600U, NET_IF_STA);
     REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_REQUESTING, "unicast OFFER before an address");
     rn_dhcp_reply(DHCP_MSG_ACK, 0U, mask, 600U, NET_IF_STA);
     REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_REQUESTING, "ACK with address 0 refused");
+    s_rn_xid_xor = 1U;
+    rn_dhcp_reply(DHCP_MSG_ACK, ip, mask, 600U, NET_IF_STA);
+    REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_REQUESTING, "ACK of another exchange ignored");
+    s_rn_xid_xor = 0U;
     rn_dhcp_reply(DHCP_MSG_ACK, ip, mask, DHCP_LEASE_INFINITE, NET_IF_STA);
     (void)dhcp_client_get_telemetry(&t);
     REGRESS_ASSERT(t.state == DHCP_CLIENT_STATE_BOUND && t.lease_time_sec == DHCP_CLIENT_MAX_LEASE_SEC &&
                    t.t1_sec == DHCP_CLIENT_MAX_LEASE_SEC / 2U, "infinite lease held as a finite one");
+
+    /* The lease runs out while the link is down */
+    net_config_t nc;
+    for (uint32_t softap = 0U; softap < 2U; softap++)
+    {
+        (void)dhcp_client_init();
+        (void)dhcp_client_start();
+        rn_dhcp_reply(DHCP_MSG_OFFER, ip, mask, 1U, NET_IF_STA);
+        rn_dhcp_reply(DHCP_MSG_ACK, ip, mask, 1U, NET_IF_STA);
+        (void)dhcp_client_stop();
+        if (softap != 0U)
+        {
+            (void)net_set_ip(DHCP_DEFAULT_GATEWAY, mask, DHCP_DEFAULT_GATEWAY);
+        }
+        host_clock_advance_us(2U * DHCP_US_PER_SEC);
+        dhcp_client_tick();
+        (void)net_get_config(&nc);
+        REGRESS_ASSERT(nc.ip == ((softap != 0U) ? DHCP_DEFAULT_GATEWAY : 0U),
+                       "expired while the client is idle: address dropped, the SoftAP's kept");
+    }
     (void)dhcp_client_init();
+}
+
+static uint8_t s_rn_dhcp_type;   /* the server's last answer, 0: none */
+static uint32_t s_rn_dhcp_ip;     /* and the address in it */
+
+static bool rn_dhcp_hook(const uint8_t *frame, uint16_t len)
+{
+    const dhcp_packet_t *p = (const dhcp_packet_t *)(frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + UDP_HDR_LEN);
+    s_rn_dhcp_type = p->options[2];
+    s_rn_dhcp_ip = NET_NTOHL(p->yiaddr);
+    return rn_count_hook(frame, len);
+}
+
+/* Message from the station with MAC 02:..:n; ip (option 50) and server: 0 leaves the option out */
+static uint8_t rn_dhcp_msg(uint8_t n, uint8_t type, uint32_t ip, uint32_t server, uint32_t ciaddr)
+{
+    dhcp_packet_t p;
+    memset(&p, 0, sizeof(p));
+    p.op = DHCP_OP_BOOTREQUEST;
+    p.htype = DHCP_HTYPE_ETHERNET;
+    p.hlen = DHCP_HLEN_ETHERNET;
+    p.ciaddr = NET_HTONL(ciaddr);
+    p.magic_cookie = NET_HTONL(DHCP_MAGIC_COOKIE);
+    p.chaddr[0] = 2U;
+    p.chaddr[5] = n;
+    uint8_t *o = p.options;
+    *o++ = DHCP_OPT_MSG_TYPE; *o++ = 1U; *o++ = type;
+    const uint32_t ip_be = NET_HTONL(ip);
+    const uint32_t server_be = NET_HTONL(server);
+    if (ip != 0U)
+    {
+        *o++ = DHCP_OPT_REQUESTED_IP; *o++ = 4U; memcpy(o, &ip_be, 4U); o += 4;
+    }
+    if (server != 0U)
+    {
+        *o++ = DHCP_OPT_SERVER_ID; *o++ = 4U; memcpy(o, &server_be, 4U); o += 4;
+    }
+    *o = DHCP_OPT_END;
+    memset(s_rn_frame, 0, sizeof(s_rn_frame));
+    memcpy(((ethernet_header_t *)s_rn_frame)->src_mac, p.chaddr, ETH_ADDR_LEN);
+    s_rn_dhcp_type = 0U;
+    s_rn_dhcp_ip = 0U;
+    (void)dhcp_process_packet(s_rn_frame, (const uint8_t *)&p, (uint16_t)sizeof(p));
+    return s_rn_dhcp_type;
 }
 
 /* DISCOVER or REQUEST from client n to the SoftAP server; returns true if it answered */
@@ -571,6 +1285,7 @@ static bool rn_dhcp_ask(uint8_t n, uint8_t type)
     p.chaddr[5] = n;
     p.options[0] = DHCP_OPT_MSG_TYPE; p.options[1] = 1U; p.options[2] = type;
     p.options[3] = DHCP_OPT_END;
+    memcpy(((ethernet_header_t *)s_rn_frame)->src_mac, p.chaddr, ETH_ADDR_LEN);
     s_rn_sent = 0U;
     (void)dhcp_process_packet(s_rn_frame, (const uint8_t *)&p, (uint16_t)sizeof(p));
     return s_rn_sent != 0U;
@@ -596,8 +1311,7 @@ static void rn_dhcp_server(void)
         (void)rn_dhcp_ask(n, DHCP_MSG_REQUEST);
         rn_dhcp_wait(10U);
     }
-    REGRESS_ASSERT(!rn_dhcp_ask(9U, DHCP_MSG_DISCOVER) && !rn_dhcp_ask(9U, DHCP_MSG_REQUEST),
-                   "pool full of running leases: a fifth client gets no answer");
+    REGRESS_ASSERT(!rn_dhcp_ask(9U, DHCP_MSG_DISCOVER), "pool full of running leases: a fifth client gets no offer");
     REGRESS_ASSERT(dhcp_get_lease(0)->mac[5] == 1U, "the first client keeps its address");
 
     rn_dhcp_wait(DHCP_DEFAULT_LEASE_TIME_SEC - 35U);   /* only the first lease has run out */
@@ -612,9 +1326,74 @@ static void rn_dhcp_server(void)
     {
         (void)rn_dhcp_ask(n, DHCP_MSG_DISCOVER);
     }
-    REGRESS_ASSERT(!rn_dhcp_ask(9U, DHCP_MSG_DISCOVER), "offered addresses are held");
     rn_dhcp_wait(DHCP_OFFER_HOLD_SEC);
-    REGRESS_ASSERT(rn_dhcp_ask(9U, DHCP_MSG_DISCOVER), "and freed when never requested");
+    REGRESS_ASSERT(rn_dhcp_ask(9U, DHCP_MSG_DISCOVER), "offers never requested are freed");
+
+    /* A stranger's REQUEST takes no address, whatever it names */
+    const uint32_t base = DHCP_DEFAULT_BASE_IP;
+    wifi_host_set_tx_hook(rn_dhcp_hook);
+    (void)dhcp_init();
+    for (uint8_t n = 1U; n <= 8U; n++)
+    {
+        REGRESS_ASSERT(rn_dhcp_msg(n, DHCP_MSG_REQUEST, 0U, 0U, 0U) == DHCP_MSG_NAK &&
+                       rn_dhcp_msg(n, DHCP_MSG_REQUEST, base, DHCP_DEFAULT_GATEWAY, 0U) == DHCP_MSG_NAK,
+                       "REQUEST without an offer refused");
+    }
+    (void)dhcp_get_telemetry(&dt);
+    REGRESS_ASSERT(dt.active_leases == 0U && !dhcp_get_lease(0)->active, "and no lease taken");
+
+    /* DISCOVERs with changing MACs: a real phone still gets an address, and the offer it lost is refused */
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_DISCOVER, 0U, 0U, 0U) == DHCP_MSG_OFFER, "offer");
+    const uint32_t lost = s_rn_dhcp_ip;
+    for (uint8_t n = 20U; n < 60U; n++)
+    {
+        rn_dhcp_wait(1U);
+        (void)rn_dhcp_msg(n, DHCP_MSG_DISCOVER, 0U, 0U, 0U);
+    }
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_REQUEST, lost, DHCP_DEFAULT_GATEWAY, 0U) == DHCP_MSG_NAK,
+                   "an offer given to somebody else is not acknowledged");
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_DISCOVER, 0U, 0U, 0U) == DHCP_MSG_OFFER, "offer during the flood");
+    const uint32_t ip = s_rn_dhcp_ip;
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_REQUEST, ip, DHCP_DEFAULT_GATEWAY, 0U) == DHCP_MSG_ACK && s_rn_dhcp_ip == ip,
+                   "and the lease");
+    for (uint8_t n = 60U; n < 100U; n++)
+    {
+        (void)rn_dhcp_msg(n, DHCP_MSG_DISCOVER, 0U, 0U, 0U);
+        REGRESS_ASSERT(s_rn_dhcp_ip != ip, "an acknowledged address is never offered to others");
+    }
+
+    /* Back with a remembered address */
+    (void)dhcp_init();
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_REQUEST, base + 2U, 0U, 0U) == DHCP_MSG_ACK && s_rn_dhcp_ip == base + 2U,
+                   "remembered address still free: ACK");
+    REGRESS_ASSERT(rn_dhcp_msg(1U, DHCP_MSG_REQUEST, 0U, 0U, base + 2U) == DHCP_MSG_ACK && s_rn_dhcp_ip == base + 2U,
+                   "renewed through ciaddr");
+    REGRESS_ASSERT(rn_dhcp_msg(2U, DHCP_MSG_REQUEST, base + 2U, 0U, 0U) == DHCP_MSG_NAK, "somebody else's address: NAK");
+    REGRESS_ASSERT(rn_dhcp_msg(2U, DHCP_MSG_REQUEST, NET_IP4_ADDR(10, 0, 0, 7), 0U, 0U) == DHCP_MSG_NAK &&
+                   rn_dhcp_msg(2U, DHCP_MSG_REQUEST, base + DHCP_MAX_LEASES, 0U, 0U) == DHCP_MSG_NAK,
+                   "address outside the pool: NAK");
+    REGRESS_ASSERT(rn_dhcp_msg(2U, DHCP_MSG_DISCOVER, 0U, 0U, 0U) == DHCP_MSG_OFFER && s_rn_dhcp_ip != base + 2U,
+                   "then another address is offered");
+    const uint8_t left[ETH_ADDR_LEN] = { 2U, 0U, 0U, 0U, 0U, 1U };
+    dhcp_release_lease(left);
+    REGRESS_ASSERT(rn_dhcp_msg(3U, DHCP_MSG_REQUEST, base + 2U, 0U, 0U) == DHCP_MSG_ACK, "free again once the station left");
+
+    /* The client address must be the station's own */
+    (void)dhcp_init();
+    dhcp_packet_t p;
+    memset(&p, 0, sizeof(p));
+    p.op = DHCP_OP_BOOTREQUEST;
+    p.htype = DHCP_HTYPE_ETHERNET;
+    p.hlen = DHCP_HLEN_ETHERNET;
+    p.magic_cookie = NET_HTONL(DHCP_MAGIC_COOKIE);
+    p.chaddr[5] = 77U;
+    p.options[0] = DHCP_OPT_MSG_TYPE; p.options[1] = 1U; p.options[2] = DHCP_MSG_DISCOVER;
+    (void)dhcp_process_packet(s_rn_frame, (const uint8_t *)&p, (uint16_t)sizeof(p));
+    REGRESS_ASSERT(!dhcp_get_lease(0)->active, "a made-up client address gets nothing");
+
+    REGRESS_ASSERT(rn_dhcp_msg(4U, DHCP_MSG_DISCOVER, 0U, 0U, 0U) == DHCP_MSG_OFFER &&
+                   rn_dhcp_msg(4U, DHCP_MSG_REQUEST, base, NET_IP4_ADDR(192, 168, 1, 254), 0U) == 0U,
+                   "REQUEST meant for another server not answered");
 
     (void)dhcp_init();
     wifi_host_set_tx_hook(NULL);
@@ -625,18 +1404,32 @@ void regress_net(void)
     printf("  [TEST] regressions: net...\n");
     rn_mdns_compression();
 
+    net_config_t saved;
+    (void)net_get_config(&saved);
+    rn_mdns_sources();
     wifi_host_set_tx_hook(rn_tx_hook);
     rn_syn_flood();
     rn_rst();
     rn_zero_window();
+    rn_window_toggle(5000U);
+    rn_window_toggle(500U);
+    rn_slow_reader();
+    rn_pool_reserve();
+    rn_idle();
+    rn_reack();
+    rn_tx_refused();
     rn_mss();
     rn_data_needs_ack();
+    rn_checksum_and_ack_range();
     wifi_host_set_tx_hook(NULL);
     (void)tcp_init();
 
-    net_config_t saved;
-    (void)net_get_config(&saved);
     rn_destination();
+    rn_ip_header();
+    rn_speedtest_sources();
+    rn_arp_learning();
+    rn_arp_table();
+    rn_arp_unresolved();
     rn_dhcp_client();
     rn_dhcp_server();
     (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);

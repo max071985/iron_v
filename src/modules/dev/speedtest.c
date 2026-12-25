@@ -350,6 +350,20 @@ speedtest_status_t speedtest_run_udp_tx(uint32_t target_ip,
 /* Inbound UDP Packet Processing & Echo Reflection                           */
 /* ========================================================================= */
 
+/* The reflector answers hosts of the IP interface's own subnet only: a spoofed source cannot make
+ * the board send to a third network, a broadcast or a multicast group */
+static bool speedtest_source_answerable(uint32_t src_ip)
+{
+    net_config_t cfg;
+    net_get_config(&cfg);
+    uint32_t host_mask = ~cfg.netmask;
+    uint32_t host = src_ip & host_mask;
+
+    return cfg.ip != 0U && cfg.netmask != 0U && src_ip != cfg.ip &&
+           (src_ip & cfg.netmask) == (cfg.ip & cfg.netmask) &&
+           host != 0U && host != host_mask;       /* not the network or broadcast address */
+}
+
 speedtest_status_t speedtest_process_udp_packet(const uint8_t *frame,
                                                 const uint8_t *payload,
                                                 uint16_t payload_len)
@@ -383,7 +397,7 @@ speedtest_status_t speedtest_process_udp_packet(const uint8_t *frame,
         uint32_t sender_ip = NET_NTOHL(ip->src_ip);
         uint16_t sender_port = NET_NTOHS(udp->src_port);
 
-        if (payload_len <= sizeof(s_speedtest_packet_buf))
+        if (payload_len <= sizeof(s_speedtest_packet_buf) && speedtest_source_answerable(sender_ip))
         {
             memcpy(s_speedtest_packet_buf, payload, payload_len);
             speedtest_packet_header_t *resp_hdr = (speedtest_packet_header_t *)s_speedtest_packet_buf;

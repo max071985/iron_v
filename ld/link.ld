@@ -95,7 +95,9 @@ SECTIONS
         :*/uart.o(.text .text.*)
         :*/usb_serial.o(.text .text.*)
         :*/console.o(.text .text.*)
+        :*/line_edit.o(.text .text.*)
         :*/utils.o(.text .text.*)
+        :*/format.o(.text .text.*)
         :*/string.o(.text .text.*)
         :*/arena.o(.text .text.*)
         :*/clock.o(.text .text.*)
@@ -129,7 +131,7 @@ SECTIONS
             :*/crt0.o :*/trap_entry.o :*/trap.o :*/panic.o
             :*/task_switch.o :*/task.o :*/interrupt.o :*/dpc.o
             :*/systimer.o :*/timer.o :*/wdt.o :*/uart.o
-            :*/usb_serial.o :*/console.o :*/utils.o :*/string.o
+            :*/usb_serial.o :*/console.o :*/line_edit.o :*/utils.o :*/format.o :*/string.o
             :*/arena.o :*/clock.o :*/mmu.o :*/power.o :*/main.o
             :*/wifi_os_adapter.o :*/wifi.o :*/net.o :*/tcp.o
             :*/flash_rom.o :*/hw_rng.o :*/looptime.o

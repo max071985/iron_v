@@ -19,10 +19,17 @@ void regress_fail(const char *file, int line, const char *msg);
     if (!(cond)) { regress_fail(__FILE__, __LINE__, (msg)); } \
 } while (0)
 
+/* Moves the host clock, systimer_get_us() (tests/test_freestanding.c) */
+void host_clock_advance_us(uint64_t us);
+
 void regress_net(void);
 void regress_web(void);
 void regress_storage(void);
 void regress_wifi(void);
 void regress_misc(void);
+void regress_format(void);
+void regress_json(void);
+void regress_mqtt(void);
+void regress_usb(void);
 
 #endif

@@ -27,7 +27,20 @@ typedef struct {
     uint32_t uart_active;        /* UART0 hardware console active flag */
     uint32_t wifi_packets_rx;    /* Total received Wi-Fi network packets */
     uint32_t wifi_packets_tx;    /* Total transmitted Wi-Fi network packets */
+    uint32_t reset_cause;        /* soc_reset_cause_t of the last reset */
+    uint32_t wifi_heap_used;     /* Wi-Fi adapter heap: bytes in use, most in use, failed requests */
+    uint32_t wifi_heap_peak;
+    uint32_t wifi_alloc_failures;
+    uint32_t wifi_timers_peak;   /* blob timer slots: most in use, requests refused */
+    uint32_t wifi_timers_refused;
 } system_health_telemetry_t;
+
+/* What makes `health` report FAIL, one bit each */
+#define SHELL_HEALTH_WDT_RESET           (1U << 0)   /* the last reset was a watchdog or brownout */
+#define SHELL_HEALTH_DPC_DROPS           (1U << 1)
+#define SHELL_HEALTH_HEAP_FAILURES       (1U << 2)
+#define SHELL_HEALTH_TIMERS_REFUSED      (1U << 3)
+uint32_t shell_health_problems(const system_health_telemetry_t *h);
 
 /* ========================================================================= */
 /* Interactive Shell Telemetry Structure                                     */

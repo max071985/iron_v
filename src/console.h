@@ -16,9 +16,6 @@
 #define CONSOLE_MASK_USB                 (1U << 1)
 #define CONSOLE_MASK_ALL                 (CONSOLE_MASK_UART0 | CONSOLE_MASK_USB)
 
-/* Maximum Shell Command Line Buffer Length */
-#define CONSOLE_MAX_LINE_LEN             128U
-
 /* Backend Interface Function Pointers (per Roadmap Task 2.5) */
 typedef struct {
     void (*putc)(char c);
@@ -56,5 +53,10 @@ int console_read_line_nonblocking(char *out_buffer, size_t max_len);
 /* Prompt & asynchronous notification line redrawing */
 void console_reprint_prompt_and_buffer(void);
 void console_print_async_notice(const char *msg);
+
+#if !defined(__riscv)
+/* Host tests: receives every console_puts() string when set */
+extern void (*g_host_console_hook)(const char *s);
+#endif
 
 #endif /* CONSOLE_H */

@@ -315,10 +315,25 @@ static bool http_host_is_own(const char *host, size_t len)
     return ncfg.ip != 0U && http_host_is(host, len, ip);
 }
 
+static bool http_is_page(const char *path)
+{
+    return strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0 || strcmp(path, "/setup") == 0;
+}
+
+/* The captive DNS answers every name, so a browser on the setup network can show a page under any
+ * of them. Its /api/ calls would then be refused (forbidden_host): send it to the board's address */
+static bool http_page_needs_portal_address(const char *req, size_t req_len, const char *path)
+{
+    const char *host = NULL;
+    size_t host_len = 0U;
+    return http_is_page(path) && http_header_find(req, req_len, HTTP_HOST_HEADER, &host, &host_len) > 0U &&
+           !http_host_is_own(host, host_len) && provisioning_request_from_setup_ap();
+}
+
 /* NULL when the request may be served, else the error code for the 403 reply.
  * A request without Host (old non-browser clients) or without Origin is accepted. */
 static const char *http_origin_check(const char *req, size_t req_len, http_method_t method,
-                                     const char *path, const char *query)
+                                     const char *path)
 {
     const char *host = NULL;
     const char *origin = NULL;
@@ -334,8 +349,7 @@ static const char *http_origin_check(const char *req, size_t req_len, http_metho
         return "forbidden_host";
     }
 
-    bool changes_state = (method != HTTP_METHOD_GET && method != HTTP_METHOD_HEAD) ||
-                         (strcmp(path, "/api/wifi/scan") == 0 && strstr(query, PROV_SCAN_REFRESH_PARAM) != NULL);
+    bool changes_state = method != HTTP_METHOD_GET && method != HTTP_METHOD_HEAD;
     if (!changes_state || origins == 0U)
     {
         return NULL;
@@ -630,7 +644,7 @@ static http_status_t http_serve_request(const char *raw_request, size_t req_len,
     http_status_t ret_status = HTTP_OK;
     http_response_set_gzip_body(NULL, 0U);
 
-    const char *forbidden = http_origin_check(raw_request, req_len, method, path_buf, query_buf);
+    const char *forbidden = http_origin_check(raw_request, req_len, method, path_buf);
     if (forbidden != NULL)
     {
         status_line = HTTP_STATUS_LINE_403;
@@ -646,6 +660,13 @@ static http_status_t http_serve_request(const char *raw_request, size_t req_len,
         http_str_append(body_buf, sizeof(body_buf), "{\"status\":\"error\",\"error\":\"payload_too_large\"}\r\n");
         s_http_telemetry.responses_err++;
         ret_status = HTTP_ERR_BUFFER_TOO_SMALL;
+    }
+    else if (route != NULL && method != HTTP_METHOD_POST &&
+             http_page_needs_portal_address(raw_request, req_len, path_buf))
+    {
+        status_line = HTTP_STATUS_LINE_302;
+        captive_redirect = true;
+        content_type = HTTP_MIME_TEXT;
     }
     else if (route != NULL)
     {
@@ -681,8 +702,7 @@ static http_status_t http_serve_request(const char *raw_request, size_t req_len,
             content_type = HTTP_MIME_TEXT;
             body_buf[0] = '\0';
         }
-        else if (strcmp(path_buf, "/") == 0 || strcmp(path_buf, "/index.html") == 0 ||
-                 strcmp(path_buf, "/setup") == 0)
+        else if (http_is_page(path_buf))
         {
             content_type = HTTP_MIME_HTML;
         }
@@ -858,6 +878,34 @@ static bool http_req_slot_alive(const http_req_slot_t *slot)
            pcb->remote_ip == slot->remote_ip && pcb->remote_port == slot->remote_port;
 }
 
+/* All slots taken: aborts an incomplete request old enough to be stalled, the oldest of the same
+ * source if there is one, else the oldest. NULL while all are fresh: the newcomer waits and resends */
+static http_req_slot_t *http_req_slot_evict(uint32_t remote_ip)
+{
+    uint64_t now_us = systimer_get_us();
+    http_req_slot_t *victim = NULL;
+    for (uint32_t i = 0U; i < HTTP_REQUEST_SLOTS; i++)
+    {
+        http_req_slot_t *slot = &s_http_req_slots[i];
+        if (now_us + HTTP_REQUEST_DEADLINE_US < slot->deadline_us + HTTP_REQUEST_EVICT_AGE_US)
+        {
+            continue;
+        }
+        bool same = slot->remote_ip == remote_ip;
+        if (victim == NULL || (same && victim->remote_ip != remote_ip) ||
+            (same == (victim->remote_ip == remote_ip) && slot->deadline_us < victim->deadline_us))
+        {
+            victim = slot;
+        }
+    }
+    if (victim != NULL)
+    {
+        (void)tcp_abort(victim->pcb);
+        victim->pcb = NULL;
+    }
+    return victim;
+}
+
 /* Slot of this connection, or a free one (slots of closed connections are reclaimed) */
 static http_req_slot_t *http_req_slot_get(tcp_pcb_t *pcb)
 {
@@ -877,6 +925,10 @@ static http_req_slot_t *http_req_slot_get(tcp_pcb_t *pcb)
         {
             free_slot = slot;
         }
+    }
+    if (free_slot == NULL)
+    {
+        free_slot = http_req_slot_evict(pcb->remote_ip);
     }
     if (free_slot != NULL)
     {

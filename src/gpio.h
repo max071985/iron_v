@@ -29,6 +29,12 @@
 #define GPIO_PIN_MIN                     0U
 #define GPIO_PIN_MAX                     30U
 #define GPIO_PIN_COUNT                   31U
+/* Wired to the SPI flash the firmware runs from: reconfiguring one stops the chip */
+#define GPIO_FLASH_PIN_FIRST             24U
+#define GPIO_FLASH_PIN_LAST              30U
+/* D- and D+ of the USB-Serial-JTAG: reconfiguring one takes the USB console down */
+#define GPIO_USB_PIN_FIRST               12U
+#define GPIO_USB_PIN_LAST                13U
 
 /* ========================================================================= */
 /* GPIO Register Offsets (TRM §7.9 Register Summary)                         */
@@ -249,6 +255,12 @@ typedef struct {
  * Enables GPIO and IO_MUX peripheral clocks, releases resets.
  */
 int gpio_init(void);
+
+/*
+ * gpio_pin_usable
+ * False for pins that do not exist, the SPI flash pins and the USB pins; every per-pin call below refuses those.
+ */
+bool gpio_pin_usable(uint32_t pin);
 
 /*
  * gpio_set_direction

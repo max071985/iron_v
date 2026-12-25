@@ -17,8 +17,8 @@
 extern "C" {
 #endif
 
-/* Maximum simultaneously tracked software timers */
-#define WIFI_MAX_ACTIVE_TIMERS 24U
+/* Maximum simultaneously tracked software timers; the blob's call sites can ask for 25 at once */
+#define WIFI_MAX_ACTIVE_TIMERS 32U
 /* PHY PLL tracking period (ESP-IDF CONFIG_ESP_PHY_PLL_TRACK_PERIOD_MS default) */
 #define WIFI_PHY_PLL_TRACK_PERIOD_US 1000000ULL
 
@@ -26,10 +26,14 @@ extern "C" {
 void wifi_os_adapter_init(void);
 void wifi_os_adapter_poll(void);
 void wifi_os_adapter_print_timers(void);
+/* Main loop, after its task_yield(): restarts the chip when the blob's task is blocked for good */
+void wifi_os_adapter_watch_task(void);
 
 /* OSAL Static Arena telemetry query */
 void wifi_os_adapter_get_heap_stats(size_t *used_bytes, size_t *free_bytes, size_t *peak_bytes);
 void wifi_os_adapter_heap_peak_reset(void);
+/* Failed heap allocations, peak blob timer slots in use, timer requests refused for lack of a slot */
+void wifi_os_adapter_get_fault_stats(uint32_t *alloc_failures, uint32_t *timer_peak, uint32_t *timer_full);
 
 /* WPA Supplicant callbacks registration */
 void wifi_os_adapter_register_wpa_stubs(void);

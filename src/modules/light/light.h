@@ -29,6 +29,7 @@
 
 #define LIGHT_NVS_KEY                    "light_state"
 #define LIGHT_NVS_SETTLE_US              10000000ULL   /* write once the state held for 10 s */
+#define LIGHT_NVS_MIN_INTERVAL_US        60000000ULL   /* and at most once a minute (flash wear) */
 #define LIGHT_STATE_COALESCE_US          250000ULL     /* at most one state report per 250 ms */
 
 /* NVS word: [31] on, [30:24] brightness, [23:16] r, [15:8] g, [7:0] b */

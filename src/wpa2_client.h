@@ -53,6 +53,9 @@ extern "C" {
 #define WPA2_AES_KEYWRAP_BLOCK              8U
 #define WPA2_AES_KEYWRAP_MIN_LEN            24U     /* IV + two 64-bit blocks */
 #define WPA2_KEY_DATA_MAX_LEN               256U
+/* A rekey whose message 4 is not confirmed in this time ends the connection; an AP repeats
+ * message 3 for about 4 s (hostapd: 4 tries, 1 s apart) */
+#define WPA2_REKEY_CONFIRM_TIMEOUT_US       5000000ULL
 
 /* Association RSN element buffer handed to the blob by reference:
  * struct wifi_appie header + IE (ESP-IDF assoc_ie_buf, ASSOC_IE_LEN + 2) */
@@ -124,7 +127,8 @@ typedef enum {
     WPA2_ERR_TX_FAIL                = -9,
     WPA2_ERR_UNSUPPORTED            = -10,
     WPA2_ERR_PROTOCOL               = -11,
-    WPA2_ERR_CRYPTO                 = -12   /* SHA accelerator did not finish (REV-16) */
+    WPA2_ERR_CRYPTO                 = -12,  /* SHA accelerator did not finish (REV-16) */
+    WPA2_ERR_KEY_INSTALL            = -13
 } wpa2_status_t;
 
 /* Why the last join attempt stopped; shown by `sta status` */
@@ -136,7 +140,9 @@ typedef enum {
     WPA2_FAIL_ANONCE_MISMATCH,
     WPA2_FAIL_IE_MISMATCH,          /* RSN IE in M3 differs from the beacon */
     WPA2_FAIL_BAD_KEY_DATA,         /* key data not decryptable or no CCMP GTK */
-    WPA2_FAIL_M4_TX                 /* blob reported M4 TX failure */
+    WPA2_FAIL_M4_TX,                /* blob reported M4 TX failure */
+    WPA2_FAIL_KEY_INSTALL,          /* the driver refused the PTK or GTK */
+    WPA2_FAIL_M3_MIC                /* only M3s with a wrong MIC came: forged frames, not the passphrase */
 } wpa2_fail_t;
 
 /* ========================================================================= */
@@ -212,6 +218,8 @@ typedef struct {
 /* Subsystem Lifecycle */
 wpa2_status_t wpa2_client_init(void);
 wpa2_status_t wpa2_client_configure(const char *ssid, const char *passphrase);
+/* Credentials cleared: wipes the cached PMK. A running connection stays until its next PTK rekey */
+void          wpa2_client_forget_pmk(void);
 wpa2_status_t wpa2_client_start(void);
 wpa2_status_t wpa2_client_stop(void);
 wpa2_state_t  wpa2_client_get_state(void);
@@ -225,6 +233,8 @@ void          wpa2_client_on_associated(const uint8_t *bssid);
 void          wpa2_client_on_disconnected(uint8_t reason);
 wpa2_status_t wpa2_client_rx_eapol(const uint8_t *src_mac, const uint8_t *frame, uint16_t len);
 void          wpa2_client_eapol_txdone(uint8_t *eapol, size_t len, bool tx_failure);
+/* Main loop: leaves the connection after a failed key install or a rekey without a confirmed M4 */
+void          wpa2_client_tick(void);
 
 /* Handover & Home LAN Join Orchestrator */
 wpa2_status_t wpa2_client_handover(const char *ssid, const char *passphrase);
@@ -241,9 +251,10 @@ wpa2_status_t wpa2_crypto_prf512(const uint8_t *pmk, const uint8_t *mac1, const 
                                  const uint8_t *nonce1, const uint8_t *nonce2,
                                  wpa2_ptk_t *out_ptk);
 /* MIC over an EAPOL frame starting at the 802.1X header; the MIC field is
- * treated as zero */
+ * treated as zero. Key data up to WPA2_KEY_DATA_MAX_LEN */
 wpa2_status_t wpa2_crypto_compute_mic(const uint8_t *kck, const uint8_t *eapol_frame,
                                       uint16_t frame_len, uint8_t *out_mic);
+/* RFC 3394 with at most WPA2_KEY_DATA_MAX_LEN wrapped bytes; out_plain holds wrapped_len - 8 bytes */
 wpa2_status_t wpa2_crypto_aes_unwrap(const uint8_t *kek, const uint8_t *wrapped,
                                      uint16_t wrapped_len, uint8_t *out_plain,
                                      uint16_t *out_plain_len);

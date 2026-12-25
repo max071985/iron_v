@@ -71,9 +71,36 @@ MAP_INPUT_NAME_RE = re.compile(r"^ ([^*\s]\S*)$")
 MAP_INPUT_CONT_RE = re.compile(r"^\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+(\S+)$")
 
 FUNC_RE = re.compile(r"^([0-9a-f]+) <([^>]+)>:$")
-CALL_RE = re.compile(r"\b(?:jal|j|jalr|tail|call)\b.*?\b([0-9a-f]{8}) <([^>+]+)(\+0x[0-9a-f]+)?>")
+CALL_RE = re.compile(r"\b(?:jal|j|jalr|jr|tail|call)\b.*?\b([0-9a-f]{8}) <([^>+]+)(\+0x[0-9a-f]+)?>")
 # objdump resolves lui/auipc + addi/load/store pairs to the address they form: "addi a0,a0,-1316 # 4081dadc <...>"
 DATA_REF_RE = re.compile(r"\s#\s([0-9a-f]{8})\b")
+# Fixed objdump lines and the CALL_RE target each must give (None: no call edge). A jr tail call is
+# "jr 638(t1) # 42068034 <sym>"; "jr ra" and "ret" have no resolved target and must not match.
+CALL_RE_SAMPLES = [
+    ("    42000100:\tjal\tra,42001234 <foo_bar>", "foo_bar"),
+    ("    42000104:\tj\t42001240 <baz>", "baz"),
+    ("    42000108:\tjalr\tt0 # 42002000 <qux>", "qux"),
+    ("    4200010c:\tjr\t638(t1) # 42068034 <phy_param_track_tot>", "phy_param_track_tot"),
+    ("    42000110:\tjr\tra", None),
+    ("    42000114:\tret", None),
+    ("    42000118:\tjr\t638(t1)", None),
+]
+
+
+def call_re_selfcheck():
+    """Exit when CALL_RE does not read the sample lines above as the call graph needs them (before the ELF checks)."""
+    bad = []
+    for line, want in CALL_RE_SAMPLES:
+        m = CALL_RE.search(line)
+        got = m.group(2) if m else None
+        if got != want:
+            bad.append(f"{line.strip()!r}: expected {want}, got {got}")
+    if bad:
+        print("CALL_RE self-check FAILED:")
+        for b in bad:
+            print(f"  {b}")
+        sys.exit(1)
+    print(f"CALL_RE self-check: {len(CALL_RE_SAMPLES)} sample lines OK")
 
 
 def find_objdump(explicit=None):
@@ -377,6 +404,7 @@ def module_sources():
 
 def run_suite(elf_path, bin_path, native_test_bin, objdump_path=None, profile="dev", modules=None,
               main_stack_min=MAIN_STACK_MIN_SIZE, map_path="build/dev/firmware.map"):
+    call_re_selfcheck()
     modules = list(modules or [])
     has = lambda m: m in modules
 

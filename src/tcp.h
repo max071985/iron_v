@@ -71,6 +71,8 @@
 
 #define TCP_CHALLENGE_ACK_INTERVAL_MS    100U          /* RFC 5961: at most one challenge ACK per interval */
 
+#define TCP_MAX_PEER_WINDOW              65535U        /* oldest ACK still plausible: snd_una - this */
+
 /* Zero window: an answered probe does not count towards giving up (RFC 1122 4.2.2.17), but a window that
  * stays closed this long drops the connection, so a peer cannot hold a PCB for ever */
 #define TCP_PERSIST_MAX_MS               600000U       /* 10 min */

@@ -403,6 +403,22 @@ static void rn_mss(void)
     wifi_host_set_tx_hook(rn_tx_hook);
 }
 
+static void rn_data_needs_ack(void)
+{
+    uint32_t s1;
+    tcp_pcb_t *c = rn_open(2400U, &s1);
+    const uint32_t rcv = RN_PEER_ISN + 1U;
+
+    rn_seg(2400U, RN_PORT, rcv, 0U, TCP_FLAG_PSH, RN_WND, NULL, 0U, "EVIL1");
+    REGRESS_ASSERT(s_rn_rx == 0U && c->rcv_nxt == rcv, "data without the ACK flag not taken");
+    rn_seg(2400U, RN_PORT, rcv, s1 + 0x40000000U, TCP_FLAG_ACK, RN_WND, NULL, 0U, "EVIL2");
+    REGRESS_ASSERT(s_rn_rx == 0U && c->rcv_nxt == rcv, "ACK of data never sent: not taken");
+    rn_seg(2400U, RN_PORT, rcv, s1 - 0x40000000U, TCP_FLAG_ACK, RN_WND, NULL, 0U, "EVIL3");
+    REGRESS_ASSERT(s_rn_rx == 0U && c->rcv_nxt == rcv, "implausibly old ACK: not taken");
+    rn_seg(2400U, RN_PORT, rcv, s1, TCP_FLAG_ACK | TCP_FLAG_PSH, RN_WND, NULL, 0U, "GOOD");
+    REGRESS_ASSERT(s_rn_rx == 4U, "data with a valid ACK delivered");
+}
+
 void regress_net(void)
 {
     printf("  [TEST] regressions: net...\n");
@@ -413,6 +429,7 @@ void regress_net(void)
     rn_rst();
     rn_zero_window();
     rn_mss();
+    rn_data_needs_ack();
     wifi_host_set_tx_hook(NULL);
     (void)tcp_init();
 }

@@ -1263,10 +1263,13 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
         return TCP_ERR_CONN;
     }
 
-    match->last_activity_ms = now;
     bool has_ack = (flags & TCP_FLAG_ACK) != 0U;
 
     /* 3. Handshake states */
+    if (match->state == TCP_STATE_SYN_SENT || match->state == TCP_STATE_SYN_RECEIVED)
+    {
+        match->last_activity_ms = now;
+    }
     if (match->state == TCP_STATE_SYN_SENT)
     {
         if ((flags & TCP_FLAG_SYN) != 0U && has_ack && ack_num == match->snd_max)
@@ -1350,24 +1353,38 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
         return TCP_OK;
     }
 
-    if (has_ack)
+    /* Every segment of a synchronized connection carries an acceptable ACK (RFC 9293 3.10.7.4,
+     * RFC 5961 section 5); without one, nothing in it is taken */
+    if (!has_ack)
     {
-        bool fin_acked = tcp_process_ack(match, ack_num, window, now);
-        if (fin_acked)
+        if ((flags & TCP_FLAG_SYN) != 0U)
         {
-            if (match->state == TCP_STATE_FIN_WAIT_1)
-            {
-                match->state = TCP_STATE_FIN_WAIT_2;
-            }
-            else if (match->state == TCP_STATE_CLOSING)
-            {
-                match->state = TCP_STATE_TIME_WAIT;
-            }
-            else if (match->state == TCP_STATE_LAST_ACK)
-            {
-                tcp_pcb_free(match, TCP_OK);
-                return TCP_OK;
-            }
+            tcp_challenge_ack(match, now);
+        }
+        return TCP_OK;
+    }
+    if (TCP_SEQ_GT(ack_num, match->snd_max) || TCP_SEQ_LT(ack_num, match->snd_una - TCP_MAX_PEER_WINDOW))
+    {
+        tcp_challenge_ack(match, now);
+        return TCP_OK;
+    }
+    match->last_activity_ms = now;
+
+    if (tcp_process_ack(match, ack_num, window, now))
+    {
+        /* Our FIN is acknowledged */
+        if (match->state == TCP_STATE_FIN_WAIT_1)
+        {
+            match->state = TCP_STATE_FIN_WAIT_2;
+        }
+        else if (match->state == TCP_STATE_CLOSING)
+        {
+            match->state = TCP_STATE_TIME_WAIT;
+        }
+        else if (match->state == TCP_STATE_LAST_ACK)
+        {
+            tcp_pcb_free(match, TCP_OK);
+            return TCP_OK;
         }
     }
 

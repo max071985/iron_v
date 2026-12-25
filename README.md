@@ -204,7 +204,8 @@ On a provisioned board, hold the BOOT button (long press) to open it again.
 - The API has no login: anyone on the same network can use it. It sends no CORS headers, refuses requests from
   other web origins, and `/api/` answers only when `Host` is the board's address, `iron-v` or `iron-v.local`
   (or is absent). A name your router gives the board, such as `iron-v.lan`, is refused (`forbidden_host`).
-- A request must be complete within 10 seconds, and a POST body is at most 255 bytes (413).
+- A request must be complete within 10 seconds, and a POST body is at most 255 bytes (413). Two requests can be
+  assembled at a time; an incomplete one older than 2 seconds gives way to a new client.
 
 ---
 

@@ -857,6 +857,34 @@ static bool http_req_slot_alive(const http_req_slot_t *slot)
            pcb->remote_ip == slot->remote_ip && pcb->remote_port == slot->remote_port;
 }
 
+/* All slots taken: aborts an incomplete request old enough to be stalled, the oldest of the same
+ * source if there is one, else the oldest. NULL while all are fresh: the newcomer waits and resends */
+static http_req_slot_t *http_req_slot_evict(uint32_t remote_ip)
+{
+    uint64_t now_us = systimer_get_us();
+    http_req_slot_t *victim = NULL;
+    for (uint32_t i = 0U; i < HTTP_REQUEST_SLOTS; i++)
+    {
+        http_req_slot_t *slot = &s_http_req_slots[i];
+        if (now_us + HTTP_REQUEST_DEADLINE_US < slot->deadline_us + HTTP_REQUEST_EVICT_AGE_US)
+        {
+            continue;
+        }
+        bool same = slot->remote_ip == remote_ip;
+        if (victim == NULL || (same && victim->remote_ip != remote_ip) ||
+            (same == (victim->remote_ip == remote_ip) && slot->deadline_us < victim->deadline_us))
+        {
+            victim = slot;
+        }
+    }
+    if (victim != NULL)
+    {
+        (void)tcp_abort(victim->pcb);
+        victim->pcb = NULL;
+    }
+    return victim;
+}
+
 /* Slot of this connection, or a free one (slots of closed connections are reclaimed) */
 static http_req_slot_t *http_req_slot_get(tcp_pcb_t *pcb)
 {
@@ -876,6 +904,10 @@ static http_req_slot_t *http_req_slot_get(tcp_pcb_t *pcb)
         {
             free_slot = slot;
         }
+    }
+    if (free_slot == NULL)
+    {
+        free_slot = http_req_slot_evict(pcb->remote_ip);
     }
     if (free_slot != NULL)
     {

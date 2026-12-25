@@ -494,6 +494,40 @@ static void regress_web_stalled(void)
     rw_net_down();
 }
 
+#define RW_GET_DEVICE "GET /api/v1/device HTTP/1.1\r\n\r\n"
+
+/* Stalled connections cannot hold both slots against a new client */
+static void regress_web_evict(void)
+{
+    static rw_peer_t a, b, c, d, e;
+    rw_net_up();
+
+    /* The oldest of the same source goes first, although another is older */
+    rw_connect(&a, RW_PEER_IP + 1U, 44001U);
+    rw_send(&a, 0x18U, "G");
+    regress_advance_clock(1000U);
+    rw_connect(&b, RW_PEER_IP, 44002U);
+    rw_send(&b, 0x18U, "G");
+    rw_connect(&c, RW_PEER_IP, 44003U);
+    regress_advance_clock(HTTP_REQUEST_EVICT_AGE_US - 1001U);
+    rw_send(&c, 0x18U, RW_GET_DEVICE);
+    REGRESS_ASSERT(c.rx == 0U && !a.rst && !b.rst, "fresh incomplete requests keep their slots");
+    regress_advance_clock(1001U);
+    c.seq -= (uint32_t)strlen(RW_GET_DEVICE);   /* the client resends */
+    rw_send(&c, 0x18U, RW_GET_DEVICE);
+    REGRESS_ASSERT(b.rst && !a.rst && c.rx > 0U, "stalled request of the same source gives way");
+
+    /* None of the same source: the oldest */
+    rw_connect(&d, RW_PEER_IP, 44004U);
+    rw_send(&d, 0x18U, "G");
+    regress_advance_clock(HTTP_REQUEST_EVICT_AGE_US);
+    rw_connect(&e, RW_PEER_IP + 2U, 44005U);
+    rw_send(&e, 0x18U, RW_GET_DEVICE);
+    REGRESS_ASSERT(a.rst && !d.rst && e.rx > 0U, "else the oldest one");
+
+    rw_net_down();
+}
+
 static void regress_web_body(void)
 {
     static char body[HTTP_MAX_QUERY_LEN + 1U];
@@ -776,6 +810,7 @@ void regress_web(void)
     regress_web_mqtt();
     regress_web_mqtt_rearp();
     regress_web_stalled();
+    regress_web_evict();
     regress_web_body();
     regress_web_credentials();
     regress_web_m4();

@@ -502,6 +502,62 @@ static void rn_destination(void)
     wifi_host_set_tx_hook(NULL);
 }
 
+/* --------------------------------------------------------------- DHCP ---- */
+/* Server reply with the client's current xid through net_input() */
+static void rn_dhcp_reply(uint8_t type, uint32_t yiaddr, uint32_t mask, uint32_t lease, net_if_t rx_if)
+{
+    static uint8_t dgram[UDP_HDR_LEN + sizeof(dhcp_packet_t)];
+    memset(dgram, 0, sizeof(dgram));
+    dgram[1] = DHCP_SERVER_PORT;
+    dgram[3] = DHCP_CLIENT_PORT;
+    dgram[4] = (uint8_t)(sizeof(dgram) >> 8U);
+    dgram[5] = (uint8_t)sizeof(dgram);
+    dhcp_packet_t *p = (dhcp_packet_t *)(dgram + UDP_HDR_LEN);
+    dhcp_client_telemetry_t t;
+    (void)dhcp_client_get_telemetry(&t);
+    p->op = DHCP_OP_BOOTREPLY;
+    p->xid = NET_HTONL(t.xid);
+    p->yiaddr = NET_HTONL(yiaddr);
+    p->magic_cookie = NET_HTONL(DHCP_MAGIC_COOKIE);
+    uint8_t *o = p->options;
+    const uint32_t mask_be = NET_HTONL(mask);
+    const uint32_t lease_be = NET_HTONL(lease);
+    o[0] = DHCP_OPT_MSG_TYPE; o[1] = 1U; o[2] = type;
+    o[3] = DHCP_OPT_SUBNET_MASK; o[4] = 4U; memcpy(&o[5], &mask_be, 4U);
+    o[9] = DHCP_OPT_LEASE_TIME; o[10] = 4U; memcpy(&o[11], &lease_be, 4U);
+    o[15] = DHCP_OPT_END;
+    /* Unicast to the offered address, which we do not have yet */
+    rn_ip((yiaddr != 0U) ? yiaddr : IPV4_BROADCAST_ADDR, IPV4_PROTO_UDP, 0U, dgram, sizeof(dgram), rx_if);
+}
+
+static void rn_dhcp_client(void)
+{
+    const uint32_t ip = NET_IP4_ADDR(10, 1, 2, 3);
+    const uint32_t mask = 0xFFFFFF00U;
+    dhcp_client_telemetry_t t;
+
+    (void)net_set_ip(0U, 0U, 0U);
+    (void)dhcp_client_init();
+    (void)dhcp_client_start();
+
+    rn_dhcp_reply(DHCP_MSG_OFFER, ip, mask, 600U, NET_IF_AP);
+    REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_DISCOVERING, "reply from the SoftAP side ignored");
+    rn_dhcp_reply(DHCP_MSG_OFFER, IPV4_BROADCAST_ADDR, mask, 600U, NET_IF_STA);
+    rn_dhcp_reply(DHCP_MSG_OFFER, MDNS_MULTICAST_IPV4, mask, 600U, NET_IF_STA);
+    rn_dhcp_reply(DHCP_MSG_OFFER, ip, 0xFF00FF00U, 600U, NET_IF_STA);
+    REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_DISCOVERING,
+                   "broadcast or multicast address and broken mask refused");
+    rn_dhcp_reply(DHCP_MSG_OFFER, ip, mask, 600U, NET_IF_STA);
+    REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_REQUESTING, "unicast OFFER before an address");
+    rn_dhcp_reply(DHCP_MSG_ACK, 0U, mask, 600U, NET_IF_STA);
+    REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_REQUESTING, "ACK with address 0 refused");
+    rn_dhcp_reply(DHCP_MSG_ACK, ip, mask, DHCP_LEASE_INFINITE, NET_IF_STA);
+    (void)dhcp_client_get_telemetry(&t);
+    REGRESS_ASSERT(t.state == DHCP_CLIENT_STATE_BOUND && t.lease_time_sec == DHCP_CLIENT_MAX_LEASE_SEC &&
+                   t.t1_sec == DHCP_CLIENT_MAX_LEASE_SEC / 2U, "infinite lease held as a finite one");
+    (void)dhcp_client_init();
+}
+
 void regress_net(void)
 {
     printf("  [TEST] regressions: net...\n");
@@ -519,5 +575,6 @@ void regress_net(void)
     net_config_t saved;
     (void)net_get_config(&saved);
     rn_destination();
+    rn_dhcp_client();
     (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);
 }

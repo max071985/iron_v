@@ -5842,12 +5842,13 @@ static void test_dhcp_client_rfc2131(void)
     dhcp_client_get_telemetry(&t);
     TEST_ASSERT(t.t1_sec == 300U && t.t2_sec == 400U, "Inconsistent T1 >= T2 from the server: default T1");
 
-    /* 9. Infinite lease: never renews, never expires */
+    /* 9. Infinite lease: held as a long finite one, so it is still renewed */
     dc_bind(DHCP_LEASE_INFINITE, 0U, 0U);
     dc_run(1000ULL * DC_SEC);
     dhcp_client_get_telemetry(&t);
-    TEST_ASSERT(t.state == DHCP_CLIENT_STATE_BOUND && s_dc_count == 0U && t.t1_sec == DHCP_LEASE_INFINITE &&
-                t.lease_left_sec == DHCP_LEASE_INFINITE, "Infinite lease: no renew, no expiry");
+    TEST_ASSERT(t.state == DHCP_CLIENT_STATE_BOUND && s_dc_count == 0U &&
+                t.t1_sec == DHCP_CLIENT_MAX_LEASE_SEC / 2U && t.lease_time_sec == DHCP_CLIENT_MAX_LEASE_SEC,
+                "Infinite lease: capped, renewal due at half of it");
 
     /* 10. Lease-less ACK: fallback lease */
     dc_bind(0U, 0U, 0U);

@@ -816,6 +816,11 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
                     {
                         dhcp_process_packet(frame, payload, payload_len);
                     }
+                    else if (dest_port == DHCP_CLIENT_PORT && rx_if != NET_IF_STA)
+                    {
+                        /* The client runs on the station: a SoftAP peer is never its server */
+                        s_net_telemetry.dropped_packets++;
+                    }
                     else if (dest_port == DHCP_CLIENT_PORT)
                     {
                         dhcp_client_process_packet(frame, payload, payload_len);

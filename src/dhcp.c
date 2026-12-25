@@ -1102,10 +1102,6 @@ dhcp_client_state_t dhcp_client_get_state(void)
 
 static uint32_t dhcp_client_secs_until(uint64_t now, uint64_t when_us)
 {
-    if (when_us == DHCP_CLIENT_TIME_NEVER)
-    {
-        return DHCP_LEASE_INFINITE;
-    }
     return (when_us > now) ? (uint32_t)((when_us - now) / DHCP_US_PER_SEC) : 0U;
 }
 
@@ -1232,38 +1228,32 @@ static void dhcp_client_bind(const dhcp_packet_t *pkt, const uint8_t *eth_frame,
     }
 
     uint32_t lease = (o->lease_sec != 0U) ? o->lease_sec : DHCP_CLIENT_FALLBACK_LEASE_SEC;
+    if (lease > DHCP_CLIENT_MAX_LEASE_SEC)
+    {
+        lease = DHCP_CLIENT_MAX_LEASE_SEC;
+    }
     s_dhcp_client_telem.lease_time_sec = lease;
-    if (lease == DHCP_LEASE_INFINITE)
+
+    /* Server values only when 0 < T1 < T2 < lease holds (RFC 2131 4.4.5) */
+    uint32_t t2 = (uint32_t)(((uint64_t)lease * DHCP_CLIENT_T2_NUM) / DHCP_CLIENT_T2_DEN);
+    if (o->t2_sec != 0U && o->t2_sec < lease)
     {
-        s_dhcp_client_telem.t1_sec = DHCP_LEASE_INFINITE;
-        s_dhcp_client_telem.t2_sec = DHCP_LEASE_INFINITE;
-        s_lease_t1_us = DHCP_CLIENT_TIME_NEVER;
-        s_lease_t2_us = DHCP_CLIENT_TIME_NEVER;
-        s_lease_end_us = DHCP_CLIENT_TIME_NEVER;
+        t2 = o->t2_sec;
     }
-    else
+    uint32_t t1 = (uint32_t)(((uint64_t)lease * DHCP_CLIENT_T1_NUM) / DHCP_CLIENT_T1_DEN);
+    if (o->t1_sec != 0U && o->t1_sec < t2)
     {
-        /* Server values only when 0 < T1 < T2 < lease holds (RFC 2131 4.4.5) */
-        uint32_t t2 = (uint32_t)(((uint64_t)lease * DHCP_CLIENT_T2_NUM) / DHCP_CLIENT_T2_DEN);
-        if (o->t2_sec != 0U && o->t2_sec < lease)
-        {
-            t2 = o->t2_sec;
-        }
-        uint32_t t1 = (uint32_t)(((uint64_t)lease * DHCP_CLIENT_T1_NUM) / DHCP_CLIENT_T1_DEN);
-        if (o->t1_sec != 0U && o->t1_sec < t2)
-        {
-            t1 = o->t1_sec;
-        }
-        else if (t1 > t2)
-        {
-            t1 = t2;
-        }
-        s_dhcp_client_telem.t1_sec = t1;
-        s_dhcp_client_telem.t2_sec = t2;
-        s_lease_t1_us = dhcp_client_lease_point_us(t1);
-        s_lease_t2_us = dhcp_client_lease_point_us(t2);
-        s_lease_end_us = dhcp_client_lease_point_us(lease);
+        t1 = o->t1_sec;
     }
+    else if (t1 > t2)
+    {
+        t1 = t2;
+    }
+    s_dhcp_client_telem.t1_sec = t1;
+    s_dhcp_client_telem.t2_sec = t2;
+    s_lease_t1_us = dhcp_client_lease_point_us(t1);
+    s_lease_t2_us = dhcp_client_lease_point_us(t2);
+    s_lease_end_us = dhcp_client_lease_point_us(lease);
 
     bool renewed = (prev == DHCP_CLIENT_STATE_RENEWING || prev == DHCP_CLIENT_STATE_REBINDING);
     if (renewed)
@@ -1299,6 +1289,33 @@ static void dhcp_client_bind(const dhcp_packet_t *pkt, const uint8_t *eth_frame,
     }
 }
 
+/* A host address: not 0, loopback, multicast, reserved or broadcast */
+static bool dhcp_client_addr_usable(uint32_t ip)
+{
+    uint32_t first = ip >> 24U;
+    return first != 0U && first != DHCP_IP_LOOPBACK_NET && first < DHCP_IP_MULTICAST_NET;
+}
+
+/* OFFER/ACK sanity: a usable address; a mask, if given, of leading ones that does not make the address the
+ * network or broadcast address of its own subnet */
+static bool dhcp_client_offer_sane(uint32_t ip, uint32_t mask)
+{
+    if (!dhcp_client_addr_usable(ip))
+    {
+        return false;
+    }
+    if (mask == 0U)
+    {
+        return true;   /* option left out */
+    }
+    uint32_t host = ~mask;
+    if ((host & (host + 1U)) != 0U)
+    {
+        return false;
+    }
+    return host <= 1U || ((ip & host) != 0U && (ip & host) != host);
+}
+
 dhcp_status_t dhcp_client_process_packet(const uint8_t *eth_frame, const uint8_t *payload, uint16_t len)
 {
     if (payload == NULL || len < (sizeof(dhcp_packet_t) - DHCP_MIN_OPTIONS_LEN))
@@ -1325,7 +1342,13 @@ dhcp_status_t dhcp_client_process_packet(const uint8_t *eth_frame, const uint8_t
                        state == DHCP_CLIENT_STATE_RENEWING || state == DHCP_CLIENT_STATE_REBINDING);
     uint64_t now = systimer_get_us();
 
-    if (o.msg_type == DHCP_MSG_OFFER && state == DHCP_CLIENT_STATE_DISCOVERING && pkt->yiaddr != 0U)
+    if ((o.msg_type == DHCP_MSG_OFFER || o.msg_type == DHCP_MSG_ACK) &&
+        !dhcp_client_offer_sane(NET_NTOHL(pkt->yiaddr), o.subnet_mask))
+    {
+        return DHCP_ERR_CORRUPT_FRAME;
+    }
+
+    if (o.msg_type == DHCP_MSG_OFFER && state == DHCP_CLIENT_STATE_DISCOVERING)
     {
         /* First OFFER wins (SELECTING); same xid for the REQUEST */
         s_dhcp_client_telem.offers_received++;

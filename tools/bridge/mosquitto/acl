@@ -1,0 +1,13 @@
+# Iron-V bridge broker: who may publish (write) and receive (read) which topics. Mosquitto drops a denied
+# publish without telling the client. The user names match setup.sh; anything not listed is denied.
+
+# The board (src/modules/mqtt/mqtt.h): availability (also its Will), light state, HA discovery, commands.
+# + stands for the device id.
+user ironv
+topic write ironv/+/availability
+topic write ironv/+/light/state
+topic read ironv/+/light/set
+topic write homeassistant/light/+/config
+
+user homeassistant
+topic readwrite #

@@ -22,6 +22,7 @@ Topics, payloads and discovery: `ironv/<device_id>/{availability,light/state,lig
 |---|---|---|
 | `compose.yaml` | yes | Pinned images, host networking, restart policy |
 | `mosquitto/mosquitto.conf` | yes | Port 1883, login required, persistent retained messages |
+| `mosquitto/acl` | yes | Topics each broker user may publish and receive |
 | `homeassistant/configuration.yaml` | yes | HA base config, URLs from `secrets.yaml`, `packages/` |
 | `ha_http.py` | yes | HA HTTP settings (trusted proxy for Funnel, login ban) over the websocket API |
 | `homeassistant/google/google_assistant.yaml` | yes | Google package, active once linked into `packages/` |
@@ -169,6 +170,9 @@ not show up: HA Developer tools > Actions > `google_assistant.request_sync`.
 
 - Update: change the image tag in `compose.yaml`, re-check the board's discovery keys against
   `homeassistant/components/mqtt/light/schema_json.py` of that HA version, `podman compose up -d`.
+- After `git pull` changes `compose.yaml` or `mosquitto/`: `podman compose down && podman compose up -d`
+  (`docker compose` likewise). Do this right after the pull that adds `mosquitto/acl`: until the container is
+  re-created it runs without the ACL, and a restart or reboot of the old one fails on the new `mosquitto.conf`.
 - Logs: `podman logs ironv-mosquitto`, `podman logs ironv-homeassistant`.
 - New broker passwords: delete `local/mqtt.env`, `./setup.sh`, update the HA MQTT integration
   (Settings > Devices & services > MQTT > Reconfigure), `./setup.sh board`.
@@ -177,8 +181,11 @@ not show up: HA Developer tools > Actions > `google_assistant.request_sync`.
 
 ## Security notes
 
-- MQTT is plain TCP on the LAN (the board has no TLS); anyone on the LAN who has the board user's password can
-  control the light. The board's REST v1 has no auth (accepted risk, property model spec section 5).
+- MQTT is plain TCP on the LAN (the board has no TLS), so the passwords can be read off the LAN. `mosquitto/acl`
+  limits the board user to the board's topics: with that password one can fake any board's state and availability,
+  receive the commands sent to it, and publish light discovery messages, which make Home Assistant create
+  entities or change what an existing one points at, but cannot publish commands or read other topics. The `homeassistant` password gives every topic.
+  The board's REST v1 has no auth (accepted risk, property model spec section 5).
 - HA is public through Funnel: owner password, IP ban, no other users. Google authenticates with tokens issued by
   HA's own OAuth endpoints.
 - Never commit `local/`, `secrets.yaml` or the service account key; `.gitignore` keeps them out.

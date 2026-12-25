@@ -69,6 +69,7 @@ cmd_init() {
 
     # Password file (hashes only), rebuilt when missing or older than the credentials. Written inside the
     # container: after the first start the broker owns mosquitto/ (rootless podman maps it to a sub-UID).
+    local rebuilt=
     if [ ! -s mosquitto/passwd ] || [ "$CRED" -nt mosquitto/passwd ]; then
         "$RUNTIME" run --rm --env-file "$CRED" -v "$PWD/mosquitto:/m:Z" "$IMAGE" sh -c '
             rm -f /m/passwd && touch /m/passwd && chmod 0600 /m/passwd &&
@@ -76,7 +77,15 @@ cmd_init() {
             mosquitto_passwd -b /m/passwd "$MQTT_HA_USER" "$MQTT_HA_PASS" &&
             chown mosquitto:mosquitto /m/passwd' >/dev/null
         echo "mosquitto/passwd: users $MQTT_BOARD_USER, $MQTT_HA_USER"
-        if "$RUNTIME" container exists ironv-mosquitto 2>/dev/null; then
+        rebuilt=1
+    fi
+
+    if "$RUNTIME" container exists ironv-mosquitto 2>/dev/null; then
+        # A container from before the ACL keeps its old mounts, and a restart would not start the broker
+        if ! "$RUNTIME" container inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' ironv-mosquitto |
+            grep -qx /ironv/acl; then
+            echo "ironv-mosquitto has no ACL yet; re-create it: $RUNTIME compose down && $RUNTIME compose up -d"
+        elif [ -n "$rebuilt" ]; then
             "$RUNTIME" restart ironv-mosquitto >/dev/null
             echo "restarted ironv-mosquitto (new password file)"
         fi

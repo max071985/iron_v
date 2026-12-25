@@ -8,7 +8,17 @@ services:
     container_name: ironv-mosquitto
     network_mode: host
     restart: unless-stopped
+    # The ACL is copied in at start: Mosquitto wants it owned by its own user and not world-readable, and the
+    # tracked file has to stay the checkout owner's.
+    command:
+      - sh
+      - -c
+      - >-
+        cp /ironv/acl /mosquitto/config/acl &&
+        chown mosquitto:mosquitto /mosquitto/config/acl && chmod 0600 /mosquitto/config/acl &&
+        exec /usr/sbin/mosquitto -c /mosquitto/config/mosquitto.conf
     volumes:
+      - ./mosquitto/acl:/ironv/acl:ro,Z
       - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro,Z
       - ./mosquitto/passwd:/mosquitto/config/passwd:Z
       - ./mosquitto/data:/mosquitto/data:Z

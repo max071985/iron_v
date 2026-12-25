@@ -19,6 +19,9 @@ void regress_fail(const char *file, int line, const char *msg);
     if (!(cond)) { regress_fail(__FILE__, __LINE__, (msg)); } \
 } while (0)
 
+/* Moves the clock behind systimer_get_us() */
+void host_advance_us(uint64_t us);
+
 void regress_net(void);
 void regress_web(void);
 void regress_storage(void);

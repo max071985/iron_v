@@ -1058,6 +1058,26 @@ static void rn_dhcp_client(void)
     (void)dhcp_client_get_telemetry(&t);
     REGRESS_ASSERT(t.state == DHCP_CLIENT_STATE_BOUND && t.lease_time_sec == DHCP_CLIENT_MAX_LEASE_SEC &&
                    t.t1_sec == DHCP_CLIENT_MAX_LEASE_SEC / 2U, "infinite lease held as a finite one");
+
+    /* The lease runs out while the link is down */
+    net_config_t nc;
+    for (uint32_t softap = 0U; softap < 2U; softap++)
+    {
+        (void)dhcp_client_init();
+        (void)dhcp_client_start();
+        rn_dhcp_reply(DHCP_MSG_OFFER, ip, mask, 1U, NET_IF_STA);
+        rn_dhcp_reply(DHCP_MSG_ACK, ip, mask, 1U, NET_IF_STA);
+        (void)dhcp_client_stop();
+        if (softap != 0U)
+        {
+            (void)net_set_ip(DHCP_DEFAULT_GATEWAY, mask, DHCP_DEFAULT_GATEWAY);
+        }
+        host_advance_us(2U * DHCP_US_PER_SEC);
+        dhcp_client_tick();
+        (void)net_get_config(&nc);
+        REGRESS_ASSERT(nc.ip == ((softap != 0U) ? DHCP_DEFAULT_GATEWAY : 0U),
+                       "expired while the client is idle: address dropped, the SoftAP's kept");
+    }
     (void)dhcp_client_init();
 }
 

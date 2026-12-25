@@ -114,6 +114,11 @@ uint64_t systimer_get_ticks(void)
 
 static uint64_t s_host_now_us = 10000000ULL;   /* host clock; tests advance it */
 
+void host_advance_us(uint64_t us)
+{
+    s_host_now_us += us;
+}
+
 /* Host RNG (REV-20; the target reads the hardware in hw_rng.c). Default: xorshift32, values vary
  * like the hardware's but every run is the same. Tests that need an exact value pin one. */
 #define HOST_RNG_XORSHIFT_SEED   0x2545F491U

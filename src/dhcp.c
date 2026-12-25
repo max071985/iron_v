@@ -1003,10 +1003,15 @@ static dhcp_status_t dhcp_client_start_request(uint64_t now, dhcp_client_state_t
     return dhcp_client_transmit(now);
 }
 
-/* The address is gone (expiry or NAK): stop using it */
+/* The address is gone (expiry or NAK): stop using it. With the link down (IDLE) it is still configured, unless
+ * the SoftAP has set its own meanwhile. */
 static void dhcp_client_drop_lease(void)
 {
-    bool in_use = (s_dhcp_client_telem.state == DHCP_CLIENT_STATE_BOUND ||
+    net_config_t ncfg;
+    net_get_config(&ncfg);
+    bool in_use = ((s_dhcp_client_telem.state == DHCP_CLIENT_STATE_IDLE &&
+                    ncfg.ip == s_dhcp_client_telem.assigned_ip) ||
+                   s_dhcp_client_telem.state == DHCP_CLIENT_STATE_BOUND ||
                    s_dhcp_client_telem.state == DHCP_CLIENT_STATE_RENEWING ||
                    s_dhcp_client_telem.state == DHCP_CLIENT_STATE_REBINDING ||
                    s_dhcp_client_telem.state == DHCP_CLIENT_STATE_REBOOTING);

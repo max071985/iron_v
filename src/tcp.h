@@ -21,6 +21,10 @@
 /* TCP Configuration Constants (Zero Dynamic Heap Allocation)                */
 /* ========================================================================= */
 #define TCP_MAX_PCBS                     8U
+/* Half-open (SYN_RECEIVED) limit: a browser's six parallel connections fit; beyond it the oldest is recycled */
+#define TCP_MAX_HALF_OPEN                6U
+/* Slots incoming SYNs leave free while no tcp_connect() connection holds one */
+#define TCP_OUTBOUND_RESERVE             1U
 
 #define TCP_DEFAULT_WINDOW_BYTES         CONFIG_TCP_DEFAULT_WINDOW
 #define TCP_DEFAULT_SEGMENT_MSS          CONFIG_TCP_DEFAULT_MSS
@@ -111,6 +115,7 @@ typedef void (*tcp_err_fn)(void *arg, tcp_status_t err);
 typedef struct tcp_pcb {
     tcp_state_t state;
     bool in_use;
+    bool active_open;     /* created by tcp_connect() */
 
     /* Addressing tuple */
     uint32_t local_ip;

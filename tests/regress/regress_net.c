@@ -2,6 +2,9 @@
 #include <string.h>
 #include "regress.h"
 #include "mdns.h"
+#include "net.h"
+#include "tcp.h"
+#include "wifi.h"
 
 /* One query with qdcount questions in body (which starts at packet offset 12) */
 static mdns_status_t rn_mdns(uint16_t qdcount, const uint8_t *body, uint16_t len)
@@ -59,8 +62,193 @@ static void rn_mdns_compression(void)
     mdns_init();
 }
 
+/* ---------------------------------------------------------------- TCP ---- */
+#define RN_OUR_IP    NET_IP4_ADDR(192, 168, 1, 77)
+#define RN_PEER_IP   NET_IP4_ADDR(192, 168, 1, 50)
+#define RN_PORT      8080U
+#define RN_PEER_ISN  7000U
+#define RN_WND       4096U
+
+/* Last segment the stack sent, and counters */
+static struct {
+    uint32_t frames;
+    uint32_t seq;
+    uint32_t ack;
+    uint16_t dport;
+    uint16_t len;          /* payload bytes */
+    uint8_t  flags;
+} s_rn;
+static uint32_t s_rn_now = 1000000U;
+static uint32_t s_rn_rx;       /* bytes delivered to the application */
+static uint32_t s_rn_errs;     /* err_cb calls */
+
+static bool rn_tx_hook(const uint8_t *frame, uint16_t len)
+{
+    const ipv4_header_t *ip = (const ipv4_header_t *)(frame + ETH_HDR_LEN);
+    if (len < ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN || ip->protocol != IPV4_PROTO_TCP)
+    {
+        return true;
+    }
+    const tcp_header_t *t = (const tcp_header_t *)(frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN);
+    uint16_t hlen = (uint16_t)((t->data_offset_reserved >> TCP_DATA_OFFSET_SHIFT) * TCP_HDR_WORD_BYTES);
+    s_rn.frames++;
+    s_rn.seq = NET_NTOHL(t->seq_num);
+    s_rn.ack = NET_NTOHL(t->ack_num);
+    s_rn.dport = NET_NTOHS(t->dest_port);
+    s_rn.flags = t->flags;
+    s_rn.len = (uint16_t)(NET_NTOHS(ip->total_len) - IPV4_MIN_HDR_LEN - hlen);
+    return true;
+}
+
+static net_status_t rn_recv(void *arg, tcp_pcb_t *pcb, const uint8_t *data, uint16_t len)
+{
+    (void)arg;
+    (void)pcb;
+    (void)data;
+    s_rn_rx += len;
+    return NET_OK;
+}
+
+static void rn_err(void *arg, tcp_status_t err)
+{
+    (void)arg;
+    (void)err;
+    s_rn_errs++;
+}
+
+/* One segment from the peer; opt_len must be a multiple of 4 */
+static void rn_seg(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8_t flags, uint16_t wnd,
+                   const uint8_t *opt, uint16_t opt_len, const char *data)
+{
+    uint8_t pkt[IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + 40U + 64U];
+    memset(pkt, 0, sizeof(pkt));
+    ipv4_header_t *ip = (ipv4_header_t *)pkt;
+    tcp_header_t *t = (tcp_header_t *)(pkt + IPV4_MIN_HDR_LEN);
+    uint8_t *o = pkt + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN;
+    uint16_t len = (data != NULL) ? (uint16_t)strlen(data) : 0U;
+    uint16_t total = (uint16_t)(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + opt_len + len);
+    if (opt_len > 0U)
+    {
+        memcpy(o, opt, opt_len);
+    }
+    if (len > 0U)
+    {
+        memcpy(o + opt_len, data, len);
+    }
+    ip->ver_ihl = IPV4_VER_IHL_DEFAULT;
+    ip->total_len = NET_HTONS(total);
+    ip->protocol = IPV4_PROTO_TCP;
+    ip->src_ip = NET_HTONL(RN_PEER_IP);
+    ip->dest_ip = NET_HTONL(RN_OUR_IP);
+    t->src_port = NET_HTONS(sport);
+    t->dest_port = NET_HTONS(dport);
+    t->seq_num = NET_HTONL(seq);
+    t->ack_num = NET_HTONL(ack);
+    t->data_offset_reserved = (uint8_t)(((TCP_MIN_HDR_LEN + opt_len) / TCP_HDR_WORD_BYTES) << TCP_DATA_OFFSET_SHIFT);
+    t->flags = flags;
+    t->window = NET_HTONS(wnd);
+    t->checksum = NET_HTONS(net_tcp_checksum(RN_PEER_IP, RN_OUR_IP, t, (uint16_t)(TCP_MIN_HDR_LEN + opt_len),
+                                             o + opt_len, len));
+    (void)tcp_input(pkt, total);
+}
+
+static void rn_advance(uint32_t ms)
+{
+    s_rn_now += ms;
+    tcp_host_set_time_ms(s_rn_now);
+    tcp_tick();
+}
+
+static tcp_pcb_t *rn_listen(void)
+{
+    (void)tcp_init();
+    tcp_host_set_time_ms(s_rn_now);
+    s_rn_rx = 0U;
+    s_rn_errs = 0U;
+    tcp_pcb_t *l = tcp_new();
+    (void)tcp_bind(l, RN_PORT);
+    (void)tcp_listen(l, NULL);
+    tcp_set_recv_cb(l, rn_recv);
+    tcp_set_err_cb(l, rn_err);
+    return l;
+}
+
+static tcp_pcb_t *rn_find(uint16_t peer_port)
+{
+    for (uint32_t i = 0U; i < TCP_MAX_PCBS; i++)
+    {
+        const tcp_pcb_t *p = tcp_get_pcb(i);
+        if (p->in_use && p->state != TCP_STATE_LISTEN && p->remote_port == peer_port)
+        {
+            return (tcp_pcb_t *)p;
+        }
+    }
+    return NULL;
+}
+
+/* SYN; returns the sequence number that acknowledges the SYN-ACK */
+static uint32_t rn_syn(uint16_t port)
+{
+    rn_seg(port, RN_PORT, RN_PEER_ISN, 0U, TCP_FLAG_SYN, RN_WND, NULL, 0U, NULL);
+    return s_rn.seq + 1U;
+}
+
+static void rn_ack(uint16_t port, uint32_t ack)
+{
+    rn_seg(port, RN_PORT, RN_PEER_ISN + 1U, ack, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+}
+
+static void rn_syn_flood(void)
+{
+    (void)rn_listen();
+
+    /* Six parallel connections of one browser: all SYNs before the first ACK */
+    uint32_t ack[6];
+    for (uint16_t i = 0U; i < 6U; i++)
+    {
+        rn_advance(1U);
+        ack[i] = rn_syn((uint16_t)(2000U + i));
+    }
+    uint32_t up = 0U;
+    for (uint16_t i = 0U; i < 6U; i++)
+    {
+        rn_ack((uint16_t)(2000U + i), ack[i]);
+        tcp_pcb_t *c = rn_find((uint16_t)(2000U + i));
+        up += (c != NULL && c->state == TCP_STATE_ESTABLISHED) ? 1U : 0U;
+    }
+    REGRESS_ASSERT(up == 6U, "six parallel handshakes complete");
+
+    /* Flood of SYNs that are never completed */
+    (void)rn_listen();
+    for (uint16_t i = 0U; i < 40U; i++)
+    {
+        rn_advance(10U);
+        (void)rn_syn((uint16_t)(3000U + i));
+    }
+    REGRESS_ASSERT(rn_find(3000U) == NULL && rn_find(3039U) != NULL, "the oldest half-open connection is recycled");
+    rn_advance(10U);
+    uint32_t a = rn_syn(4000U);
+    rn_ack(4000U, a);
+    tcp_pcb_t *c = rn_find(4000U);
+    REGRESS_ASSERT(c != NULL && c->state == TCP_STATE_ESTABLISHED, "a real client still connects during the flood");
+    tcp_pcb_t *out = tcp_new();
+    REGRESS_ASSERT(out != NULL, "a slot is left for an outbound connection");
+    REGRESS_ASSERT(out != NULL && tcp_connect(out, RN_PEER_IP, 1883U) == TCP_OK, "outbound connect works");
+    for (uint16_t i = 0U; i < 40U; i++)
+    {
+        (void)rn_syn((uint16_t)(5000U + i));
+    }
+    REGRESS_ASSERT(out != NULL && out->in_use && out->remote_port == 1883U, "the flood does not take it");
+    REGRESS_ASSERT(s_rn_errs == 0U, "recycled half-open connections are not reported to the application");
+}
+
 void regress_net(void)
 {
     printf("  [TEST] regressions: net...\n");
     rn_mdns_compression();
+
+    wifi_host_set_tx_hook(rn_tx_hook);
+    rn_syn_flood();
+    wifi_host_set_tx_hook(NULL);
+    (void)tcp_init();
 }

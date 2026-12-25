@@ -567,6 +567,72 @@ static uint16_t tcp_next_ephemeral_port(void)
     return TCP_EPHEMERAL_PORT_MIN;
 }
 
+static bool tcp_pcb_stale(const tcp_pcb_t *p, uint32_t now)
+{
+    return p->state != TCP_STATE_LISTEN && p->idle_timeout_ms != TCP_IDLE_TIMEOUT_NEVER &&
+           (now - p->last_activity_ms) >= TCP_STALE_RECYCLE_MS;
+}
+
+/* PCB for an incoming SYN. Half-open connections are capped, and the slot reserved for tcp_connect() is left
+ * free: when either limit is reached the oldest half-open connection makes room (SYN flood). */
+static tcp_pcb_t *tcp_pcb_for_syn(uint32_t now)
+{
+    uint32_t available = 0U;
+    uint32_t half_open = 0U;
+    uint32_t reserve = TCP_OUTBOUND_RESERVE;
+    tcp_pcb_t *oldest = NULL;
+    tcp_pcb_t *stale = NULL;
+
+    for (uint32_t i = 0U; i < TCP_MAX_PCBS; i++)
+    {
+        tcp_pcb_t *p = &s_tcp_pcbs[i];
+        if (!p->in_use || p->state == TCP_STATE_TIME_WAIT || p->state == TCP_STATE_CLOSED)
+        {
+            available++;
+            continue;
+        }
+        if (p->active_open)
+        {
+            reserve = 0U;
+        }
+        if (p->state == TCP_STATE_SYN_RECEIVED)
+        {
+            half_open++;
+            /* rtt_start_ms: when the SYN arrived */
+            if (oldest == NULL || (now - p->rtt_start_ms) > (now - oldest->rtt_start_ms))
+            {
+                oldest = p;
+            }
+        }
+        else if (stale == NULL && tcp_pcb_stale(p, now))
+        {
+            stale = p;
+        }
+    }
+
+    tcp_pcb_t *victim = NULL;
+    if (half_open >= TCP_MAX_HALF_OPEN)
+    {
+        victim = oldest;
+    }
+    else if (available > reserve)
+    {
+        return tcp_new();
+    }
+    else
+    {
+        victim = (stale != NULL) ? stale : oldest;
+    }
+    if (victim == NULL)
+    {
+        return NULL;
+    }
+    uint32_t idx = (uint32_t)(victim - s_tcp_pcbs);
+    /* A half-open connection was never handed to the application */
+    tcp_pcb_free(victim, (victim->state == TCP_STATE_SYN_RECEIVED) ? TCP_OK : TCP_ERR_TIMEOUT);
+    return tcp_pcb_claim(idx, now);
+}
+
 /* ========================================================================= */
 /* Core Lifecycle Initialization                                             */
 /* ========================================================================= */
@@ -624,8 +690,7 @@ tcp_pcb_t *tcp_new(void)
     for (uint32_t i = 0; i < TCP_MAX_PCBS; i++)
     {
         tcp_pcb_t *p = &s_tcp_pcbs[i];
-        if (p->state != TCP_STATE_LISTEN && p->idle_timeout_ms != TCP_IDLE_TIMEOUT_NEVER &&
-            (now - p->last_activity_ms) >= TCP_STALE_RECYCLE_MS)
+        if (tcp_pcb_stale(p, now))
         {
             tcp_pcb_free(p, TCP_ERR_TIMEOUT);
             return tcp_pcb_claim(i, now);
@@ -684,6 +749,7 @@ tcp_status_t tcp_connect(tcp_pcb_t *pcb, uint32_t remote_ip, uint16_t remote_por
     pcb->local_ip    = cfg.ip;
     pcb->remote_ip   = remote_ip;
     pcb->remote_port = remote_port;
+    pcb->active_open = true;
 
     /* Transition to SYN_SENT and dispatch the SYN; retransmitted by tcp_tick until answered */
     uint32_t now = tcp_time_ms();
@@ -1054,7 +1120,7 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
     /* 2. Handle connection establishment on listening PCB */
     if (match == NULL && listener != NULL && (flags & TCP_FLAG_SYN) != 0U)
     {
-        tcp_pcb_t *conn = tcp_new();
+        tcp_pcb_t *conn = tcp_pcb_for_syn(now);
         if (conn == NULL)
         {
             return TCP_ERR_MEM;
@@ -1169,6 +1235,7 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
         conn->snd_wnd         = window;
         conn->state           = TCP_STATE_SYN_RECEIVED;
         s_tcp_telemetry.syn_received_count++;
+        conn->rtt_start_ms = now;
         tcp_send_ctl(conn, TCP_FLAG_SYN | TCP_FLAG_ACK);
         conn->snd_nxt++;
         tcp_note_sent(conn, conn->snd_nxt);

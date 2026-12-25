@@ -77,7 +77,8 @@ DATA_REF_RE = re.compile(r"\s#\s([0-9a-f]{8})\b")
 
 
 def find_objdump(explicit=None):
-    for cand in ([explicit] if explicit else []) + ["riscv64-unknown-elf-objdump", "riscv64-elf-objdump"]:
+    for cand in ([explicit] if explicit else []) + ["riscv64-unknown-elf-objdump", "riscv64-elf-objdump",
+                                             "riscv-none-elf-objdump"]:
         if cand and shutil.which(cand):
             return cand
     return None
@@ -92,7 +93,7 @@ def iram_call_closure(elf_path, objdump, in_iram, in_flash, in_flash_rodata=lamb
     pointers are not followed.
     """
     listing = subprocess.run([objdump, "-d", "--no-show-raw-insn", elf_path],
-                             capture_output=True, text=True, check=True).stdout
+                             capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
     names, calls, refs, cur = {}, {}, {}, None
     for line in listing.splitlines():
         m = FUNC_RE.match(line)
@@ -132,7 +133,7 @@ def iram_call_closure(elf_path, objdump, in_iram, in_flash, in_flash_rodata=lamb
 def rom_flash_callers(elf_path, objdump):
     """Functions that directly call a ROM SPI flash entry point: [(caller, callee)]."""
     listing = subprocess.run([objdump, "-d", "--no-show-raw-insn", elf_path],
-                             capture_output=True, text=True, check=True).stdout
+                             capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
     out, cur = set(), None
     for line in listing.splitlines():
         m = FUNC_RE.match(line)
@@ -151,9 +152,10 @@ def map_input_sections(map_path):
     Long input section names put address, size and source on the next line.
     """
     out, cur, pending, started = [], None, None, False
-    with open(map_path, errors="replace") as f:
+    with open(map_path, encoding="utf-8", errors="replace") as f:
         for line in f:
-            line = line.rstrip("\n")
+            # A Windows-hosted ld writes "libs/esp32c6\\libpp.a(...)"
+            line = line.rstrip("\n").replace("\\", "/")
             if not started:
                 started = line.startswith("Linker script and memory map")
                 continue
@@ -365,7 +367,7 @@ def module_sources():
     out = {}
     for mk in sorted(glob.glob(os.path.join(REPO_ROOT, "src", "modules", "*", "module.mk"))):
         name = os.path.basename(os.path.dirname(mk))
-        with open(mk) as f:
+        with open(mk, encoding="utf-8") as f:
             for line in f:
                 m = re.match(r"^MODULE_SRCS_%s\s*:?=\s*(.*)$" % re.escape(name), line.strip())
                 if m:
@@ -573,7 +575,7 @@ def run_suite(elf_path, bin_path, native_test_bin, objdump_path=None, profile="d
     t9_pass = False
     native_desc = f"{native_test_bin} not found (run 'make host-test')"
     if os.path.exists(native_test_bin):
-        run_res = subprocess.run([native_test_bin], capture_output=True, text=True)
+        run_res = subprocess.run([os.path.abspath(native_test_bin)], capture_output=True, encoding="utf-8", errors="replace")
         t9_pass = (run_res.returncode == 0)
         native_desc = f"ExitCode={run_res.returncode}, Status: {run_res.stdout.strip().splitlines()[-2] if run_res.stdout else 'no output'}"
 

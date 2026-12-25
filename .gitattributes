@@ -1,0 +1,7 @@
+# Every text file is checked out with LF on every OS: SHA256SUMS and the licence it covers are
+# compared byte for byte, and shell scripts, linker scripts and Makefiles must not get CRLF.
+* text=auto eol=lf
+
+*.a   binary
+*.bin binary
+*.elf binary

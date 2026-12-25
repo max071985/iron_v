@@ -136,7 +136,8 @@ SECTIONS
         ) :*(.rodata .rodata.* .srodata .srodata.*)
         /* Vendor constants and log strings (REV-35, as ESP-IDF): flash by default for
          * every vendor archive; libphy keeps its constants in DRAM (IDF: noflash_data). */
-        EXCLUDE_FILE(*libphy.a:*) *esp32c6/lib*.a:(.rodata .rodata.* .srodata .srodata.*)
+        /* "?" not "/": a Windows-hosted ld names these members "libs/esp32c6\lib*.a" */
+        EXCLUDE_FILE(*libphy.a:*) *esp32c6?lib*.a:(.rodata .rodata.* .srodata .srodata.*)
         *(.rodata_wlog*)
         . = ALIGN(4);
         __start_iron_modules = .;

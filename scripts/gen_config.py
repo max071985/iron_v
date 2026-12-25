@@ -176,13 +176,13 @@ def render(profile_values, local_values, profile=None, modules_dir=MODULES_DIR):
 
 def write_if_changed(path, content):
     try:
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             if f.read() == content:
                 return False
     except OSError:
         pass
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    with open(path, 'w') as f:
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
         f.write(content)
     return True
 
@@ -246,7 +246,7 @@ def self_test():
     assert names, 'no profiles in ' + profiles_dir
     for name in names:
         assert PROFILE_RE.match(name), 'bad profile name ' + name
-        with open(os.path.join(profiles_dir, name + '.config')) as f:
+        with open(os.path.join(profiles_dir, name + '.config'), encoding='utf-8') as f:
             render(parse(f.read(), name + '.config', local=False), {}, name)
     print('gen_config self-test: OK (profiles: %s)' % ', '.join(names))
 
@@ -262,11 +262,11 @@ def main(argv):
     profile, header, makefrag, profile_file = args[1:5]
     local_file = args[5] if len(args) == 6 else None
     try:
-        with open(profile_file) as f:
+        with open(profile_file, encoding='utf-8') as f:
             profile_values = parse(f.read(), profile_file, local=False)
         local_values = {}
         if local_file is not None:
-            with open(local_file) as f:
+            with open(local_file, encoding='utf-8-sig') as f:
                 local_values = parse(f.read(), local_file)
         h, mk = render(profile_values, local_values, profile)
     except (ConfigError, OSError) as e:

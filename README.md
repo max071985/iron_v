@@ -47,6 +47,8 @@ iron-v/
 ├── scripts/                                     # Build generators
 │   ├── gen_config.py                            # Profile + .config -> config_gen.h / config.mk
 │   ├── gen_web.py                               # Page -> minified, gzip-compressed C array
+│   ├── find_port.py                             # Windows: serial port detection for flash/monitor
+│   ├── setup_windows.ps1                        # Windows: tool check / install
 │   └── gen_headers.py                           # SVD-to-C header generation utility
 ├── tools/bridge/                                # Optional: Mosquitto + Home Assistant (+ Google) bridge
 ├── src/modules/                                 # Optional modules, one directory each (module.mk)
@@ -89,28 +91,52 @@ iron-v/
 ### Toolchain
 
 1. **RISC-V Bare-Metal GCC Toolchain:**
-   - `riscv64-unknown-elf-gcc` or `riscv64-elf-gcc` with `rv32imac` multilib support.
+   - `riscv64-unknown-elf-gcc`, `riscv64-elf-gcc` or `riscv-none-elf-gcc` (xPack) with `rv32imac` multilib support.
+   - The Makefile picks the first one on `PATH`; override with `CROSS_COMPILE=<prefix>`.
 2. **Python 3 & esptool:**
-   - `python3` (v3.8+)
-   - `esptool.py` (v4.0+)
+   - Python v3.8+ (`python3` or `python`; override with `PYTHON=`)
+   - `esptool` (v4.x or v5.x, as `esptool`, `esptool.py` or the Python module)
 3. **Host Build Tools:**
-   - GNU `make`
+   - GNU `make` (v4.3+)
    - Host `gcc` (for running native host unit tests)
-   - `picocom`, `minicom`, or standard terminal emulator
+   - Linux: `picocom` for `make monitor`
 
 ### Ubuntu / Debian Installation
 
 ```bash
 # Install compiler and build utilities
 sudo apt update
-sudo apt install -y gcc-riscv64-unknown-elf gcc make python3 python3-pip picocom
+sudo apt install -y gcc-riscv64-unknown-elf gcc make python3 picocom
 
-# Install esptool for flashing
-pip3 install esptool
+# Install esptool for flashing (or: pipx install esptool)
+sudo apt install -y esptool
 
 # Grant user permissions for serial access
 sudo usermod -aG dialout,uucp $USER
 ```
+
+### Windows Installation
+
+Native Windows (no WSL) uses the same Makefile and targets. It needs
+[Git for Windows](https://git-scm.com/download/win) (its `sh` and core utilities run the recipes),
+GNU Make 4.3+, a MinGW-w64 GCC for the host tests, the xPack RISC-V GCC, Python, `esptool` and `pyserial`.
+
+```powershell
+# Check the tools and print the install command for each missing one
+powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1
+
+# Install the missing ones (winget, pip --user, xPack RISC-V GCC with SHA-256 verification)
+powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1 -Install
+```
+The script does not edit `PATH` for the xPack toolchain: add the `bin` directory it prints, then open a
+new terminal. `make` can be run from PowerShell, `cmd` or Git Bash.
+
+- **Build and test:** `make`, `make PROFILE=dev`, `make -j8 test` (as below).
+- **Flash:** `make flash` finds the board (native USB `303A:1001`, else a CP210x/CH340/FTDI bridge) with
+  `pyserial`; or name it: `make flash PORT=COM7`.
+- **Monitor:** `make monitor` (or `PORT=COM7`) runs `pyserial` miniterm with DTR and RTS deasserted, so
+  the board is not reset. Exit with `Ctrl+]`. Use Windows Terminal, PowerShell or `cmd`: the Git Bash
+  (mintty) window may not pass keystrokes through.
 
 ---
 
@@ -152,11 +178,11 @@ make test
 ### 3. Flash to Target
 Connect the ESP32-C6 board via USB and run:
 ```bash
-# Automatically detects /dev/ttyACM0 or /dev/ttyUSB0 (PROFILE=dev for the test build)
+# Automatically detects /dev/ttyACM0 or /dev/ttyUSB0, on Windows the COM port (PROFILE=dev for the test build)
 make flash
 
 # Or specify a port manually:
-make flash PORT=/dev/ttyACM0
+make flash PORT=/dev/ttyACM0    # Windows: PORT=COM7
 ```
 
 ### 4. Interactive Console

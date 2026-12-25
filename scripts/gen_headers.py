@@ -36,7 +36,7 @@ def generate_headers(svd_path, output_dir):
                 source_peripheral = peripheral
 
         header_path = os.path.join(output_dir, f"{name.lower()}.h")
-        with open(header_path, 'w') as f:
+        with open(header_path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(f"/*\n * {name}.h\n * {description_text}\n * Base Address: {base_address}\n */\n\n")
             f.write(f"#ifndef {name}_H\n#define {name}_H\n\n")
             f.write(f"#include <stdint.h>\n\n")

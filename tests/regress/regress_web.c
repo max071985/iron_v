@@ -438,8 +438,12 @@ static void rw_connect(rw_peer_t *p, uint32_t ip, uint16_t port)
     rw_send(p, 0x10U, NULL);
 }
 
+static net_config_t s_rw_net;
+
 static void rw_net_up(void)
 {
+    (void)net_get_config(&s_rw_net);
+    (void)net_set_ip(NET_IP4_ADDR(192, 168, 1, 1), 0xFFFFFF00U, NET_IP4_ADDR(192, 168, 1, 1));
     (void)tcp_init();
     (void)http_server_init();
     (void)provisioning_init();
@@ -453,6 +457,7 @@ static void rw_net_down(void)
     wifi_host_set_tx_hook(NULL);
     (void)http_server_stop();
     (void)tcp_init();
+    (void)net_set_ip(s_rw_net.ip, s_rw_net.netmask, s_rw_net.gateway);
 }
 
 static void regress_web_stalled(void)

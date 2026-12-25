@@ -3203,6 +3203,7 @@ static void test_tcp_reliability(void)
         pattern[i] = (uint8_t)(i * 7U + 3U);
     }
 
+    arp_insert(NET_IP4_ADDR(192, 168, 1, 50), (const uint8_t *)"\x02\x00\x00\x00\x00\x32");   /* the peer */
     TEST_ASSERT(tcp_init() == TCP_OK, "tcp_init");
     s_tt_now = 100000U;
     tcp_host_set_time_ms(s_tt_now);
@@ -3457,19 +3458,21 @@ static void test_tcp_reliability(void)
     uint32_t full0 = tt.sndbuf_full;
     TEST_ASSERT(tcp_write(a, big, sizeof(big)) == TCP_OK, "4 KB response buffered");
     TEST_ASSERT(tcp_write(a, big, 1U) == TCP_ERR_MEM, "per-connection cap");
-    uint32_t left = TCP_SNDBUF_CHUNKS * TCP_SNDBUF_CHUNK_SIZE - TCP_SNDBUF_PCB_MAX_BYTES;
+    uint32_t left = TCP_SNDBUF_SHARED_CHUNKS * TCP_SNDBUF_CHUNK_SIZE - TCP_SNDBUF_PCB_MAX_BYTES;
     TEST_ASSERT(tcp_sndbuf_space(b) == left && tcp_write(b, big, (uint16_t)(left + 1U)) == TCP_ERR_MEM,
                 "pool exhaustion refuses the whole write");
-    TEST_ASSERT(tcp_write(b, big, (uint16_t)left) == TCP_OK && tcp_sndbuf_free_chunks() == 0U, "the rest of the pool fits");
+    TEST_ASSERT(tcp_write(b, big, (uint16_t)left) == TCP_OK && tcp_sndbuf_free_chunks() == TCP_SNDBUF_OUTBOUND_CHUNKS,
+                "the rest of the pool fits");
     tcp_sndbuf_usage(&pool_now, &pool_peak);
-    TEST_ASSERT(pool_now == TCP_SNDBUF_CHUNKS && pool_peak == TCP_SNDBUF_CHUNKS, "send-pool usage and peak: all chunks");
+    TEST_ASSERT(pool_now == TCP_SNDBUF_SHARED_CHUNKS && pool_peak == TCP_SNDBUF_SHARED_CHUNKS,
+                "send-pool usage and peak: all shared chunks");
     tcp_get_telemetry(&tt);
     TEST_ASSERT(tt.sndbuf_full == full0 + 2U, "refusals counted");
     tcp_abort(a);
     tcp_abort(b);
     TEST_ASSERT(tcp_sndbuf_free_chunks() == TCP_SNDBUF_CHUNKS, "abort returns the buffers");
     tcp_sndbuf_usage(&pool_now, &pool_peak);
-    TEST_ASSERT(pool_now == 0U && pool_peak == TCP_SNDBUF_CHUNKS, "peak kept after the buffers return");
+    TEST_ASSERT(pool_now == 0U && pool_peak == TCP_SNDBUF_SHARED_CHUNKS, "peak kept after the buffers return");
     tcp_sndbuf_peak_reset();
     tcp_sndbuf_usage(&pool_now, &pool_peak);
     TEST_ASSERT(pool_peak == 0U, "peak reset to the current use");
@@ -3674,6 +3677,7 @@ static void test_http_overload(void)
     TEST_ASSERT(expect_len > TCP_SNDBUF_PCB_MAX_BYTES / 2U, "page response fills half the per-connection backlog");
     TEST_ASSERT(http_server_start(HO_HTTP_PORT) == HTTP_OK, "HTTP server listening");
 
+    arp_insert(NET_IP4_ADDR(192, 168, 1, 50), (const uint8_t *)"\x02\x00\x00\x00\x00\x32");   /* the peer */
     memset(s_ho, 0, sizeof(s_ho));
     s_tt_now = 200000U;
     tcp_host_set_time_ms(s_tt_now);
@@ -4958,6 +4962,7 @@ static void test_mdns_traffic_rules(void)
     mdns_tick(t + 200U * MDNS_ANNOUNCE_INTERVAL_US);
     TEST_ASSERT(s_td_mdns_frames == 3U, "No second announcement for an address that changed");
     net_set_ip(0x0A000029U, 0xFFFFFF00U, 0x0A000001U);
+    arp_insert(0x0A000032U, (const uint8_t *)"\x02\x11\x22\x33\x44\x55");   /* the address change emptied the table */
 
     /* Multicast answers at most once per second (RFC 6762 6) */
     s_host_now_us += 10U * MDNS_US_PER_SEC;
@@ -5637,6 +5642,10 @@ static void test_hw_rng_consumers(void)
     host_rng_unpin();
 
     /* 1. TCP: every connection draws its own ISN */
+    net_config_t saved_net;
+    net_get_config(&saved_net);
+    net_set_ip(NET_IP4_ADDR(192, 168, 1, 77), 0xFFFFFF00U, NET_IP4_ADDR(192, 168, 1, 1));
+    arp_insert(NET_IP4_ADDR(192, 168, 1, 50), (const uint8_t *)"\x02\x00\x00\x00\x00\x32");   /* the peer */
     TEST_ASSERT(tcp_init() == TCP_OK, "tcp_init");
     s_tt_now = 100000U;
     tcp_host_set_time_ms(s_tt_now);
@@ -5708,6 +5717,7 @@ static void test_hw_rng_consumers(void)
     tcp_abort(p3);
     tcp_abort(p4);
     wifi_host_set_tx_hook(NULL);
+    net_set_ip(saved_net.ip, saved_net.netmask, saved_net.gateway);
     TEST_ASSERT(tcp_init() == TCP_OK, "stack reset");
 
     /* 4. DHCP: a random xid per exchange, never the previous one */

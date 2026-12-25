@@ -400,14 +400,20 @@ mdns_status_t mdns_process_query(const uint8_t *payload, uint16_t len, uint32_t 
         return MDNS_OK;
     }
 
+    /* Unicast answers stay on the link (RFC 6762 11): a forged source must not aim them elsewhere */
+    bool on_link = (net_next_hop(src_ip) == src_ip);
     bool legacy = (src_port != MDNS_PORT) && (src_ip != 0U);
+    if (legacy && !on_link)
+    {
+        return MDNS_ERR_INVALID_ARG;
+    }
     uint64_t now_us = systimer_get_us();
     bool multicast_recent = (s_mdns_last_multicast_us != 0U);
     uint64_t since_multicast_us = now_us - s_mdns_last_multicast_us;
     /* QU question (RFC 6762 5.4): unicast, unless our record has not been multicast for a
      * quarter of its TTL (then everyone's cache gets the refresh) */
     bool unicast = legacy ||
-                   (unicast_requested && src_ip != 0U && multicast_recent &&
+                   (unicast_requested && src_ip != 0U && on_link && multicast_recent &&
                     since_multicast_us < ((uint64_t)MDNS_DEFAULT_TTL_SEC * MDNS_US_PER_SEC / MDNS_QU_MULTICAST_FRESH_DIV));
     if (!unicast && multicast_recent && since_multicast_us < MDNS_MULTICAST_MIN_INTERVAL_US)
     {

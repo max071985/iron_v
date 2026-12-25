@@ -45,6 +45,9 @@ static net_config_t s_net_config = {
 static arp_entry_t s_arp_table[ARP_TABLE_CAPACITY];
 static uint32_t s_gateway_asked_ms = 0U;   /* last who-has for the gateway from net_learn_neighbour */
 static bool s_gateway_asked = false;
+/* Sender of the datagram being handled: a reply to it needs no ARP entry (mDNS queries come by multicast) */
+static uint32_t s_reply_ip = 0U;
+static const uint8_t *s_reply_mac = NULL;
 static net_telemetry_t s_net_telemetry;
 static bool s_net_initialized = false;
 static bool s_net_trace = false;
@@ -113,18 +116,15 @@ static net_udp_handler_t net_udp_listener(uint16_t port)
 /* Subsystem Lifecycle Initialization                                        */
 /* ========================================================================= */
 
+static void net_forget_neighbours(void)
+{
+    memset(s_arp_table, 0, sizeof(s_arp_table));
+    s_gateway_asked = false;
+}
+
 net_status_t net_init(void)
 {
-    /* Clear ARP table */
-    for (uint32_t i = 0; i < ARP_TABLE_CAPACITY; i++)
-    {
-        s_arp_table[i].ip = 0U;
-        memset(s_arp_table[i].mac, 0, ETH_ADDR_LEN);
-        s_arp_table[i].valid = false;
-        s_arp_table[i].updated_ticks = 0U;
-    }
-
-    s_gateway_asked = false;
+    net_forget_neighbours();
 
     /* Clear telemetry */
     memset(&s_net_telemetry, 0, sizeof(s_net_telemetry));
@@ -159,9 +159,7 @@ net_status_t net_init(void)
 
 net_status_t net_reset_defaults(void)
 {
-    s_net_config.ip      = NET_DEFAULT_IP;
-    s_net_config.netmask = NET_DEFAULT_NETMASK;
-    s_net_config.gateway = NET_DEFAULT_GATEWAY;
+    (void)net_set_ip(NET_DEFAULT_IP, NET_DEFAULT_NETMASK, NET_DEFAULT_GATEWAY);
 
     uint8_t mac_buf[ETH_ADDR_LEN] = {0};
     if (wifi_get_mac_addr(mac_buf) == WIFI_OK)
@@ -188,6 +186,11 @@ net_status_t net_set_ip(uint32_t ip, uint32_t netmask, uint32_t gateway)
         net_init();
     }
 
+    /* Another network, whose hosts may use the same addresses (SoftAP hand-over); a DHCP renewal changes nothing */
+    if (ip != s_net_config.ip || netmask != s_net_config.netmask || gateway != s_net_config.gateway)
+    {
+        net_forget_neighbours();
+    }
     s_net_config.ip      = ip;
     s_net_config.netmask = netmask;
     s_net_config.gateway = gateway;
@@ -451,6 +454,18 @@ uint16_t net_udp_checksum(uint32_t src_ip, uint32_t dest_ip,
 /* ARP Resolution & Static Cache Management                                  */
 /* ========================================================================= */
 
+static arp_entry_t *arp_find(uint32_t ip)
+{
+    for (uint32_t i = 0; i < ARP_TABLE_CAPACITY; i++)
+    {
+        if (s_arp_table[i].valid && s_arp_table[i].ip == ip)
+        {
+            return &s_arp_table[i];
+        }
+    }
+    return NULL;
+}
+
 net_status_t arp_lookup(uint32_t ip, uint8_t *out_mac)
 {
     if (out_mac == NULL)
@@ -458,16 +473,14 @@ net_status_t arp_lookup(uint32_t ip, uint8_t *out_mac)
         return NET_ERR_INVALID_ARG;
     }
 
-    for (uint32_t i = 0; i < ARP_TABLE_CAPACITY; i++)
+    arp_entry_t *entry = arp_find(ip);
+    if (entry == NULL)
     {
-        if (s_arp_table[i].valid && s_arp_table[i].ip == ip)
-        {
-            memcpy(out_mac, s_arp_table[i].mac, ETH_ADDR_LEN);
-            return NET_OK;
-        }
+        return NET_ERR_NOT_FOUND;
     }
-
-    return NET_ERR_NOT_FOUND;
+    memcpy(out_mac, entry->mac, ETH_ADDR_LEN);
+    entry->used_ms = net_time_ms();
+    return NET_OK;
 }
 
 net_status_t arp_insert(uint32_t ip, const uint8_t *mac)
@@ -476,37 +489,44 @@ net_status_t arp_insert(uint32_t ip, const uint8_t *mac)
     {
         return (mac == NULL) ? NET_ERR_INVALID_ARG : NET_OK;
     }
-
-    /* 1. Check if IP already exists to update in-place */
-    for (uint32_t i = 0; i < ARP_TABLE_CAPACITY; i++)
+    if ((mac[0] & 0x01U) != 0U)
     {
-        if (s_arp_table[i].valid && s_arp_table[i].ip == ip)
-        {
-            memcpy(s_arp_table[i].mac, mac, ETH_ADDR_LEN);
-            s_arp_table[i].updated_ticks = net_time_ms();
-            return NET_OK;
-        }
+        return NET_ERR_INVALID_ARG;   /* no host has a group address; a forged one would spread our traffic */
     }
 
-    /* 2. Find empty slot */
-    for (uint32_t i = 0; i < ARP_TABLE_CAPACITY; i++)
+    /* 1. Known: only the MAC changes; a talkative host does not make its entry a used one */
+    arp_entry_t *entry = arp_find(ip);
+    if (entry != NULL)
     {
-        if (!s_arp_table[i].valid)
-        {
-            s_arp_table[i].ip = ip;
-            memcpy(s_arp_table[i].mac, mac, ETH_ADDR_LEN);
-            s_arp_table[i].valid = true;
-            s_arp_table[i].updated_ticks = net_time_ms();
-            return NET_OK;
-        }
+        memcpy(entry->mac, mac, ETH_ADDR_LEN);
+        return NET_OK;
     }
 
-    /* 3. Evict slot 0 if table full (deterministic FIFO replacement) */
-    s_arp_table[0].ip = ip;
-    memcpy(s_arp_table[0].mac, mac, ETH_ADDR_LEN);
-    s_arp_table[0].valid = true;
-    s_arp_table[0].updated_ticks = net_time_ms();
+    /* 2. An empty slot, else the least recently used entry nobody depends on */
+    uint32_t now = net_time_ms();
+    for (uint32_t i = 0; i < ARP_TABLE_CAPACITY; i++)
+    {
+        arp_entry_t *e = &s_arp_table[i];
+        if (!e->valid)
+        {
+            entry = e;
+            break;
+        }
+        if (e->ip != s_net_config.gateway && !tcp_uses_neighbour(e->ip) &&
+            (entry == NULL || (now - e->used_ms) > (now - entry->used_ms)))
+        {
+            entry = e;
+        }
+    }
+    if (entry == NULL)
+    {
+        return NET_ERR_QUEUE_FULL;
+    }
 
+    entry->ip = ip;
+    memcpy(entry->mac, mac, ETH_ADDR_LEN);
+    entry->valid = true;
+    entry->used_ms = now;
     return NET_OK;
 }
 
@@ -539,10 +559,8 @@ net_status_t arp_process_packet(const uint8_t *in_frame, uint16_t in_len,
     uint32_t target_ip = NET_NTOHL(frame->arp.target_ip);
 
     /* RFC 826 merge rule: refresh an entry we already have from any ARP frame, but add a new one
-     * only when the frame is aimed at us. Learning every sender on a busy LAN evicted the
-     * entries in use (8 slots, FIFO), e.g. the MQTT broker's (REV-23). */
-    uint8_t known_mac[ETH_ADDR_LEN];
-    if (arp_lookup(sender_ip, known_mac) == NET_OK ||
+     * only when the frame is aimed at us: the table is small and a LAN is talkative (REV-23). */
+    if (arp_find(sender_ip) != NULL ||
         (target_ip == s_net_config.ip && s_net_config.ip != 0U))
     {
         arp_insert(sender_ip, frame->arp.sender_mac);
@@ -691,7 +709,8 @@ static bool net_same_subnet(uint32_t a, uint32_t b, uint32_t mask)
 }
 
 /*
- * ARP entries from IPv4 frames. They are not ARP: a frame may add a missing on-link neighbour but
+ * ARP entries from IPv4 frames sent to our own address; broadcasts and multicasts of hosts we never
+ * talk to would only push others out. They are not ARP: a frame may add a missing on-link neighbour but
  * never changes an entry, so one spoofed datagram cannot redirect the gateway or broker. ARP
  * packets refresh entries (arp_process_packet). A router's frame for an off-link source says
  * nothing about that address; if we do not know the gateway yet, ask for it.
@@ -700,16 +719,15 @@ static void net_learn_neighbour(uint32_t sender_ip, const uint8_t *mac, net_if_t
 {
     bool on_link = (s_net_config.ip != 0U && net_same_subnet(sender_ip, s_net_config.ip, s_net_config.netmask)) ||
                    (rx_if == NET_IF_AP && net_same_subnet(sender_ip, DHCP_DEFAULT_GATEWAY, NET_DEFAULT_NETMASK));
-    uint8_t known[ETH_ADDR_LEN];
     if (on_link)
     {
-        if (arp_lookup(sender_ip, known) != NET_OK)
+        if (arp_find(sender_ip) == NULL)
         {
             arp_insert(sender_ip, mac);
         }
     }
     else if (s_net_config.gateway != 0U && s_net_config.gateway != s_net_config.ip &&
-             arp_lookup(s_net_config.gateway, known) != NET_OK &&
+             arp_find(s_net_config.gateway) == NULL &&
              (!s_gateway_asked || (uint32_t)(net_time_ms() - s_gateway_asked_ms) >= NET_ARP_REASK_MS))
     {
         s_gateway_asked = true;
@@ -760,6 +778,14 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
 
         const ipv4_header_t *ip = (const ipv4_header_t *)(frame + ETH_HDR_LEN);
 
+        /* The checksum reads as many bytes as the header claims to have */
+        uint8_t ihl = (ip->ver_ihl & 0x0FU) * 4U;
+        if ((ip->ver_ihl >> 4U) != IPV4_VERSION_4 || ihl < IPV4_MIN_HDR_LEN || len < (ETH_HDR_LEN + ihl))
+        {
+            s_net_telemetry.dropped_packets++;
+            return NET_ERR_FRAME_CORRUPT;
+        }
+
         /* Verify IPv4 checksum */
         if (net_ipv4_checksum(ip) != 0U)
         {
@@ -769,13 +795,6 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
         }
 
         s_net_telemetry.ipv4_rx++;
-
-        uint8_t ihl = (ip->ver_ihl & 0x0FU) * 4U;
-        if (len < (ETH_HDR_LEN + ihl))
-        {
-            s_net_telemetry.dropped_packets++;
-            return NET_ERR_FRAME_CORRUPT;
-        }
 
         uint16_t ip_total_len = NET_NTOHS(ip->total_len);
         if (ip_total_len < ihl || (len - ETH_HDR_LEN) < ip_total_len)
@@ -804,7 +823,8 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
         }
 
         uint32_t sender_ip = NET_NTOHL(ip->src_ip);
-        if (sender_ip != 0U && sender_ip != 0xFFFFFFFFU && (eth->src_mac[0] & 0x01U) == 0U)
+        bool sender_ok = sender_ip != 0U && sender_ip != 0xFFFFFFFFU && (eth->src_mac[0] & 0x01U) == 0U;
+        if (unicast && sender_ok)
         {
             net_learn_neighbour(sender_ip, eth->src_mac, rx_if);
         }
@@ -840,6 +860,8 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
                 {
                     uint16_t payload_len = (uint16_t)(udp_len - UDP_HDR_LEN);
                     const uint8_t *payload = (const uint8_t *)udp + UDP_HDR_LEN;
+                    s_reply_ip = sender_ip;
+                    s_reply_mac = sender_ok ? eth->src_mac : NULL;
 
                     bool softap_service = (dest_port == DHCP_SERVER_PORT || dest_port == DNS_SERVER_PORT);
                     if (softap_service && rx_if != NET_IF_AP)
@@ -878,6 +900,7 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
                             handler(frame, payload, payload_len);
                         }
                     }
+                    s_reply_mac = NULL;
                 }
             }
             return NET_OK;
@@ -914,6 +937,11 @@ net_status_t net_send_udp(uint32_t dest_ip, uint16_t src_port, uint16_t dest_por
     else
     {
         net_status_t st = arp_lookup(dest_ip, dest_mac);
+        if (st != NET_OK && s_reply_mac != NULL && dest_ip == s_reply_ip)
+        {
+            memcpy(dest_mac, s_reply_mac, ETH_ADDR_LEN);
+            st = NET_OK;
+        }
         if (st != NET_OK)
         {
             /* If destination IP is on local subnet, fail; else look up gateway */

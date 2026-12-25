@@ -942,7 +942,7 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     /* ------------------------------------------------------------- */
     total_tests++;
     print_test_header("USB-Serial-JTAG CDC-ACM Hardware Driver",
-                      "Verify non-faulting MMIO access to 0x6000F000, readable EP1 status, and timeout guard");
+                      "Verify the controller setup reads back, the EP1 status bits and the TX readiness check");
 
     /* 1. Ensure USB-Serial-JTAG hardware clock and controller initialized */
     usb_serial_init();
@@ -950,7 +950,6 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     /* 2. Volatile read from *USB_DEVICE_EP1_CONF_REG (0x6000F004) */
     volatile uint32_t *conf_reg = USB_DEVICE_EP1_CONF_REG;
     uint32_t ep1_conf = *conf_reg;
-    int non_faulting_read = 1;
 
     /* 3. Verify EP1 configuration register status and valid bitfield geometry */
     uint32_t in_ep_free = (ep1_conf & USB_DEVICE_EP1_CONF_SERIAL_IN_EP_DATA_FREE_M) >> USB_DEVICE_EP1_CONF_SERIAL_IN_EP_DATA_FREE_S;
@@ -961,14 +960,13 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     int bit_readable_pass = ((ep1_conf & ~ep1_conf_valid_mask) == 0U) &&
                             ((ep1_conf & USB_DEVICE_EP1_CONF_WR_DONE_M) == 0U);
 
-    /* 4. Verify device structure register mapping */
-    usb_serial_dev_t udev;
-    usb_serial_get_dev(&udev);
-    int reg_map_pass = (udev.ep1_reg == USB_DEVICE_EP1_REG) &&
-                       (udev.ep1_conf_reg == USB_DEVICE_EP1_CONF_REG) &&
-                       (udev.int_raw_reg == USB_DEVICE_INT_RAW_REG) &&
-                       (udev.int_ena_reg == USB_DEVICE_INT_ENA_REG) &&
-                       (udev.int_clr_reg == USB_DEVICE_INT_CLR_REG);
+    /* 4. What usb_serial_init() wrote, read back from the hardware: clock on and out of reset, no
+     * reset by RTS/DTR, interrupts masked */
+    uint32_t usb_pcr = *PCR_USB_DEVICE_CONF_REG;
+    int clock_pass = (usb_pcr & PCR_USB_DEVICE_CONF_USB_DEVICE_CLK_EN_M) != 0U &&
+                     (usb_pcr & PCR_USB_DEVICE_CONF_USB_DEVICE_RST_EN_M) == 0U;
+    int chip_rst_pass = (*USB_DEVICE_CHIP_RST_REG & USB_DEVICE_CHIP_RST_USB_UART_CHIP_RST_DIS_M) != 0U;
+    int int_masked_pass = (*USB_DEVICE_INT_ENA_REG == 0U);
 
     /* 5. Non-blocking TX readiness check */
     /* The FIFO drains on its own: compare with the bit just before and just after the call */
@@ -977,20 +975,17 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     int free_after = (*USB_DEVICE_EP1_CONF_REG & USB_DEVICE_EP1_CONF_SERIAL_IN_EP_DATA_FREE_M) != 0U;
     int tx_ready_match = (tx_ready == free_before) || (tx_ready == free_after);
 
-    /* 6. Verify non-blocking timeout protection without CPU stall (silencing raw 'X' transmission) */
-    int timeout_guard_pass = (udev.tx_timeout_cycles == USB_SERIAL_DEFAULT_TX_TIMEOUT_CYCLES);
-
-    uart_puts("  Expected:    NonFaulting=1, BitReadable=1, RegMap=1, TxReadyMatch=1, TimeoutGuard=1\r\n");
-    uart_puts("  Actual:      NonFaulting=");
-    put_dec(non_faulting_read);
-    uart_puts(", BitReadable=");
+    uart_puts("  Expected:    BitReadable=1, Clock=1, ChipRstOff=1, IntMasked=1, TxReadyMatch=1\r\n");
+    uart_puts("  Actual:      BitReadable=");
     put_dec(bit_readable_pass);
-    uart_puts(", RegMap=");
-    put_dec(reg_map_pass);
+    uart_puts(", Clock=");
+    put_dec(clock_pass);
+    uart_puts(", ChipRstOff=");
+    put_dec(chip_rst_pass);
+    uart_puts(", IntMasked=");
+    put_dec(int_masked_pass);
     uart_puts(", TxReadyMatch=");
     put_dec(tx_ready_match);
-    uart_puts(", TimeoutGuard=");
-    put_dec(timeout_guard_pass);
     uart_puts(" (InEpFree=");
     put_dec(in_ep_free);
     uart_puts(", EP1_CONF=");
@@ -999,7 +994,7 @@ void run_validation_suite_ex(test_suite_result_t *out_result)
     put_dec(out_ep_avail);
     uart_puts(")\r\n");
 
-    int t18_pass = non_faulting_read && bit_readable_pass && reg_map_pass && tx_ready_match && timeout_guard_pass;
+    int t18_pass = bit_readable_pass && clock_pass && chip_rst_pass && int_masked_pass && tx_ready_match;
     if (t18_pass) passed_tests++;
     print_result(t18_pass);
 

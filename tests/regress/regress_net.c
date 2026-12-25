@@ -397,6 +397,15 @@ static void rn_zero_window(void)
     rn_probe_for(c, 2203U, s1, 2000U, true);
     REGRESS_ASSERT(!c->in_use && tcp_sndbuf_free_chunks() == TCP_SNDBUF_CHUNKS, "but not for minutes");
 
+    c = rn_stall(2205U, &s1);
+    tcp_set_idle_timeout(c, TCP_IDLE_TIMEOUT_DEFAULT_MS);
+    for (uint32_t t = 0U; t < TCP_PERSIST_MAX_MS && c->in_use; t += 5000U)
+    {
+        rn_advance(5000U);   /* takes each probe byte, but never opens the window */
+        rn_seg(2205U, RN_PORT, RN_PEER_ISN + 1U, c->snd_max, TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+    }
+    REGRESS_ASSERT(!c->in_use, "nor for longer by taking the probe bytes");
+
     /* The limit counts from the last acknowledged byte: an idle connection has not used any of it */
     c = rn_open(2204U, &s1);
     tcp_set_idle_timeout(c, TCP_IDLE_TIMEOUT_NEVER);

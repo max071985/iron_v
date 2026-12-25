@@ -77,7 +77,7 @@
 
 /* Zero window: an answered probe does not count towards giving up (RFC 1122 4.2.2.17), but a peer that closed
  * its window and then acknowledges nothing new for this long is dropped: its data holds the shared send pool.
- * Window updates alone do not extend the time. */
+ * Neither window updates alone nor taking the probe bytes extend the time. */
 #define TCP_PERSIST_MAX_MS               30000U        /* connections with an idle timeout (HTTP) */
 #define TCP_PERSIST_MAX_NO_IDLE_MS       600000U       /* without one (MQTT): 10 min */
 

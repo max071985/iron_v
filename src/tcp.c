@@ -995,8 +995,11 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
             tcp_rtt_sample(pcb, now - pcb->rtt_start_ms);
         }
         pcb->retries = 0U;
-        pcb->stalled = false;
-        pcb->progress_ms = now;
+        if (!pcb->persisting || wnd != 0U)   /* taking the probes' single bytes is not reading */
+        {
+            pcb->stalled = false;
+            pcb->progress_ms = now;
+        }
         pcb->last_activity_ms = now;
         pcb->cwnd = TCP_MIN(pcb->cwnd + pcb->mss, (uint32_t)TCP_CWND_MAX_BYTES);
         if (pcb->tx_blocked)

@@ -69,12 +69,18 @@ cmd_init() {
 
     # Password file (hashes only), rebuilt when missing or older than the credentials. Written inside the
     # container: after the first start the broker owns mosquitto/ (rootless podman maps it to a sub-UID).
+    # mosquitto_passwd -U hashes a user:password file, so no password is a command-line argument; the plain
+    # file stays in the throwaway container.
     local rebuilt=
     if [ ! -s mosquitto/passwd ] || [ "$CRED" -nt mosquitto/passwd ]; then
+        case "$MQTT_BOARD_PASS$MQTT_HA_PASS" in
+            *[:[:space:]]*) die "$CRED: a password must not contain ':' or whitespace" ;;
+        esac
         "$RUNTIME" run --rm --env-file "$CRED" -v "$PWD/mosquitto:/m:Z" "$IMAGE" sh -c '
-            rm -f /m/passwd && touch /m/passwd && chmod 0600 /m/passwd &&
-            mosquitto_passwd -b /m/passwd "$MQTT_BOARD_USER" "$MQTT_BOARD_PASS" &&
-            mosquitto_passwd -b /m/passwd "$MQTT_HA_USER" "$MQTT_HA_PASS" &&
+            umask 077 &&
+            printf "%s:%s\n" "$MQTT_BOARD_USER" "$MQTT_BOARD_PASS" "$MQTT_HA_USER" "$MQTT_HA_PASS" > /tmp/passwd &&
+            mosquitto_passwd -U /tmp/passwd &&
+            rm -f /m/passwd && cp /tmp/passwd /m/passwd && chmod 0600 /m/passwd &&
             chown mosquitto:mosquitto /m/passwd' >/dev/null
         echo "mosquitto/passwd: users $MQTT_BOARD_USER, $MQTT_HA_USER"
         rebuilt=1
@@ -213,8 +219,12 @@ cmd_google() {
 cmd_check() {
     load_cred
     echo "== retained on the broker (ironv/#, homeassistant/#)"
-    "$RUNTIME" exec ironv-mosquitto mosquitto_sub -h 127.0.0.1 -p "$BROKER_PORT" \
-        -u "$MQTT_HA_USER" -P "$MQTT_HA_PASS" -t 'ironv/#' -t 'homeassistant/#' -v --retained-only -W 3 || true
+    # Login from a client config file written from stdin, so the password is in no process's arguments
+    printf '%s\n' "-u $MQTT_HA_USER" "-P $MQTT_HA_PASS" |
+        "$RUNTIME" exec -i ironv-mosquitto sh -c '
+            umask 077; d=$(mktemp -d) || exit 1; trap "rm -rf $d" EXIT
+            cat > "$d/mosquitto_sub" && XDG_CONFIG_HOME=$d mosquitto_sub -h 127.0.0.1 -p "$1" \
+                -t "ironv/#" -t "homeassistant/#" -v --retained-only -W 3' sh "$BROKER_PORT" || true
     [ -s "$TOKEN" ] || { echo "(no $TOKEN: HA state skipped)"; return; }
     echo "== HA $ENTITY"
     ha_api GET "/api/states/$ENTITY" | python3 -I -c '

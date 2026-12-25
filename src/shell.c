@@ -252,6 +252,8 @@ void shell_print_help(void)
     console_puts("  efuse [status|summary|security|mac] - Silicon eFuse controller & security seal state\r\n");
     console_puts("  ota [status|partitions|switch|rollback|mark-valid|verify] - Dual-slot Flash OTA upgrade & rollback\r\n");
     console_puts("  nvs [status|list|get|set|erase|format] - Non-Volatile Flash Key-Value storage\r\n");
+    console_puts("                      set: unquoted number (decimal or 0x hex, max 8 digits) is stored as a number,\r\n");
+    console_puts("                      anything else as text; quote the value (\"...\") to keep digits as text\r\n");
     console_puts("  prov [status|scan|set|get|clear|setup [on|off]] - Wi-Fi provisioning; setup = setup SoftAP (BOOT long press)\r\n");
     console_puts("  sta [status|connect|disconnect|mdns|eapol] - WPA2 Station & mDNS Client\r\n");
     console_puts("  seal                - Run Golden Master system-wide integrity seal audit\r\n");
@@ -679,7 +681,12 @@ int shell_parse_uint(char **str, uint32_t *out)
     int parsed = 0;
     while (*p >= '0' && *p <= '9')
     {
-        val = (val * 10U) + (uint32_t)(*p - '0');
+        uint32_t digit = (uint32_t)(*p - '0');
+        if (val > (UINT32_MAX - digit) / 10U)
+        {
+            return 0;   /* does not fit in 32 bits */
+        }
+        val = (val * 10U) + digit;
         p++;
         parsed = 1;
     }
@@ -690,6 +697,37 @@ int shell_parse_uint(char **str, uint32_t *out)
         return 1;
     }
     return 0;
+}
+
+#define SHELL_U32_HEX_MAX_DIGITS 8U
+
+/* True when the whole token is one number that fits in 32 bits: decimal, or 0x with at most 8 hex digits */
+static int shell_token_is_u32(const char *token)
+{
+    const char *h = token;
+    if (h[0] == '0' && (h[1] == 'x' || h[1] == 'X'))
+    {
+        h += 2;
+        size_t digits = 0U;
+        while (is_hex(*h) >= 0)
+        {
+            digits++;
+            h++;
+        }
+        if (digits == 0U || digits > SHELL_U32_HEX_MAX_DIGITS)
+        {
+            return 0;
+        }
+    }
+
+    char *p = (char *)token;
+    uint32_t val = 0U;
+    if (!shell_parse_uint(&p, &val))
+    {
+        return 0;
+    }
+    skip_space(&p);
+    return *p == '\0';
 }
 
 void shell_execute(char *input_buffer)
@@ -916,9 +954,10 @@ void shell_execute(char *input_buffer)
             else
             {
                 uint32_t val_u32 = 0U;
-                char *temp_p = p;
-                if (shell_parse_uint(&temp_p, &val_u32))
+                if (shell_token_is_u32(p))
                 {
+                    char *temp_p = p;
+                    (void)shell_parse_uint(&temp_p, &val_u32);
                     rc = nvs_set_u32(key, val_u32);
                 }
                 else

@@ -1,6 +1,8 @@
 /* Regression tests: misc */
 #include "regress.h"
 #include "string.h"
+#include "shell.h"
+#include "nvs.h"
 
 #define MISC_STRNCPY_GUARD      0xA5U    /* bytes around the destination; must never change */
 #define MISC_STRNCPY_FILL       0xEEU    /* destination bytes before the call; only [0, n) may change */
@@ -52,8 +54,60 @@ static void regress_strncpy_exact_length(void)
     misc_strncpy_case("a", 1U, "strncpy one byte into one byte");
 }
 
+/* nvs has no type query: a u32 entry is 4 bytes, a text entry is its characters (nvs_get_u32 does not check) */
+static void misc_nvs_set_text(const char *key, const char *value, const char *expect, const char *label)
+{
+    char cmd[NVS_KEY_MAX_LEN + NVS_VAL_MAX_LEN + 16U];
+    uint8_t raw[NVS_VAL_MAX_LEN];
+    size_t len = 0U;
+
+    snprintf(cmd, sizeof(cmd), "nvs set %s %s", key, value);
+    shell_execute(cmd);
+    REGRESS_ASSERT(nvs_get_blob(key, raw, sizeof(raw), &len) == NVS_OK, label);
+    REGRESS_ASSERT(len == strlen(expect) + 1U && memcmp(raw, expect, len) == 0, label);   /* text is stored with its NUL */
+}
+
+static void misc_nvs_set_number(const char *key, const char *value, uint32_t expect, const char *label)
+{
+    char cmd[NVS_KEY_MAX_LEN + NVS_VAL_MAX_LEN + 16U];
+    uint8_t raw[NVS_VAL_MAX_LEN];
+    size_t len = 0U;
+    uint32_t num = 0U;
+
+    snprintf(cmd, sizeof(cmd), "nvs set %s %s", key, value);
+    shell_execute(cmd);
+    REGRESS_ASSERT(nvs_get_blob(key, raw, sizeof(raw), &len) == NVS_OK, label);
+    REGRESS_ASSERT(len == sizeof(uint32_t), label);
+    REGRESS_ASSERT(nvs_get_u32(key, &num) == NVS_OK && num == expect, label);
+}
+
+/* An unquoted value is a number only when the whole token is one that fits in 32 bits */
+static void regress_nvs_set_value_types(void)
+{
+    nvs_snapshot_t snap;
+    bool rewritten = false;
+
+    REGRESS_ASSERT(nvs_init() == NVS_OK, "nvs_init before the nvs set test");
+    REGRESS_ASSERT(nvs_snapshot_save(&snap) == NVS_OK, "nvs snapshot before the nvs set test");
+
+    misc_nvs_set_text("misc_t_ip", "192.168.1.10", "192.168.1.10", "dotted address is stored as text");
+    misc_nvs_set_text("misc_t_floor", "3rdfloor", "3rdfloor", "digits followed by letters are text");
+    misc_nvs_set_text("misc_t_ovf", "4294967296", "4294967296", "decimal above 32 bits is text");
+    misc_nvs_set_text("misc_t_hex9", "0x123456789", "0x123456789", "hex with 9 digits is text");
+    misc_nvs_set_text("misc_t_hex0", "0x", "0x", "0x with no digits is text");
+    misc_nvs_set_text("misc_t_quote", "\"42\"", "42", "quoted digits are text");
+    misc_nvs_set_number("misc_t_max", "4294967295", 0xFFFFFFFFU, "largest decimal is a number");
+    misc_nvs_set_number("misc_t_hexmax", "0xFFFFFFFF", 0xFFFFFFFFU, "eight hex digits are a number");
+    misc_nvs_set_number("misc_t_hex", "0x1F", 0x1FU, "hex value is a number");
+    misc_nvs_set_number("misc_t_dec", "42", 42U, "all-digit value is a number");
+    misc_nvs_set_number("misc_t_zero", "007", 7U, "leading zeros are decimal");
+
+    REGRESS_ASSERT(nvs_snapshot_restore(&snap, &rewritten) == NVS_OK, "nvs snapshot restored after the nvs set test");
+}
+
 void regress_misc(void)
 {
     printf("  [TEST] regressions: misc...\n");
     regress_strncpy_exact_length();
+    regress_nvs_set_value_types();
 }

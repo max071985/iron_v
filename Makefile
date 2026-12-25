@@ -135,9 +135,10 @@ CFLAGS = -march=rv32imac_zicsr_zifencei -mabi=ilp32 -ffreestanding -nostdlib -Os
 DEPFLAGS = -MMD -MP
 
 # Host test build: native compiler, stub LP image (tests/host/), no cross toolchain needed.
-# Host tests always build with the defaults and every module (tests/host/config_gen.h), never with .config
+# Host tests always build with the defaults and every module (tests/host/config_gen.h), never with .config.
+# -fno-builtin: calls reach the project's own string functions instead of being folded by the compiler
 HOST_CC ?= gcc
-HOST_CFLAGS = -O2 -fno-tree-loop-distribute-patterns -Wall -Wextra -Werror -Itests/host -Isrc $(foreach m,$(ALL_MODULES),-Isrc/modules/$(m)) -I$(WEB_GEN_DIR)
+HOST_CFLAGS = -O2 -fno-builtin -fno-tree-loop-distribute-patterns -Wall -Wextra -Werror -Itests/host -Isrc $(foreach m,$(ALL_MODULES),-Isrc/modules/$(m)) -I$(WEB_GEN_DIR)
 
 # Linker flags; the main-stack budget comes from the profile (MAIN_STACK_MIN)
 LDFLAGS = -T ld/link.ld -T ld/rom/esp32c6.rom.ld -T ld/rom/esp32c6.rom.phy.ld -T ld/rom/esp32c6.rom.pp.ld -T ld/rom/esp32c6.rom.net80211.ld -T ld/rom/esp32c6.rom.coexist.ld -Llibs/esp32c6 -nostdlib -Wl,--wrap=ram_set_chan_freq_sw_start -Wl,--defsym=MAIN_STACK_MIN_SIZE=$(PROFILE_MAIN_STACK_MIN)

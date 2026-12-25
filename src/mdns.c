@@ -96,10 +96,16 @@ static size_t mdns_encode_name(const char *hostname, uint8_t *out_buf, size_t ma
     return pos;
 }
 
+/* Reads one (possibly compressed) name into out_name, without recursion. Each compression pointer must
+ * point before the start of the name part being read, so the walk always ends. A name that runs off the
+ * packet, does not fit out_name or uses a reserved label type is refused. *inout_offset advances past the
+ * name as it sits in place: to the root label, or past the first pointer. */
 static bool mdns_parse_query_name(const uint8_t *packet, size_t packet_len,
                                   size_t *inout_offset, char *out_name, size_t max_name_len)
 {
     size_t offset = *inout_offset;
+    size_t part_start = offset;
+    size_t end_offset = 0U;       /* set at the first pointer */
     size_t out_pos = 0U;
 
     while (offset < packet_len)
@@ -107,51 +113,42 @@ static bool mdns_parse_query_name(const uint8_t *packet, size_t packet_len,
         uint8_t len = packet[offset++];
         if (len == 0U)
         {
-            break;
+            out_name[out_pos] = '\0';
+            *inout_offset = (end_offset != 0U) ? end_offset : offset;
+            return true;
         }
 
-        /* Check for compression pointer */
-        if ((len & 0xC0U) == 0xC0U)
+        if ((len & MDNS_LABEL_PTR_MASK) == MDNS_LABEL_PTR_MASK)
         {
             if (offset >= packet_len) return false;
-            uint16_t ptr_offset = (uint16_t)(((uint16_t)(len & 0x3FU) << 8U) | (uint16_t)packet[offset++]);
-            size_t temp_offset = ptr_offset;
-            char ptr_name[64];
-            if (!mdns_parse_query_name(packet, packet_len, &temp_offset, ptr_name, sizeof(ptr_name)))
-            {
-                return false;
-            }
-            size_t plen = strlen(ptr_name);
-            if ((out_pos + plen + 1U) >= max_name_len) return false;
-            if (out_pos > 0U && out_name[out_pos - 1] != '.') out_name[out_pos++] = '.';
-            memcpy(&out_name[out_pos], ptr_name, plen);
-            out_pos += plen;
-            break;
+            size_t target = ((size_t)(len & MDNS_LABEL_LEN_MASK) << 8U) | (size_t)packet[offset++];
+            if (target >= part_start) return false;
+            if (end_offset == 0U) end_offset = offset;
+            part_start = target;
+            offset = target;
+            continue;
         }
 
-        if ((offset + len) > packet_len)
+        if ((len & MDNS_LABEL_PTR_MASK) != 0U || (offset + len) > packet_len)
         {
             return false;
         }
 
-        if (out_pos > 0U && (out_pos + 1U) < max_name_len)
+        size_t dot = (out_pos > 0U) ? 1U : 0U;
+        if ((out_pos + dot + len) >= max_name_len)
+        {
+            return false;
+        }
+        if (dot != 0U)
         {
             out_name[out_pos++] = '.';
         }
-
-        if ((out_pos + len) >= max_name_len)
-        {
-            return false;
-        }
-
         memcpy(&out_name[out_pos], &packet[offset], len);
         out_pos += len;
         offset += len;
     }
 
-    out_name[out_pos] = '\0';
-    *inout_offset = offset;
-    return true;
+    return false;
 }
 
 /* ========================================================================= */

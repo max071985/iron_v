@@ -124,6 +124,13 @@ static const uint8_t s_aes_rcon[11] FLASH_RODATA_ATTR = {
     0x00U, 0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x20U, 0x40U, 0x80U, 0x1BU, 0x36U
 };
 
+/* memset that the compiler may not drop as a dead store */
+static void wpa2_wipe(void *buf, size_t len)
+{
+    memset(buf, 0, len);
+    __asm__ volatile("" : : "r"(buf) : "memory");
+}
+
 /* ========================================================================= */
 /* Cryptographic Subsystem: Freestanding SHA-1 & HMAC-SHA1 (.flash.text)     */
 /* ========================================================================= */
@@ -372,11 +379,8 @@ static inline uint8_t aes_mule(uint8_t x)
     return aes_xtime(x4) ^ x4 ^ x2;
 }
 
-static void aes_128_decrypt_block(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
+static void aes_128_decrypt_block(const uint8_t w[176], const uint8_t in[16], uint8_t out[16])
 {
-    uint8_t w[176];
-    aes_key_expand(key, w);
-
     uint8_t s[16];
     for (size_t i = 0; i < 16; i++) s[i] = in[i] ^ w[160 + i];
 
@@ -633,7 +637,7 @@ wpa2_status_t wpa2_crypto_compute_mic(const uint8_t *kck, const uint8_t *eapol_f
     }
 
     /* Copy so the MIC field can be zeroed (IEEE 802.11-2020 12.7.2) */
-    uint8_t temp_buf[NET_MAX_FRAME_SIZE];
+    uint8_t temp_buf[WPA2_EAPOL_KEY_FRAME_MIN_LEN + WPA2_KEY_DATA_MAX_LEN];
     if (frame_len > sizeof(temp_buf))
     {
         return WPA2_ERR_BUFFER_SMALL;
@@ -661,17 +665,17 @@ wpa2_status_t wpa2_crypto_aes_unwrap(const uint8_t *kek, const uint8_t *wrapped,
         return WPA2_ERR_INVALID_ARG;
     }
 
+    if (wrapped_len > WPA2_KEY_DATA_MAX_LEN) return WPA2_ERR_BUFFER_SMALL;
+
     size_t n = (wrapped_len / 8U) - 1U;
     uint8_t a[8];
     memcpy(a, wrapped, 8);
 
-    uint8_t r[8 * 16]; /* Up to 16 blocks (128 bytes) */
-    if (n > 16) return WPA2_ERR_BUFFER_SMALL;
+    uint8_t w[176];
+    aes_key_expand(kek, w);
 
-    for (size_t i = 0; i < n; i++)
-    {
-        memcpy(&r[i * 8], &wrapped[(i + 1) * 8], 8);
-    }
+    uint8_t *r = out_plain;     /* unwrapped in place: this runs on the blob's task stack */
+    memcpy(r, wrapped + 8, n * 8);
 
     for (int j = 5; j >= 0; j--)
     {
@@ -691,7 +695,7 @@ wpa2_status_t wpa2_crypto_aes_unwrap(const uint8_t *kek, const uint8_t *wrapped,
             /* R[i] */
             memcpy(&b_in[8], &r[(i - 1) * 8], 8);
 
-            aes_128_decrypt_block(kek, b_in, b_out);
+            aes_128_decrypt_block(w, b_in, b_out);
 
             memcpy(a, b_out, 8);
             memcpy(&r[(i - 1) * 8], &b_out[8], 8);
@@ -703,11 +707,11 @@ wpa2_status_t wpa2_crypto_aes_unwrap(const uint8_t *kek, const uint8_t *wrapped,
     {
         if (a[k] != 0xA6U)
         {
+            wpa2_wipe(r, n * 8);
             return WPA2_ERR_DECRYPT_FAIL;
         }
     }
 
-    memcpy(out_plain, r, n * 8);
     *out_plain_len = (uint16_t)(n * 8);
     return WPA2_OK;
 }
@@ -726,12 +730,12 @@ wpa2_status_t wpa2_crypto_aes_wrap(const uint8_t *kek, const uint8_t *plain,
     }
 
     size_t n = plain_len / 8U;
-    if (n > 16) return WPA2_ERR_BUFFER_SMALL;
+    if (plain_len > WPA2_KEY_DATA_MAX_LEN - 8U) return WPA2_ERR_BUFFER_SMALL;
 
     uint8_t a[8];
     memset(a, 0xA6U, 8);
 
-    uint8_t r[8 * 16];
+    uint8_t *r = out_wrapped + 8;
     memcpy(r, plain, plain_len);
 
     for (size_t j = 0; j <= 5; j++)
@@ -758,7 +762,6 @@ wpa2_status_t wpa2_crypto_aes_wrap(const uint8_t *kek, const uint8_t *plain,
     }
 
     memcpy(out_wrapped, a, 8);
-    memcpy(out_wrapped + 8, r, n * 8);
     *out_wrapped_len = (uint16_t)((n + 1) * 8);
     return WPA2_OK;
 }
@@ -778,13 +781,6 @@ wpa2_status_t wpa2_client_get_ptk(wpa2_ptk_t *out_ptk)
 /* Order and checks follow ESP-IDF 66ab063a9a7f src/rsn_supp/wpa.c.          */
 /* ========================================================================= */
 static void wpa2_reset_session(void);
-
-/* memset that the compiler may not drop as a dead store */
-static void wpa2_wipe(void *buf, size_t len)
-{
-    memset(buf, 0, len);
-    __asm__ volatile("" : : "r"(buf) : "memory");
-}
 
 static void wpa2_set_state(wpa2_state_t st)
 {

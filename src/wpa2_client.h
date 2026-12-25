@@ -249,9 +249,10 @@ wpa2_status_t wpa2_crypto_prf512(const uint8_t *pmk, const uint8_t *mac1, const 
                                  const uint8_t *nonce1, const uint8_t *nonce2,
                                  wpa2_ptk_t *out_ptk);
 /* MIC over an EAPOL frame starting at the 802.1X header; the MIC field is
- * treated as zero */
+ * treated as zero. Key data up to WPA2_KEY_DATA_MAX_LEN */
 wpa2_status_t wpa2_crypto_compute_mic(const uint8_t *kck, const uint8_t *eapol_frame,
                                       uint16_t frame_len, uint8_t *out_mic);
+/* RFC 3394 with at most WPA2_KEY_DATA_MAX_LEN wrapped bytes; out_plain holds wrapped_len - 8 bytes */
 wpa2_status_t wpa2_crypto_aes_unwrap(const uint8_t *kek, const uint8_t *wrapped,
                                      uint16_t wrapped_len, uint8_t *out_plain,
                                      uint16_t *out_plain_len);

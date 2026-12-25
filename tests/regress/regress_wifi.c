@@ -395,6 +395,56 @@ static void test_stop_ends_handshake(void)
     wpa2_client_on_disconnected(3U);
 }
 
+/* Key data up to WPA2_KEY_DATA_MAX_LEN, e.g. an AP with vendor KDEs in M3 */
+static void test_large_key_data(void)
+{
+    uint8_t an[WPA2_NONCE_LEN];
+    uint8_t plain[WPA2_KEY_DATA_MAX_LEN];
+    uint8_t back[WPA2_KEY_DATA_MAX_LEN];
+    uint8_t kd[WPA2_KEY_DATA_MAX_LEN + 8U];
+    uint8_t f[WPA2_EAPOL_KEY_FRAME_MIN_LEN + WPA2_KEY_DATA_MAX_LEN];
+    uint16_t wl = 0U;
+    uint16_t pl = 0U;
+    wpa2_ptk_t p;
+    memset(an, 0x33, sizeof(an));
+    for (size_t i = 0U; i < sizeof(plain); i++)
+    {
+        plain[i] = (uint8_t)i;
+    }
+    for (uint16_t n = 16U; n <= WPA2_KEY_DATA_MAX_LEN - 8U; n = (uint16_t)(n + 8U))
+    {
+        REGRESS_ASSERT(wpa2_crypto_aes_wrap(an, plain, n, kd, &wl) == WPA2_OK && wl == n + 8U &&
+                       wpa2_crypto_aes_unwrap(an, kd, wl, back, &pl) == WPA2_OK && pl == n &&
+                       memcmp(back, plain, n) == 0, "key wrap round trip");
+    }
+    REGRESS_ASSERT(wpa2_crypto_aes_unwrap(an, kd, WPA2_KEY_DATA_MAX_LEN + 8U, back, &pl) == WPA2_ERR_BUFFER_SMALL,
+                   "larger than the buffers");
+
+    /* M3 with 248 bytes of key data: RSN IE, vendor element, GTK KDE */
+    ap_setup();
+    wpa2_client_sta_connect(s_ap);
+    ap_m1(an);
+    ap_ptk(an, &p);
+    const size_t gtk_kde = 2U + RSN_SELECTOR_LEN + WPA_KDE_GTK_INFO_LEN + WPA2_GTK_LEN;
+    size_t n = s_ie_len;
+    size_t extra = WPA2_KEY_DATA_MAX_LEN - 8U - gtk_kde - n - 2U;
+    memcpy(plain, s_ie, n);
+    plain[n++] = WPA_KDE_TYPE;
+    plain[n++] = (uint8_t)extra;
+    memset(&plain[n], 0x01, extra);
+    n += extra;
+    const uint8_t kde_hdr[8] = {WPA_KDE_TYPE, (uint8_t)(gtk_kde - 2U), 0x00U, 0x0FU, 0xACU, 0x01U, 0x01U, 0x00U};
+    memcpy(&plain[n], kde_hdr, sizeof(kde_hdr));
+    memset(&plain[n + sizeof(kde_hdr)], 0x5C, WPA2_GTK_LEN);
+    wpa2_crypto_aes_wrap(p.kek, plain, (uint16_t)(n + gtk_kde), kd, &wl);
+    REGRESS_ASSERT(wl == WPA2_KEY_DATA_MAX_LEN, "largest key data");
+    uint16_t len = ap_frame(f, WPA2_MSG3_KEY_INFO_NOMINAL, an, kd, wl, p.kck);
+    REGRESS_ASSERT(wpa2_client_rx_eapol(s_ap, f, len) == WPA2_OK, "M3 accepted");
+    sta_tx_done();
+    REGRESS_ASSERT(wpa2_client_is_authenticated() && g_wpa_drv_host.last_key[0] == 0x5CU, "and its GTK installed");
+    wpa2_client_on_disconnected(3U);
+}
+
 static void test_key_reinstallation(void)
 {
     uint8_t an1[WPA2_NONCE_LEN];
@@ -728,6 +778,7 @@ void regress_wifi(void)
     test_rekey_unconfirmed_leaves();
     test_forged_m1();
     test_stop_ends_handshake();
+    test_large_key_data();
     test_key_install_failure_on_join(1U);
     test_key_install_failure_on_join(2U);
     test_group_rekey_install_failure();

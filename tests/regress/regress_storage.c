@@ -3,6 +3,7 @@
 #include <string.h>
 #include "nvs.h"
 #include "ota.h"
+#include "light.h"
 #include "shell.h"
 #include "console.h"
 
@@ -483,6 +484,28 @@ static void regress_nvs_entry_bounds(void)
     }
 }
 
+/* Changing all day costs one save a minute, and the last change is always saved */
+static void regress_light_save_interval(void)
+{
+    nvs_mock_reset();
+    const uint64_t t = 1000000ULL;
+    const uint64_t s = 1000000ULL;
+    uint32_t first = 0U;
+    uint32_t word = 0U;
+    light_init(t);
+    light_toggle_local(t);
+    light_tick(t + LIGHT_NVS_SETTLE_US);
+    REGRESS_ASSERT(nvs_get_u32(LIGHT_NVS_KEY, &first) == NVS_OK, "first change saved after the settle time");
+    light_toggle_local(t + 20U * s);
+    light_tick(t + LIGHT_NVS_SETTLE_US + LIGHT_NVS_MIN_INTERVAL_US - 1U);
+    REGRESS_ASSERT(nvs_get_u32(LIGHT_NVS_KEY, &word) == NVS_OK && word == first, "no second save within a minute");
+    light_tick(t + LIGHT_NVS_SETTLE_US + LIGHT_NVS_MIN_INTERVAL_US);
+    REGRESS_ASSERT(nvs_get_u32(LIGHT_NVS_KEY, &word) == NVS_OK && word != first, "saved once the minute is over");
+    light_toggle_local(t + 200U * s);
+    light_tick(t + 200U * s + LIGHT_NVS_SETTLE_US);
+    REGRESS_ASSERT(nvs_get_u32(LIGHT_NVS_KEY, &word) == NVS_OK && word == first, "after a quiet time: 10 s as before");
+}
+
 static void regress_ota_write_errors(void)
 {
     for (uint32_t i = 0U; i < 2U; i++)
@@ -601,6 +624,7 @@ void regress_storage(void)
     regress_nvs_scrub();
     regress_nvs_failed_commit();
     regress_nvs_entry_bounds();
+    regress_light_save_interval();
     regress_ota_write_errors();
     regress_ota_rollback();
 

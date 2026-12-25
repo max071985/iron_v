@@ -458,7 +458,7 @@ provisioning_status_t provisioning_set_credentials(const char *ssid, const char 
         s_prov_telemetry.configs_rejected++;
         return PROV_ERR_PASS_TOO_SHORT;
     }
-    if (plen > PROVISIONING_MAX_PASS_LEN)
+    if (plen > PROVISIONING_MAX_PASSPHRASE_LEN)
     {
         s_prov_telemetry.configs_rejected++;
         return PROV_ERR_INVALID_ARG;
@@ -467,7 +467,9 @@ provisioning_status_t provisioning_set_credentials(const char *ssid, const char 
     s_prov_state = PROV_STATE_CONFIGURING;
     s_prov_telemetry.state = s_prov_state;
 
-    /* Write to NVS */
+    /* Write to NVS; the old SSID is put back if the passphrase cannot follow it */
+    char old_ssid[PROVISIONING_MAX_SSID_LEN + 1U];
+    bool had_ssid = nvs_get_str(PROV_NVS_KEY_SSID, old_ssid, sizeof(old_ssid)) == NVS_OK;
     if (nvs_set_str(PROV_NVS_KEY_SSID, ssid) != NVS_OK)
     {
         s_prov_state = PROV_STATE_ERROR;
@@ -480,6 +482,14 @@ provisioning_status_t provisioning_set_credentials(const char *ssid, const char 
     {
         if (nvs_set_str(PROV_NVS_KEY_PASS, passphrase) != NVS_OK)
         {
+            if (had_ssid)
+            {
+                (void)nvs_set_str(PROV_NVS_KEY_SSID, old_ssid);
+            }
+            else
+            {
+                (void)nvs_erase_key(PROV_NVS_KEY_SSID);
+            }
             s_prov_state = PROV_STATE_ERROR;
             s_prov_telemetry.state = s_prov_state;
             s_prov_telemetry.configs_rejected++;
@@ -1513,6 +1523,10 @@ void provisioning_http_handler_configure(const char *query_params, char *respons
         if (status == PROV_ERR_PASS_TOO_SHORT)
         {
             prov_str_append(response_body, max_len, "Passphrase must be at least 8 characters");
+        }
+        else if (status == PROV_ERR_INVALID_ARG)
+        {
+            prov_str_append(response_body, max_len, "Passphrase must be at most 63 characters");
         }
         else
         {

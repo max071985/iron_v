@@ -367,6 +367,41 @@ static void regress_web_body(void)
     rw_fresh();
 }
 
+#define RW_PASS63 "012345678901234567890123456789012345678901234567890123456789012"
+
+static void regress_web_credentials(void)
+{
+    rw_fresh();
+    (void)provisioning_set_credentials("homenet", "homepass1");
+    (void)wifi_start_ap("IronV-AP", NULL, 1U);
+    REGRESS_ASSERT(rw_status(RW_CONFIGURE("{\"ssid\":\"other\",\"password\":\"" RW_PASS63 "3\"}"), "200") &&
+                   strstr(s_resp, "at most 63") != NULL, "64 characters refused with a reason");
+    char ssid[PROVISIONING_MAX_SSID_LEN + 1U] = {0};
+    (void)nvs_get_str(PROV_NVS_KEY_SSID, ssid, sizeof(ssid));
+    REGRESS_ASSERT(rw_saved("homenet", "homepass1") && strcmp(ssid, "homenet") == 0, "nothing was written");
+    REGRESS_ASSERT(provisioning_set_credentials("other", RW_PASS63) == PROV_OK, "63 characters stored");
+
+    /* NVS full: the SSID can be rewritten, a new passphrase key cannot be added */
+    rw_fresh();
+    (void)provisioning_set_credentials("opennet", "");
+    char key[4] = "k00";
+    for (uint32_t i = 0U; i < NVS_MAX_ENTRIES; i++)
+    {
+        key[1] = (char)('0' + i / 10U);
+        key[2] = (char)('0' + i % 10U);
+        if (nvs_set_u32(key, i) != NVS_OK)
+        {
+            break;
+        }
+    }
+    REGRESS_ASSERT(provisioning_set_credentials("newnet", "password1") == PROV_ERR_NVS_FAIL, "second write fails");
+    memset(ssid, 0, sizeof(ssid));
+    (void)nvs_get_str(PROV_NVS_KEY_SSID, ssid, sizeof(ssid));
+    REGRESS_ASSERT(strcmp(ssid, "opennet") == 0, "no new SSID with an old passphrase: rolled back");
+
+    rw_fresh();
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
@@ -377,4 +412,5 @@ void regress_web(void)
     regress_web_mqtt();
     regress_web_stalled();
     regress_web_body();
+    regress_web_credentials();
 }

@@ -26,7 +26,9 @@ extern "C" {
 /* ========================================================================= */
 #define PROVISIONING_MAX_SCAN_APS        16U
 #define PROVISIONING_MAX_SSID_LEN        32U
-#define PROVISIONING_MAX_PASS_LEN        64U
+#define PROVISIONING_MAX_PASS_LEN        64U   /* buffer size for input */
+/* WPA2 passphrase, and what NVS holds with its NUL; a 64-digit raw PSK is not supported */
+#define PROVISIONING_MAX_PASSPHRASE_LEN  63U
 #define PROVISIONING_MIN_PASS_LEN        8U
 
 /* Join and hand-over timing (REV-29) */

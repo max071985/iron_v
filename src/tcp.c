@@ -63,6 +63,9 @@ static bool s_tcp_initialized = false;
 /* Inside tcp_input's callbacks: writes/closes are flushed once the callback returns, so a response, its FIN
  * and the ACK of the request leave in one frame (HTTP: write + close inside recv_cb) */
 static bool s_tcp_in_callback = false;
+/* Rate limit of challenge ACKs, all connections together */
+static uint32_t s_challenge_ms = 0U;
+static bool s_challenge_sent = false;
 
 static uint8_t s_sndbuf_pool[TCP_SNDBUF_CHUNKS][TCP_SNDBUF_CHUNK_SIZE];
 static bool s_sndbuf_used[TCP_SNDBUF_CHUNKS];
@@ -650,6 +653,7 @@ tcp_status_t tcp_init(void)
     memset(s_sndbuf_used, 0, sizeof(s_sndbuf_used));
 
     memset(&s_tcp_telemetry, 0, sizeof(s_tcp_telemetry));
+    s_challenge_sent = false;
     s_tcp_initialized = true;
     return TCP_OK;
 }
@@ -1009,6 +1013,19 @@ static bool tcp_receive(tcp_pcb_t *pcb, uint32_t seq, const uint8_t *payload, ui
     return false;
 }
 
+/* RFC 5961: answer a doubtful segment with our current state; a peer that really lost the connection
+ * replies with a RST carrying the exact sequence number */
+static void tcp_challenge_ack(tcp_pcb_t *pcb, uint32_t now)
+{
+    if (s_challenge_sent && (now - s_challenge_ms) < TCP_CHALLENGE_ACK_INTERVAL_MS)
+    {
+        return;
+    }
+    s_challenge_sent = true;
+    s_challenge_ms = now;
+    tcp_send_ctl(pcb, TCP_FLAG_ACK);
+}
+
 tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
 {
     if (ip_packet == NULL || ip_len < (IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN))
@@ -1105,17 +1122,33 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
     }
 #endif
 
-    /* Handle reset flags */
+    uint32_t now = tcp_time_ms();
+
+    /* Resets (RFC 5961 section 3): a blind sender must not be able to drop a connection */
     if ((flags & TCP_FLAG_RST) != 0U)
     {
-        if (match != NULL && match->state != TCP_STATE_LISTEN)
+        if (match == NULL)
+        {
+            return TCP_OK;
+        }
+        if (match->state == TCP_STATE_SYN_SENT)
+        {
+            /* Valid only if it acknowledges our SYN */
+            if ((flags & TCP_FLAG_ACK) != 0U && ack_num == match->snd_max)
+            {
+                tcp_pcb_free(match, TCP_ERR_RST);
+            }
+        }
+        else if (seq_num == match->rcv_nxt)
         {
             tcp_pcb_free(match, TCP_ERR_RST);
         }
+        else if (TCP_SEQ_GT(seq_num, match->rcv_nxt) && TCP_SEQ_LT(seq_num, match->rcv_nxt + match->rcv_wnd))
+        {
+            tcp_challenge_ack(match, now);
+        }
         return TCP_OK;
     }
-
-    uint32_t now = tcp_time_ms();
 
     /* 2. Handle connection establishment on listening PCB */
     if (match == NULL && listener != NULL && (flags & TCP_FLAG_SYN) != 0U)

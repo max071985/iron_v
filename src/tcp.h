@@ -64,6 +64,8 @@
 #define TCP_TX_BLOCKED_RETRY_MS          20U           /* driver out of TX buffers: retry soon, no backoff */
 #define TCP_TX_BLOCKED_MAX               10U           /* then the frame counts as lost (interface down) */
 
+#define TCP_CHALLENGE_ACK_INTERVAL_MS    100U          /* RFC 5961: at most one challenge ACK per interval */
+
 /* Timeouts of connections with nothing in flight */
 #define TCP_IDLE_TIMEOUT_DEFAULT_MS      30000U        /* ESTABLISHED without traffic (HTTP) */
 #define TCP_IDLE_TIMEOUT_NEVER           0U            /* persistent (MQTT keeps it alive itself) */

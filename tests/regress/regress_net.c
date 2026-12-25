@@ -242,6 +242,55 @@ static void rn_syn_flood(void)
     REGRESS_ASSERT(s_rn_errs == 0U, "recycled half-open connections are not reported to the application");
 }
 
+/* Listener up and one established connection from port; returns the server's next sequence number */
+static tcp_pcb_t *rn_open(uint16_t port, uint32_t *s1)
+{
+    (void)rn_listen();
+    *s1 = rn_syn(port);
+    rn_ack(port, *s1);
+    return rn_find(port);
+}
+
+static void rn_rst(void)
+{
+    uint32_t s1;
+    tcp_pcb_t *c = rn_open(2100U, &s1);
+    const uint32_t rcv = RN_PEER_ISN + 1U;
+
+    rn_advance(200U);
+    s_rn.frames = 0U;
+    rn_seg(2100U, RN_PORT, rcv + 100000U, 0U, TCP_FLAG_RST, 0U, NULL, 0U, NULL);
+    REGRESS_ASSERT(c->in_use && s_rn.frames == 0U, "RST outside the window dropped");
+    rn_seg(2100U, RN_PORT, rcv - 1U, 0U, TCP_FLAG_RST, 0U, NULL, 0U, NULL);
+    REGRESS_ASSERT(c->in_use && s_rn.frames == 0U, "old RST dropped");
+    rn_seg(2100U, RN_PORT, rcv + 5U, 0U, TCP_FLAG_RST, 0U, NULL, 0U, NULL);
+    REGRESS_ASSERT(c->in_use && s_rn.frames == 1U && s_rn.flags == TCP_FLAG_ACK && s_rn.ack == rcv,
+                   "in-window RST gets a challenge ACK");
+    rn_seg(2100U, RN_PORT, rcv + 6U, 0U, TCP_FLAG_RST, 0U, NULL, 0U, NULL);
+    REGRESS_ASSERT(c->in_use && s_rn.frames == 1U, "challenge ACKs are rate limited");
+    rn_seg(2100U, RN_PORT, rcv, 0U, TCP_FLAG_RST, 0U, NULL, 0U, NULL);
+    REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "RST at rcv_nxt resets");
+
+    /* SYN_RECEIVED */
+    (void)rn_listen();
+    (void)rn_syn(2101U);
+    rn_seg(2101U, RN_PORT, 0x12345678U, 0U, TCP_FLAG_RST, 0U, NULL, 0U, NULL);
+    REGRESS_ASSERT(rn_find(2101U) != NULL, "SYN_RECEIVED: RST with a bad sequence dropped");
+    rn_seg(2101U, RN_PORT, RN_PEER_ISN + 1U, 0U, TCP_FLAG_RST, 0U, NULL, 0U, NULL);
+    REGRESS_ASSERT(rn_find(2101U) == NULL, "SYN_RECEIVED: valid RST frees the connection");
+
+    /* SYN_SENT: only a RST that acknowledges our SYN (connection refused) */
+    tcp_pcb_t *o = tcp_new();
+    (void)tcp_connect(o, RN_PEER_IP, 1883U);
+    uint16_t lp = o->local_port;
+    uint32_t iss = o->snd_una;
+    rn_seg(1883U, lp, 0U, 0U, TCP_FLAG_RST, 0U, NULL, 0U, NULL);
+    rn_seg(1883U, lp, 0U, iss + 99U, TCP_FLAG_RST | TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+    REGRESS_ASSERT(o->in_use, "SYN_SENT: blind RST dropped");
+    rn_seg(1883U, lp, 0U, iss + 1U, TCP_FLAG_RST | TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+    REGRESS_ASSERT(!o->in_use, "SYN_SENT: refusal accepted");
+}
+
 void regress_net(void)
 {
     printf("  [TEST] regressions: net...\n");
@@ -249,6 +298,7 @@ void regress_net(void)
 
     wifi_host_set_tx_hook(rn_tx_hook);
     rn_syn_flood();
+    rn_rst();
     wifi_host_set_tx_hook(NULL);
     (void)tcp_init();
 }

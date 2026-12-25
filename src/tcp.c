@@ -629,8 +629,17 @@ static uint16_t tcp_next_ephemeral_port(void)
     return TCP_EPHEMERAL_PORT_MIN;
 }
 
+static bool tcp_outstanding(const tcp_pcb_t *pcb)
+{
+    return pcb->snd_una != pcb->snd_max || pcb->sndbuf_len > 0U || (pcb->fin_queued && !pcb->fin_sent);
+}
+
 static bool tcp_pcb_stale(const tcp_pcb_t *p, uint32_t now)
 {
+    if (p->stalled && tcp_outstanding(p))
+    {
+        return false;   /* a slow reader in the middle of a response: tcp_persist_expired() limits it */
+    }
     return p->state != TCP_STATE_LISTEN && p->idle_timeout_ms != TCP_IDLE_TIMEOUT_NEVER &&
            (now - p->last_activity_ms) >= TCP_STALE_RECYCLE_MS;
 }
@@ -988,6 +997,7 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
         pcb->retries = 0U;
         pcb->stalled = false;
         pcb->progress_ms = now;
+        pcb->last_activity_ms = now;
         pcb->cwnd = TCP_MIN(pcb->cwnd + pcb->mss, (uint32_t)TCP_CWND_MAX_BYTES);
         if (pcb->tx_blocked)
         {
@@ -1024,7 +1034,7 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
 /* In-order data and FIN. Anything not starting at rcv_nxt (after trimming an overlap) is re-ACKed and
  * dropped, so a retransmitted segment is never delivered twice. Returns true if a FIN was consumed. */
 static bool tcp_receive(tcp_pcb_t *pcb, uint32_t seq, const uint8_t *payload, uint16_t payload_len,
-                        uint8_t flags)
+                        uint8_t flags, uint32_t now)
 {
     bool fin = (flags & TCP_FLAG_FIN) != 0U;
     if (payload_len == 0U && !fin)
@@ -1059,6 +1069,7 @@ static bool tcp_receive(tcp_pcb_t *pcb, uint32_t seq, const uint8_t *payload, ui
         return false;
     }
 
+    pcb->last_activity_ms = now;   /* also when the application defers it: the client is waiting for us */
     if (payload_len > 0U)
     {
         pcb->rcv_nxt += payload_len;
@@ -1405,7 +1416,6 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
         tcp_challenge_ack(match, now);
         return TCP_OK;
     }
-    match->last_activity_ms = now;
 
     if (tcp_process_ack(match, ack_num, window, now))
     {
@@ -1425,7 +1435,7 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
         }
     }
 
-    if (tcp_receive(match, seq_num, payload, payload_len, flags))
+    if (tcp_receive(match, seq_num, payload, payload_len, flags, now))
     {
         /* Peer's FIN; recv_cb may have closed our side meanwhile */
         if (match->state == TCP_STATE_ESTABLISHED)
@@ -1445,6 +1455,7 @@ tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len)
     else if (match->in_use && match->state == TCP_STATE_TIME_WAIT && (flags & TCP_FLAG_FIN) != 0U)
     {
         match->ack_pending = true;   /* our last ACK was lost: re-ACK the FIN, TIME_WAIT restarts */
+        match->last_activity_ms = now;
     }
 
     if (!match->in_use)
@@ -1475,11 +1486,6 @@ static uint32_t tcp_retry_limit(tcp_state_t st)
         return TCP_SYNACK_MAX_RETRIES;
     }
     return TCP_MAX_RETRIES;
-}
-
-static bool tcp_outstanding(const tcp_pcb_t *pcb)
-{
-    return pcb->snd_una != pcb->snd_max || pcb->sndbuf_len > 0U || (pcb->fin_queued && !pcb->fin_sent);
 }
 
 /* Sends the oldest unacknowledged segment again (during the handshake: the SYN or SYN-ACK) */

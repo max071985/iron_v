@@ -420,6 +420,65 @@ static void rn_pool_reserve(void)
                    "the outbound connection still gets its reserve");
 }
 
+/* Bare ACKs are no activity: they neither hold off the idle timeout nor keep a slot from a new client */
+static void rn_idle(void)
+{
+    uint32_t s1;
+    tcp_pcb_t *c = rn_open(2240U, &s1);
+    for (uint32_t t = 0U; t < TCP_IDLE_TIMEOUT_DEFAULT_MS - 4000U; t += 4000U)
+    {
+        rn_ack(2240U, s1);
+        rn_advance(4000U);
+    }
+    REGRESS_ASSERT(c->in_use, "idle connection kept within its timeout");
+    rn_ack(2240U, s1);
+    rn_advance(4000U);
+    REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "bare ACKs do not extend it");
+
+    c = rn_open(2241U, &s1);
+    tcp_pcb_t *m = tcp_new();
+    (void)tcp_connect(m, RN_PEER_IP, 1883U);
+    rn_seg(1883U, m->local_port, RN_PEER_ISN, m->snd_max, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    tcp_set_idle_timeout(m, TCP_IDLE_TIMEOUT_NEVER);
+    rn_advance(TCP_IDLE_TIMEOUT_DEFAULT_MS - 1000U);
+    rn_seg(2241U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, RN_WND, NULL, 0U, "GET");
+    rn_advance(TCP_IDLE_TIMEOUT_DEFAULT_MS - 1000U);
+    REGRESS_ASSERT(c->in_use, "received data does");
+    (void)tcp_write(c, "OK", 2U);
+    rn_seg(2241U, RN_PORT, RN_PEER_ISN + 4U, s1 + 2U, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    rn_advance(TCP_IDLE_TIMEOUT_DEFAULT_MS - 1000U);
+    REGRESS_ASSERT(c->in_use, "and acknowledged data");
+    rn_advance(1000U);
+    REGRESS_ASSERT(!c->in_use && m->in_use, "then it expires; a connection without idle timeout does not");
+
+    /* Every slot taken: one client reading slowly, the others only acknowledging */
+    static const uint8_t page[100];
+    (void)rn_listen();
+    uint32_t ack[6];
+    for (uint16_t i = 0U; i < 6U; i++)
+    {
+        ack[i] = rn_syn((uint16_t)(2260U + i));
+        rn_ack((uint16_t)(2260U + i), ack[i]);
+    }
+    (void)tcp_connect(tcp_new(), RN_PEER_IP, 1883U);
+    c = rn_find(2260U);
+    rn_seg(2260U, RN_PORT, RN_PEER_ISN + 1U, ack[0], TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+    (void)tcp_write(c, page, sizeof(page));
+    for (uint32_t t = 0U; t < TCP_STALE_RECYCLE_MS + 1000U; t += 1000U)
+    {
+        rn_advance(1000U);
+        rn_seg(2260U, RN_PORT, RN_PEER_ISN + 1U, ack[0], TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+        for (uint16_t i = 1U; i < 6U; i++)
+        {
+            rn_ack((uint16_t)(2260U + i), ack[i]);
+        }
+    }
+    uint32_t a = rn_syn(2270U);
+    rn_ack(2270U, a);
+    REGRESS_ASSERT(rn_find(2270U) != NULL && rn_find(2270U)->state == TCP_STATE_ESTABLISHED, "a new client gets a slot");
+    REGRESS_ASSERT(c->in_use && c->remote_port == 2260U, "not that of the slow reader");
+}
+
 /* A segment the driver refuses is retried after 20 ms, whatever timer or window update comes in between */
 static void rn_tx_refused(void)
 {
@@ -1053,6 +1112,7 @@ void regress_net(void)
     rn_window_toggle(500U);
     rn_slow_reader();
     rn_pool_reserve();
+    rn_idle();
     rn_tx_refused();
     rn_mss();
     rn_data_needs_ack();

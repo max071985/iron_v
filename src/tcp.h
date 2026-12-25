@@ -82,7 +82,7 @@
 #define TCP_PERSIST_MAX_NO_IDLE_MS       600000U       /* without one (MQTT): 10 min */
 
 /* Timeouts of connections with nothing in flight */
-#define TCP_IDLE_TIMEOUT_DEFAULT_MS      30000U        /* ESTABLISHED without traffic (HTTP) */
+#define TCP_IDLE_TIMEOUT_DEFAULT_MS      30000U        /* ESTABLISHED without new data or ACKs of it (HTTP) */
 #define TCP_IDLE_TIMEOUT_NEVER           0U            /* persistent (MQTT keeps it alive itself) */
 #define TCP_TIME_WAIT_MS                 1000U         /* short: PCB slots are scarce; re-ACKs a late FIN */
 #define TCP_FIN_WAIT_2_TIMEOUT_MS        5000U         /* peer never sends its FIN */
@@ -166,8 +166,8 @@ typedef struct tcp_pcb {
     bool ack_pending;         /* received data/FIN not yet acknowledged (any outgoing segment carries it) */
 
     /* Timers & Counters */
-    uint32_t last_activity_ms;
-    uint32_t idle_timeout_ms;     /* TCP_IDLE_TIMEOUT_NEVER or ms without traffic before the PCB is dropped */
+    uint32_t last_activity_ms;    /* data written, received or acknowledged; a bare ACK is none */
+    uint32_t idle_timeout_ms;     /* TCP_IDLE_TIMEOUT_NEVER or ms without activity before the PCB is dropped */
     uint32_t rto_ms;
     uint32_t srtt_ms;             /* 0 until the first RTT sample */
     uint32_t rttvar_ms;

@@ -898,12 +898,12 @@ typedef struct {
     void         *timer_handle;  /* Opaque handle passed by caller */
     ETSTimerFunc  fn;            /* Validated callback function pointer */
     void         *arg;           /* Callback argument */
+    uint32_t      fires;         /* Callback invocations (diagnostics) */
     uint64_t      expire_us;     /* Expiration timestamp in microseconds */
-    uint32_t      period_us;     /* Period in microseconds */
+    uint64_t      period_us;     /* Period in microseconds: 32 bits end at 71 minutes */
+    uint32_t      max_us;        /* Longest callback run time (diagnostics) */
     bool          repeat;        /* Periodic timer */
     bool          active;        /* Arm status */
-    uint32_t      fires;         /* Callback invocations (diagnostics) */
-    uint32_t      max_us;        /* Longest callback run time (diagnostics) */
 } wifi_timer_tracker_t;
 
 /* Longest wifi_poll_rx_traffic() call made from the adapter poll (diagnostics) */
@@ -972,14 +972,14 @@ static void timer_setfn_wrapper(void *ptimer, void *pfunction, void *parg)
         slot->arg = parg;
         slot->active = false;
         slot->repeat = false;
-        slot->period_us = 0U;
+        slot->period_us = 0ULL;
         slot->expire_us = 0ULL;
     }
     interrupt_global_restore(prev);
     timer_slot_account(slot == NULL);
 }
 
-static void timer_arm_us_wrapper(void *ptimer, uint32_t us, bool repeat)
+static void timer_arm_us(void *ptimer, uint64_t us, bool repeat)
 {
     if (ptimer == NULL) return;
 
@@ -1030,7 +1030,7 @@ static void timer_arm_us_wrapper(void *ptimer, uint32_t us, bool repeat)
 
         if (slot->fn != NULL && is_valid_instruction_address((uintptr_t)slot->fn))
         {
-            slot->expire_us = systimer_get_us() + (uint64_t)us;
+            slot->expire_us = systimer_get_us() + us;
             slot->period_us = us;
             slot->repeat = repeat;
             slot->active = true;
@@ -1040,9 +1040,14 @@ static void timer_arm_us_wrapper(void *ptimer, uint32_t us, bool repeat)
     timer_slot_account(full);
 }
 
+static void timer_arm_us_wrapper(void *timer, uint32_t us, bool repeat)
+{
+    timer_arm_us(timer, us, repeat);
+}
+
 static void timer_arm_wrapper(void *timer, uint32_t tmout_ms, bool repeat)
 {
-    timer_arm_us_wrapper(timer, tmout_ms * 1000U, repeat);
+    timer_arm_us(timer, tmout_ms * US_PER_MS, repeat);
 }
 
 static void timer_disarm_wrapper(void *timer)
@@ -1074,7 +1079,7 @@ static void timer_done_wrapper(void *ptimer)
             s_timer_trackers[i].fn = NULL;
             s_timer_trackers[i].arg = NULL;
             s_timer_trackers[i].expire_us = 0ULL;
-            s_timer_trackers[i].period_us = 0U;
+            s_timer_trackers[i].period_us = 0ULL;
             s_timer_trackers[i].repeat = false;
         }
     }
@@ -1094,7 +1099,7 @@ static void wifi_timer_invalidate_handle(void *ptr)
             s_timer_trackers[i].fn = NULL;
             s_timer_trackers[i].arg = NULL;
             s_timer_trackers[i].expire_us = 0ULL;
-            s_timer_trackers[i].period_us = 0U;
+            s_timer_trackers[i].period_us = 0ULL;
             s_timer_trackers[i].repeat = false;
         }
     }
@@ -1122,7 +1127,7 @@ void wifi_os_adapter_print_timers(void)
         console_puts("    ");
         put_hex((uint32_t)(uintptr_t)t->fn);
         console_puts(" ");
-        put_dec(t->period_us);
+        put_dec((t->period_us > UINT32_MAX) ? UINT32_MAX : (uint32_t)t->period_us);
         console_puts(t->repeat ? " R" : " -");
         console_puts(t->active ? " A " : " - ");
         put_dec(t->fires);
@@ -1176,9 +1181,9 @@ void wifi_os_adapter_poll(void)
             ETSTimerFunc fn = s_timer_trackers[i].fn;
             void *arg = s_timer_trackers[i].arg;
 
-            if (s_timer_trackers[i].repeat && s_timer_trackers[i].period_us > 0U)
+            if (s_timer_trackers[i].repeat && s_timer_trackers[i].period_us > 0ULL)
             {
-                s_timer_trackers[i].expire_us += (uint64_t)s_timer_trackers[i].period_us;
+                s_timer_trackers[i].expire_us += s_timer_trackers[i].period_us;
             }
             else
             {
@@ -2218,7 +2223,7 @@ void wifi_os_adapter_init(void)
         s_timer_trackers[i].arg = NULL;
         s_timer_trackers[i].active = false;
         s_timer_trackers[i].expire_us = 0ULL;
-        s_timer_trackers[i].period_us = 0U;
+        s_timer_trackers[i].period_us = 0ULL;
         s_timer_trackers[i].repeat = false;
     }
 

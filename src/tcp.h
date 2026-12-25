@@ -72,9 +72,11 @@
 
 #define TCP_MAX_PEER_WINDOW              65535U        /* oldest ACK still plausible: snd_una - this */
 
-/* Zero window: an answered probe does not count towards giving up (RFC 1122 4.2.2.17), but a window that
- * stays closed this long drops the connection, so a peer cannot hold a PCB for ever */
-#define TCP_PERSIST_MAX_MS               600000U       /* 10 min */
+/* Zero window: an answered probe does not count towards giving up (RFC 1122 4.2.2.17), but a peer that closed
+ * its window and then acknowledges nothing new for this long is dropped: its data holds the shared send pool.
+ * Window updates alone do not extend the time. */
+#define TCP_PERSIST_MAX_MS               30000U        /* connections with an idle timeout (HTTP) */
+#define TCP_PERSIST_MAX_NO_IDLE_MS       600000U       /* without one (MQTT): 10 min */
 
 /* Timeouts of connections with nothing in flight */
 #define TCP_IDLE_TIMEOUT_DEFAULT_MS      30000U        /* ESTABLISHED without traffic (HTTP) */
@@ -177,7 +179,8 @@ typedef struct tcp_pcb {
     bool arp_wait;                /* a segment could not leave: the next hop's MAC is unknown */
     uint32_t arp_asked_ms;        /* last who-has for it */
     bool persisting;              /* the peer is advertising a zero window */
-    uint32_t persist_start_ms;    /* since when */
+    bool stalled;                 /* it did so since it last acknowledged something new */
+    uint32_t progress_ms;         /* last new acknowledgement, or nothing outstanding */
 
     /* Application callback hooks */
     void *callback_arg;

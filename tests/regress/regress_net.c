@@ -343,8 +343,58 @@ static void rn_zero_window(void)
     REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "a peer that stops answering still times out");
 
     c = rn_stall(2202U, &s1);
-    rn_probe_for(c, 2202U, s1, TCP_PERSIST_MAX_MS + 2U * TCP_RTO_MAX_MS, true);
+    rn_probe_for(c, 2202U, s1, TCP_PERSIST_MAX_NO_IDLE_MS + 1000U, true);
     REGRESS_ASSERT(!c->in_use && s_rn_errs == 1U, "a window closed beyond the overall limit drops the connection");
+
+    c = rn_stall(2203U, &s1);
+    tcp_set_idle_timeout(c, TCP_IDLE_TIMEOUT_DEFAULT_MS);
+    rn_probe_for(c, 2203U, s1, TCP_PERSIST_MAX_MS - 1000U, true);
+    REGRESS_ASSERT(c->in_use, "HTTP connection: kept for a while");
+    rn_probe_for(c, 2203U, s1, 2000U, true);
+    REGRESS_ASSERT(!c->in_use && tcp_sndbuf_free_chunks() == TCP_SNDBUF_CHUNKS, "but not for minutes");
+
+    /* The limit counts from the last acknowledged byte: an idle connection has not used any of it */
+    c = rn_open(2204U, &s1);
+    tcp_set_idle_timeout(c, TCP_IDLE_TIMEOUT_NEVER);
+    rn_seg(2204U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+    rn_advance(TCP_PERSIST_MAX_NO_IDLE_MS + 1000U);
+    (void)tcp_write(c, "PUBLISH", 7U);
+    rn_probe_for(c, 2204U, s1, 60000U, true);
+    REGRESS_ASSERT(c->in_use, "window closed long before there was anything to send");
+}
+
+/* Window updates without a new acknowledgement do not extend the limit; slow progress does */
+static void rn_window_toggle(uint32_t period_ms)
+{
+    uint32_t s1;
+    tcp_pcb_t *c = rn_stall(2210U, &s1);
+    tcp_set_idle_timeout(c, TCP_IDLE_TIMEOUT_DEFAULT_MS);
+    for (uint32_t t = 0U; t < TCP_PERSIST_MAX_MS && c->in_use; t += period_ms)
+    {
+        rn_seg(2210U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, 1U, NULL, 0U, NULL);
+        rn_seg(2210U, RN_PORT, RN_PEER_ISN + 1U, s1, TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+        rn_advance(period_ms);
+    }
+    REGRESS_ASSERT(!c->in_use, "window going 1, 0, 1, 0 without progress is dropped");
+}
+
+static void rn_slow_reader(void)
+{
+    static const uint8_t page[2000];
+    uint32_t s1;
+    tcp_pcb_t *c = rn_open(2220U, &s1);
+    (void)tcp_write(c, page, sizeof(page));
+    uint32_t got = 0U;
+    for (uint32_t i = 0U; i < 40U && c->in_use && got < sizeof(page); i++)
+    {
+        rn_seg(2220U, RN_PORT, RN_PEER_ISN + 1U, s1 + got, TCP_FLAG_ACK, 0U, NULL, 0U, NULL);
+        rn_probe_for(c, 2220U, s1 + got, 20000U, true);
+        rn_seg(2220U, RN_PORT, RN_PEER_ISN + 1U, s1 + got, TCP_FLAG_ACK, 100U, NULL, 0U, NULL);
+        got += 100U;
+    }
+    rn_seg(2220U, RN_PORT, RN_PEER_ISN + 1U, s1 + got, TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    REGRESS_ASSERT(got == sizeof(page) && c->in_use && c->sndbuf_len == 0U,
+                   "a client reading 100 bytes every 20 s gets the whole page");
 }
 
 /* A segment the driver refuses is retried after 20 ms, whatever timer or window update comes in between */
@@ -976,6 +1026,9 @@ void regress_net(void)
     rn_syn_flood();
     rn_rst();
     rn_zero_window();
+    rn_window_toggle(5000U);
+    rn_window_toggle(500U);
+    rn_slow_reader();
     rn_tx_refused();
     rn_mss();
     rn_data_needs_ack();

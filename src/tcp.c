@@ -541,6 +541,7 @@ static tcp_pcb_t *tcp_pcb_claim(uint32_t i, uint32_t now)
     pcb->rto_ms           = TCP_RTO_INITIAL_MS;
     pcb->idle_timeout_ms  = TCP_IDLE_TIMEOUT_DEFAULT_MS;
     pcb->last_activity_ms = now;
+    pcb->progress_ms      = now;
     return pcb;
 }
 
@@ -964,6 +965,8 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
             tcp_rtt_sample(pcb, now - pcb->rtt_start_ms);
         }
         pcb->retries = 0U;
+        pcb->stalled = false;
+        pcb->progress_ms = now;
         pcb->cwnd = TCP_MIN(pcb->cwnd + pcb->mss, (uint32_t)TCP_CWND_MAX_BYTES);
         if (pcb->tx_blocked)
         {
@@ -981,19 +984,15 @@ static bool tcp_process_ack(tcp_pcb_t *pcb, uint32_t ack, uint16_t wnd, uint32_t
 
     if (wnd == 0U)
     {
-        /* The peer answers: alive, only full */
-        if (!pcb->persisting)
-        {
-            pcb->persisting = true;
-            pcb->persist_start_ms = now;
-        }
+        /* The peer answers: alive, only full; how long is limited by tcp_persist_expired() */
+        pcb->persisting = true;
+        pcb->stalled = true;
         pcb->retries = 0U;
     }
     else if (reopened)
     {
         /* The window opened: what the probes sent was refused, send it now instead of at the backed-off RTO */
         pcb->persisting = false;
-        pcb->retries = 0U;
         tcp_go_back(pcb);
         pcb->rto_ms = tcp_base_rto(pcb);
     }
@@ -1483,6 +1482,12 @@ static void tcp_resend(tcp_pcb_t *pcb, uint32_t now)
     }
 }
 
+static bool tcp_persist_expired(const tcp_pcb_t *pcb, uint32_t now)
+{
+    uint32_t limit = (pcb->idle_timeout_ms == TCP_IDLE_TIMEOUT_NEVER) ? TCP_PERSIST_MAX_NO_IDLE_MS : TCP_PERSIST_MAX_MS;
+    return pcb->stalled && (now - pcb->progress_ms) >= limit;
+}
+
 /* Retransmission timeout: back off, resend the oldest unacknowledged segment, or give up */
 static void tcp_on_rto(tcp_pcb_t *pcb, uint32_t now)
 {
@@ -1492,8 +1497,7 @@ static void tcp_on_rto(tcp_pcb_t *pcb, uint32_t now)
         return;   /* nothing outstanding */
     }
 
-    if ((uint32_t)pcb->retries + 1U > tcp_retry_limit(pcb->state) ||
-        (pcb->persisting && (now - pcb->persist_start_ms) >= TCP_PERSIST_MAX_MS))
+    if ((uint32_t)pcb->retries + 1U > tcp_retry_limit(pcb->state))
     {
         s_tcp_telemetry.rto_giveups++;
         tcp_pcb_free(pcb, TCP_ERR_TIMEOUT);
@@ -1513,6 +1517,17 @@ void tcp_tick(void)
     {
         tcp_pcb_t *pcb = &s_tcp_pcbs[i];
         if (!pcb->in_use) continue;
+
+        if (!tcp_outstanding(pcb))
+        {
+            pcb->progress_ms = now;
+        }
+        else if (tcp_persist_expired(pcb, now))   /* not at the RTO: window updates keep postponing that */
+        {
+            s_tcp_telemetry.rto_giveups++;
+            tcp_pcb_free(pcb, TCP_ERR_TIMEOUT);
+            continue;
+        }
 
         uint8_t mac[ETH_ADDR_LEN];
         if (pcb->arp_wait && (pcb->ack_pending || tcp_outstanding(pcb)) && tcp_next_hop_mac(pcb, mac))

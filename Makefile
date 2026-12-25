@@ -276,7 +276,7 @@ monitor:
 endif
 
 # Host tests
-HOST_OBJS = $(patsubst %.c,$(HOST_DIR)/%.o,tests/test_freestanding.c $(HOST_SRCS))
+HOST_OBJS = $(patsubst %.c,$(HOST_DIR)/%.o,tests/test_freestanding.c $(wildcard tests/regress/*.c) $(HOST_SRCS))
 
 $(HOST_DIR)/%.o: %.c | $(WEB_GZ_H)
 	@mkdir -p $(@D)

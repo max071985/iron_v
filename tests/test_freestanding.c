@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <assert.h>
+#include "regress/regress.h"
 #include "config.h"
 #include "string.h"
 #include "dpc.h"
@@ -302,6 +303,12 @@ static int g_assert_failures = 0;
         g_assert_failures++; \
     } \
 } while (0)
+
+void regress_fail(const char *file, int line, const char *msg)
+{
+    printf("  [FAIL] %s:%d: %s\n", file, line, msg);
+    g_assert_failures++;
+}
 
 static void test_s_strlen(void)
 {
@@ -8380,6 +8387,13 @@ int main(void)
     test_apm_dynamic_reconfiguration();
     test_console_line_reader_edge_cases();
     test_multi_protocol_coex_and_soak_subsystem();
+
+    /* Fixed defects (tests/regress/) */
+    regress_net();
+    regress_web();
+    regress_storage();
+    regress_wifi();
+    regress_misc();
 
     printf("======================================================================\n");
     if (g_assert_failures == 0)

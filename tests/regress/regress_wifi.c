@@ -2,6 +2,7 @@
 #include "regress.h"
 #include "string.h"
 #include "wifi.h"
+#include "wdt.h"
 #include "net.h"
 #include "wpa2_client.h"
 #include "wpa_driver.h"
@@ -256,12 +257,23 @@ static void test_world_safe_channels(void)
     }
 }
 
+/* Wait loops feed the watchdogs only while the main loop is making progress */
+static void test_wait_feed_decision(void)
+{
+    const uint64_t t = 5000000ULL;
+    REGRESS_ASSERT(wdt_progress_recent(t, t), "fresh progress feeds");
+    REGRESS_ASSERT(wdt_progress_recent(t + WDT_PROGRESS_LIMIT_US - 1ULL, t), "feeds up to the limit");
+    REGRESS_ASSERT(!wdt_progress_recent(t + WDT_PROGRESS_LIMIT_US, t), "a stalled main loop stops the feeds");
+    REGRESS_ASSERT(WDT_PROGRESS_LIMIT_US >= 60000000ULL, "limit leaves room for long operations");
+}
+
 void regress_wifi(void)
 {
     printf("  [TEST] regressions: wifi...\n");
     test_key_reinstallation();
     test_full_length_credentials();
     test_world_safe_channels();
+    test_wait_feed_decision();
     wpa2_client_init();
     wpa_drv_host_reset();
 }

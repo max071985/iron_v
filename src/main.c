@@ -159,6 +159,7 @@ void main(void)
     {
         uint64_t now_us = systimer_get_us();
         looptime_iter_begin(now_us);
+        wdt_report_progress();
         wdt_supervisor_tick();
         dpc_process_all();
         looptime_mark(LOOP_CLIENT_DPC, systimer_get_us());

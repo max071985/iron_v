@@ -470,6 +470,40 @@ static void regress_web_m4(void)
     rw_fresh();
 }
 
+static http_status_t s_rw_nested_direct;
+static uint32_t s_rw_nested_rx;
+static rw_peer_t s_rw_outer, s_rw_inner;
+
+/* A handler that waits long enough for more HTTP traffic to arrive */
+static void rw_reentering_handler(const char *query, char *body, size_t max_len)
+{
+    (void)query;
+    (void)max_len;
+    static char out[HTTP_RESPONSE_BUF_SIZE];
+    size_t len = 0U;
+    strcpy(body, "outer-body");
+    const char req[] = "GET /api/v1/device HTTP/1.1\r\n\r\n";
+    s_rw_nested_direct = http_process_request(req, strlen(req), out, sizeof(out), &len);
+    rw_send(&s_rw_inner, 0x18U, req);
+    s_rw_nested_rx = s_rw_inner.rx;
+}
+
+static void regress_web_reentry(void)
+{
+    rw_net_up();
+    (void)http_route_register("/api/rw-wait", HTTP_METHOD_GET, rw_reentering_handler);
+    rw_connect(&s_rw_outer, RW_PEER_IP, 43001U);
+    rw_connect(&s_rw_inner, RW_PEER_IP, 43002U);
+    rw_send(&s_rw_outer, 0x18U, "GET /api/rw-wait HTTP/1.1\r\n\r\n");
+    REGRESS_ASSERT(s_rw_nested_direct == HTTP_ERR_BUSY && s_rw_nested_rx == 0U, "nested request is deferred");
+    REGRESS_ASSERT(strstr(s_rw_outer.data, "outer-body") != NULL, "outer response body intact");
+    s_rw_inner.seq -= (uint32_t)strlen("GET /api/v1/device HTTP/1.1\r\n\r\n");
+    rw_send(&s_rw_inner, 0x18U, "GET /api/v1/device HTTP/1.1\r\n\r\n");
+    REGRESS_ASSERT(s_rw_inner.rx > 0U, "the client's resend is served");
+    rw_net_down();
+    (void)http_server_init();
+}
+
 void regress_web(void)
 {
     printf("  [TEST] regressions: web...\n");
@@ -482,4 +516,5 @@ void regress_web(void)
     regress_web_body();
     regress_web_credentials();
     regress_web_m4();
+    regress_web_reentry();
 }

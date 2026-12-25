@@ -36,6 +36,10 @@ static http_status_code_t s_http_handler_status = HTTP_STATUS_200_OK;   /* set b
 static const uint8_t *s_http_gzip_body = NULL;                          /* set by the running handler */
 static size_t s_http_gzip_body_len = 0U;
 static uint32_t s_http_peer_ip = 0U;                                    /* connection of the running request */
+/* One request at a time: a handler or a TCP send can wait inside the Wi-Fi library, which polls RX, and
+ * that must not enter the server again (the response body and the connection state are static) */
+static bool s_http_body_busy = false;
+static bool s_http_recv_busy = false;
 
 /* A response (e.g. a module's gzip page plus headers) goes out from one TCP backlog per connection */
 _Static_assert(HTTP_RESPONSE_BUF_SIZE <= TCP_SNDBUF_PCB_MAX_BYTES, "a response must fit one TCP backlog");
@@ -436,9 +440,9 @@ const http_route_t *http_route_find(const char *path, http_method_t method, bool
 /* Request & Response Processing Engine                                      */
 /* ========================================================================= */
 
-http_status_t http_process_request(const char *raw_request, size_t req_len,
-                                   char *out_response, size_t max_resp_len,
-                                   size_t *out_resp_len)
+static http_status_t http_serve_request(const char *raw_request, size_t req_len,
+                                        char *out_response, size_t max_resp_len,
+                                        size_t *out_resp_len)
 {
     if (raw_request == NULL || req_len == 0U || out_response == NULL ||
         max_resp_len == 0U || out_resp_len == NULL)
@@ -618,7 +622,7 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
     bool path_matched = false;
     const http_route_t *route = http_route_find(path_buf, method, &path_matched);
 
-    char body_buf[HTTP_BODY_MAX_LEN];
+    static char body_buf[HTTP_BODY_MAX_LEN];   /* too large for the 8 KB Wi-Fi task stack */
     body_buf[0] = '\0';
     const char *status_line = "HTTP/1.1 200 OK\r\n";
     bool captive_redirect = false;
@@ -754,6 +758,24 @@ http_status_t http_process_request(const char *raw_request, size_t req_len,
     return ret_status;
 }
 
+http_status_t http_process_request(const char *raw_request, size_t req_len,
+                                   char *out_response, size_t max_resp_len,
+                                   size_t *out_resp_len)
+{
+    if (s_http_body_busy)
+    {
+        if (out_resp_len != NULL)
+        {
+            *out_resp_len = 0U;
+        }
+        return HTTP_ERR_BUSY;
+    }
+    s_http_body_busy = true;
+    http_status_t st = http_serve_request(raw_request, req_len, out_response, max_resp_len, out_resp_len);
+    s_http_body_busy = false;
+    return st;
+}
+
 /* ========================================================================= */
 /* TCP Socket Integration (RFC 793 Callbacks)                                */
 /* ========================================================================= */
@@ -882,6 +904,10 @@ static void http_req_slot_release(tcp_pcb_t *pcb)
 
 void http_server_tick(uint64_t now_us)
 {
+    if (s_http_recv_busy)
+    {
+        return;   /* a request is being answered; its slot is not waiting */
+    }
     for (uint32_t i = 0U; i < HTTP_REQUEST_SLOTS; i++)
     {
         http_req_slot_t *slot = &s_http_req_slots[i];
@@ -904,9 +930,8 @@ void http_server_tick(uint64_t now_us)
     }
 }
 
-static net_status_t http_tcp_recv_cb(void *arg, tcp_pcb_t *pcb, const uint8_t *data, uint16_t len)
+static net_status_t http_tcp_receive(tcp_pcb_t *pcb, const uint8_t *data, uint16_t len)
 {
-    (void)arg;
     if (pcb == NULL || data == NULL || len == 0U)
     {
         return NET_ERR_INVALID_ARG;
@@ -1030,6 +1055,21 @@ static net_status_t http_tcp_recv_cb(void *arg, tcp_pcb_t *pcb, const uint8_t *d
     /* HTTP/1.1 Connection: close */
     tcp_close(pcb);
     return NET_OK;
+}
+
+static net_status_t http_tcp_recv_cb(void *arg, tcp_pcb_t *pcb, const uint8_t *data, uint16_t len)
+{
+    (void)arg;
+    if (s_http_recv_busy || s_http_body_busy)
+    {
+        /* Left unacknowledged: the client resends it */
+        s_http_telemetry.requests_deferred++;
+        return NET_ERR_BUSY;
+    }
+    s_http_recv_busy = true;
+    net_status_t st = http_tcp_receive(pcb, data, len);
+    s_http_recv_busy = false;
+    return st;
 }
 
 static net_status_t http_tcp_accept_cb(void *arg, tcp_pcb_t *newpcb)

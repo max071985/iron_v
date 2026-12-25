@@ -91,7 +91,8 @@ typedef enum {
     HTTP_ERR_ROUTE_TABLE_FULL        = -6,
     HTTP_ERR_NOT_INITIALIZED         = -7,
     HTTP_ERR_SOCKET                  = -8,
-    HTTP_ERR_FORBIDDEN               = -9
+    HTTP_ERR_FORBIDDEN               = -9,
+    HTTP_ERR_BUSY                    = -10   /* re-entered while a request is being served */
 } http_status_t;
 
 /* ========================================================================= */

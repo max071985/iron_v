@@ -489,6 +489,10 @@ net_status_t arp_insert(uint32_t ip, const uint8_t *mac)
     {
         return (mac == NULL) ? NET_ERR_INVALID_ARG : NET_OK;
     }
+    if ((mac[0] & 0x01U) != 0U)
+    {
+        return NET_ERR_INVALID_ARG;   /* no host has a group address; a forged one would spread our traffic */
+    }
 
     /* 1. Known: only the MAC changes; a talkative host does not make its entry a used one */
     arp_entry_t *entry = arp_find(ip);

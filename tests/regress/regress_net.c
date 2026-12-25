@@ -995,8 +995,19 @@ static bool rn_dst_hook(const uint8_t *frame, uint16_t len)
     return rn_whohas_hook(frame, len) && rn_tx_hook(frame, len);
 }
 
+static void rn_arp_group_mac(void)
+{
+    static const uint8_t host[ETH_ADDR_LEN] = { 2U, 0U, 0U, 0U, 0U, 7U };
+    static const uint8_t all[ETH_ADDR_LEN] = { 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU };
+    uint8_t mac[ETH_ADDR_LEN];
+    (void)arp_insert(RN_PEER_IP, host);
+    REGRESS_ASSERT(arp_insert(RN_PEER_IP, all) == NET_ERR_INVALID_ARG && arp_lookup(RN_PEER_IP, mac) == NET_OK &&
+                   memcmp(mac, host, ETH_ADDR_LEN) == 0, "a group address never becomes a host's MAC");
+}
+
 static void rn_arp_table(void)
 {
+    rn_arp_group_mac();
     const uint32_t lan = NET_IP4_ADDR(10, 1, 0, 0);
     const uint32_t gw = lan + 1U;
     const uint32_t us = lan + 2U;

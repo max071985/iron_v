@@ -15,6 +15,7 @@ static wdt_supervisor_t g_wdt_supervisor = {
 
 static uint64_t g_wdt_epoch_start_ticks = 0;
 static uint64_t g_wdt_last_feed_ticks = 0;
+static uint64_t g_wdt_progress_us = 0;    /* last main-loop iteration (boot counts from wdt_init) */
 
 static inline uint64_t wdt_get_systimer_ticks(void)
 {
@@ -96,6 +97,7 @@ void wdt_init(uint32_t timeout_ms)
     uint64_t now = wdt_get_systimer_ticks();
     g_wdt_epoch_start_ticks = now;
     g_wdt_last_feed_ticks = now;
+    g_wdt_progress_us = systimer_get_us();
 
     g_wdt_supervisor.feed_interval_ms = timeout_ms;
     g_wdt_supervisor.feed_count = 1;
@@ -158,6 +160,20 @@ void wdt_supervisor_tick(void)
     else if (current_ticks - g_wdt_last_feed_ticks >= WDT_FEED_INTERVAL_TICKS)
     {
         wdt_feed();
+    }
+}
+
+void wdt_report_progress(void)
+{
+    g_wdt_progress_us = systimer_get_us();
+}
+
+void wdt_feed_if_progressing(void)
+{
+    if (wdt_progress_recent(systimer_get_us(), g_wdt_progress_us))
+    {
+        wdt_feed();
+        lp_wdt_feed();
     }
 }
 

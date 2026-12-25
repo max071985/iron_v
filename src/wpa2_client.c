@@ -40,7 +40,8 @@ static uint8_t          s_pmk[WPA2_PMK_LEN];
 static uint8_t          s_pmk_key[WPA2_SHA1_DIGEST_LEN];
 static bool             s_pmk_cached = false;
 static wpa2_ptk_t       s_ptk;              /* verified by a valid M3 MIC */
-static wpa2_ptk_t       s_tptk;             /* derived from M1, not yet verified */
+static wpa2_ptk_t       s_tptk;             /* derived from M1, not yet verified (handshake or rekey) */
+static uint8_t          s_ptk_anonce[WPA2_NONCE_LEN];   /* ANonce of s_ptk; s_anonce belongs to s_tptk */
 static bool             s_ptk_valid = false;
 static bool             s_tptk_valid = false;
 static uint8_t          s_gtk[WPA2_GTK_LEN];
@@ -49,7 +50,13 @@ static uint8_t          s_gtk_keyidx = 0U;
 static bool             s_gtk_tx = false;
 static uint8_t          s_anonce[WPA2_NONCE_LEN];
 static uint8_t          s_snonce[WPA2_NONCE_LEN];
-static bool             s_snonce_valid = false;   /* one SNonce per association */
+static bool             s_snonce_valid = false;   /* one SNonce per handshake: kept across M1 retransmits */
+/* What the MAC holds in this association. A key is never installed a second time:
+ * that would reset its packet number (CVE-2017-13077/13080) */
+static uint8_t          s_installed_tk[WPA2_TK_LEN];
+static bool             s_installed_tk_valid = false;
+static uint8_t          s_installed_gtk[WPA2_GTK_KEY_SLOTS][WPA2_GTK_LEN];
+static uint8_t          s_installed_gtk_mask = 0U;
 static uint8_t          s_last_replay[WPA2_REPLAY_LEN];
 static bool             s_replay_set = false;     /* set by the first frame with a valid MIC */
 static bool             s_m4_pending = false;     /* M4 handed to the blob, waiting for TX done */
@@ -609,6 +616,8 @@ wpa2_status_t wpa2_crypto_prf512(const uint8_t *pmk, const uint8_t *mac1, const 
     memcpy(out_ptk->tk,  ptk_raw + 32, WPA2_TK_LEN);
     memcpy(out_ptk->tx_mic, ptk_raw + 48, 8);
     memcpy(out_ptk->rx_mic, ptk_raw + 56, 8);
+    memset(ptk_raw, 0, sizeof(ptk_raw));
+    __asm__ volatile("" : : "r"(ptk_raw) : "memory");
 
     return WPA2_OK;
 }
@@ -768,6 +777,13 @@ wpa2_status_t wpa2_client_get_ptk(wpa2_ptk_t *out_ptk)
 /* ========================================================================= */
 static void wpa2_reset_session(void);
 
+/* memset that the compiler may not drop as a dead store */
+static void wpa2_wipe(void *buf, size_t len)
+{
+    memset(buf, 0, len);
+    __asm__ volatile("" : : "r"(buf) : "memory");
+}
+
 static void wpa2_set_state(wpa2_state_t st)
 {
     s_wpa2_state = st;
@@ -914,6 +930,14 @@ static void wpa2_store_gtk(const wpa_kde_t *kde, const eapol_key_header_t *key)
 
 static void wpa2_install_gtk(void)
 {
+    uint32_t slot = (uint32_t)s_gtk_keyidx % WPA2_GTK_KEY_SLOTS;
+    if ((s_installed_gtk_mask & (1U << slot)) != 0U &&
+        memcmp(s_installed_gtk[slot], s_gtk, WPA2_GTK_LEN) == 0)
+    {
+        s_wpa2_telem.has_gtk = true;
+        s_wpa2_telem.gtk_keyidx = s_gtk_keyidx;
+        return;
+    }
     int rc = wpa_drv_set_sta_key(WPA_DRV_ALG_CCMP, s_ap_bssid, (int)s_gtk_keyidx, s_gtk_tx ? 1 : 0,
                         s_gtk_rsc, WPA2_GTK_RSC_LEN, s_gtk, WPA2_GTK_LEN,
                         WPA_DRV_KEY_FLAG_GROUP | WPA_DRV_KEY_FLAG_RX);
@@ -924,13 +948,21 @@ static void wpa2_install_gtk(void)
         WPA2_LOG("\r\n");
         return;
     }
+    memcpy(s_installed_gtk[slot], s_gtk, WPA2_GTK_LEN);
+    s_installed_gtk_mask |= (uint8_t)(1U << slot);
     s_wpa2_telem.has_gtk = true;
     s_wpa2_telem.gtk_keyidx = s_gtk_keyidx;
 }
 
-static void wpa2_install_ptk(void)
+/* True if a new TK went into the MAC */
+static bool wpa2_install_ptk(void)
 {
     static const uint8_t zero_seq[WPA2_KEY_RSC_LEN] = {0};
+    if (s_installed_tk_valid && memcmp(s_installed_tk, s_ptk.tk, WPA2_TK_LEN) == 0)
+    {
+        s_wpa2_telem.has_ptk = true;
+        return false;
+    }
     int rc = wpa_drv_set_sta_key(WPA_DRV_ALG_CCMP, s_ap_bssid, 0, 1, zero_seq, WPA2_KEY_RSC_LEN,
                         s_ptk.tk, WPA2_TK_LEN,
                         WPA_DRV_KEY_FLAG_PAIRWISE | WPA_DRV_KEY_FLAG_RX | WPA_DRV_KEY_FLAG_TX);
@@ -939,9 +971,12 @@ static void wpa2_install_ptk(void)
         WPA2_LOG("[WPA] PTK install failed, rc=");
         WPA2_LOG_DEC(rc);
         WPA2_LOG("\r\n");
-        return;
+        return false;
     }
+    memcpy(s_installed_tk, s_ptk.tk, WPA2_TK_LEN);
+    s_installed_tk_valid = true;
     s_wpa2_telem.has_ptk = true;
+    return true;
 }
 
 /* Message 1/4: AP -> STA, ANonce. Reply with M2 = SNonce + our RSN IE. */
@@ -953,12 +988,18 @@ static wpa2_status_t wpa2_process_m1(const eapol_key_header_t *key)
         wpa2_fail(WPA2_FAIL_NO_PMK);
         return WPA2_ERR_STATE;
     }
-    if (s_wpa2_state != WPA2_STATE_4WAY_M2_SENT)
+    if (!s_tptk_valid)
     {
         s_wpa2_telem.handshakes_attempted++;
         s_handshake_start_us = systimer_get_us();
     }
-    wpa2_set_state(WPA2_STATE_4WAY_M1_RECEIVED);
+    /* M1 is not authenticated: on a working session it only starts a possible PTK
+     * rekey in s_tptk; the state and the current keys stay until a valid M3 */
+    bool rekey = (s_wpa2_state == WPA2_STATE_AUTHENTICATED);
+    if (!rekey)
+    {
+        wpa2_set_state(WPA2_STATE_4WAY_M1_RECEIVED);
+    }
 
     if (!s_snonce_valid)
     {
@@ -982,21 +1023,35 @@ static wpa2_status_t wpa2_process_m1(const eapol_key_header_t *key)
         return st;
     }
     s_wpa2_telem.m2_tx_count++;
-    wpa2_set_state(WPA2_STATE_4WAY_M2_SENT);
+    if (!rekey)
+    {
+        wpa2_set_state(WPA2_STATE_4WAY_M2_SENT);
+    }
     WPA2_LOG("[WPA] M1 received, M2 sent\r\n");
     return WPA2_OK;
 }
 
 /* Message 3/4: AP -> STA, GTK. MIC already verified by the caller. */
 static wpa2_status_t wpa2_process_m3(const eapol_key_header_t *key, uint16_t key_info,
-                                     const uint8_t *key_data, uint16_t key_data_len)
+                                     const uint8_t *key_data, uint16_t key_data_len,
+                                     bool from_tptk)
 {
     s_wpa2_telem.m3_rx_count++;
 
-    if (memcmp(key->key_nonce, s_anonce, WPA2_NONCE_LEN) != 0)
+    if (memcmp(key->key_nonce, from_tptk ? s_anonce : s_ptk_anonce, WPA2_NONCE_LEN) != 0)
     {
         wpa2_fail(WPA2_FAIL_ANONCE_MISMATCH);
         return WPA2_ERR_PROTOCOL;
+    }
+    if (from_tptk)
+    {
+        /* The AP holds the PMK: the handshake's PTK becomes current; the next one gets a new SNonce */
+        memcpy(&s_ptk, &s_tptk, sizeof(s_ptk));
+        memcpy(s_ptk_anonce, s_anonce, WPA2_NONCE_LEN);
+        s_ptk_valid = true;
+        wpa2_wipe(&s_tptk, sizeof(s_tptk));
+        s_tptk_valid = false;
+        s_snonce_valid = false;
     }
 
     uint8_t plain[WPA2_KEY_DATA_MAX_LEN];
@@ -1010,7 +1065,13 @@ static wpa2_status_t wpa2_process_m3(const eapol_key_header_t *key, uint16_t key
 
     /* The RSN IE in M3 must match the one the AP advertised (downgrade check) */
     const uint8_t *ap_ie = wpa_drv_get_ap_rsn_ie(s_ap_bssid);
-    if (ap_ie != NULL)
+    if (ap_ie == NULL)
+    {
+        /* Not refused: that could break every join if the blob keeps no IE */
+        s_wpa2_telem.rsn_ie_unchecked++;
+        WPA2_LOG("[WPA] WARNING: no beacon RSN IE, downgrade check skipped\r\n");
+    }
+    else
     {
         size_t ap_len = (size_t)ap_ie[1] + WPA_IE_HDR_LEN;
         if (kde.rsn_ie == NULL || kde.rsn_ie_len != ap_len || memcmp(kde.rsn_ie, ap_ie, ap_len) != 0)
@@ -1020,11 +1081,11 @@ static wpa2_status_t wpa2_process_m3(const eapol_key_header_t *key, uint16_t key
         }
     }
 
-    /* A retransmitted M3 after the keys are in only gets a new M4 */
+    /* Keys already in the MAC are skipped at install time: a retransmitted M3 only gets a new M4 */
+    wpa2_store_gtk(&kde, key);
+    s_install_pending = true;
     if (s_wpa2_state != WPA2_STATE_AUTHENTICATED)
     {
-        wpa2_store_gtk(&kde, key);
-        s_install_pending = true;
         wpa2_set_state(WPA2_STATE_4WAY_M3_RECEIVED);
     }
 
@@ -1058,12 +1119,9 @@ static wpa2_status_t wpa2_process_group1(const eapol_key_header_t *key, uint16_t
         return WPA2_ERR_DECRYPT_FAIL;
     }
 
-    /* Install before replying (ESP-IDF process_1_of_2); skip a key already in use */
-    if (memcmp(kde.gtk, s_gtk, WPA2_GTK_LEN) != 0 || kde.gtk_keyidx != s_gtk_keyidx)
-    {
-        wpa2_store_gtk(&kde, key);
-        wpa2_install_gtk();
-    }
+    /* Install before replying (ESP-IDF process_1_of_2); a key already in use is skipped */
+    wpa2_store_gtk(&kde, key);
+    wpa2_install_gtk();
 
     wpa2_status_t st = wpa2_send_key_frame(WPA2_GROUP2_KEY_INFO_NOMINAL, key->replay_counter,
                                            NULL, NULL, 0U, s_ptk.kck);
@@ -1138,14 +1196,10 @@ wpa2_status_t wpa2_client_rx_eapol(const uint8_t *src_mac, const uint8_t *frame,
         return WPA2_ERR_INVALID_ARG;
     }
 
-    /* MIC frames: M3 verifies the temporary PTK from M1 */
-    if (pairwise && s_tptk_valid && wpa2_verify_mic(&s_tptk, frame, frame_len, key))
-    {
-        memcpy(&s_ptk, &s_tptk, sizeof(s_ptk));
-        s_ptk_valid = true;
-        s_tptk_valid = false;
-    }
-    else if (!s_ptk_valid || !wpa2_verify_mic(&s_ptk, frame, frame_len, key))
+    /* MIC frames: a new M3 verifies the temporary PTK from M1; group messages and
+     * retransmitted M3s verify with the current one */
+    bool from_tptk = pairwise && s_tptk_valid && wpa2_verify_mic(&s_tptk, frame, frame_len, key);
+    if (!from_tptk && (!s_ptk_valid || !wpa2_verify_mic(&s_ptk, frame, frame_len, key)))
     {
         s_wpa2_telem.mic_failures++;
         return WPA2_ERR_MIC_FAIL;
@@ -1155,7 +1209,7 @@ wpa2_status_t wpa2_client_rx_eapol(const uint8_t *src_mac, const uint8_t *frame,
 
     if (pairwise)
     {
-        return wpa2_process_m3(key, key_info, key_data, key_data_len);
+        return wpa2_process_m3(key, key_info, key_data, key_data_len, from_tptk);
     }
     if (s_wpa2_state != WPA2_STATE_AUTHENTICATED)
     {
@@ -1196,10 +1250,14 @@ void wpa2_client_eapol_txdone(uint8_t *eapol, size_t len, bool tx_failure)
     }
     s_install_pending = false;
 
-    wpa2_install_ptk();
+    bool new_tk = wpa2_install_ptk();
     wpa2_install_gtk();
-    wpa2_set_state(WPA2_STATE_AUTHENTICATED);
     s_wpa2_telem.last_fail = WPA2_FAIL_NONE;
+    if (s_wpa2_state == WPA2_STATE_AUTHENTICATED && !new_tk)
+    {
+        return;     /* M4 for a retransmitted M3 */
+    }
+    wpa2_set_state(WPA2_STATE_AUTHENTICATED);
     s_wpa2_telem.handshakes_completed++;
     s_wpa2_telem.last_handshake_duration_us = systimer_get_us() - s_handshake_start_us;
     WPA2_LOG("[WPA] 4-way handshake complete, keys installed (GTK idx ");
@@ -1275,6 +1333,11 @@ static void wpa2_reset_session(void)
     memset(&s_ptk, 0, sizeof(s_ptk));
     memset(&s_tptk, 0, sizeof(s_tptk));
     memset(s_gtk, 0, sizeof(s_gtk));
+    memset(s_ptk_anonce, 0, sizeof(s_ptk_anonce));
+    s_installed_tk_valid = false;
+    s_installed_gtk_mask = 0U;
+    wpa2_wipe(s_installed_tk, sizeof(s_installed_tk));
+    wpa2_wipe(s_installed_gtk, sizeof(s_installed_gtk));
 }
 
 /* wpa_funcs.wpa_sta_connected_cb. Despite the name, the blob calls it after
@@ -1346,6 +1409,7 @@ wpa2_status_t wpa2_client_configure(const char *ssid, const char *passphrase)
     s_wpa2_telem.m4_tx_count = 0U;
     s_wpa2_telem.mic_failures = 0U;
     s_wpa2_telem.replay_errors = 0U;
+    s_wpa2_telem.rsn_ie_unchecked = 0U;
 
     /* Derive the PMK now, outside the blob's callbacks (PBKDF2 takes seconds).
      * A 64-character passphrase would be a raw hex PSK; not supported. */
@@ -1490,6 +1554,8 @@ void wpa2_client_print_status(void)
     put_dec(s_wpa2_telem.mic_failures);
     console_puts(", Replay_Err=");
     put_dec(s_wpa2_telem.replay_errors);
+    console_puts(", RSN_IE_Unchecked=");
+    put_dec(s_wpa2_telem.rsn_ie_unchecked);
     console_puts("\r\n=======================================================\r\n");
 #endif
 }
@@ -1551,6 +1617,7 @@ wpa2_status_t wpa2_client_init(void)
     s_replay_set = false;
     s_m4_pending = false;
     s_install_pending = false;
+    wpa2_reset_session();
 
     uint8_t mac[WPA2_MAC_ADDR_LEN];
     wpa_drv_get_sta_mac(mac);

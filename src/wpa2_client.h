@@ -43,6 +43,7 @@ extern "C" {
 #define WPA2_KEY_ID_LEN                     8U
 #define WPA2_GTK_RSC_LEN                    6U      /* CCMP packet number */
 #define WPA2_GTK_LEN                        16U     /* CCMP group key */
+#define WPA2_GTK_KEY_SLOTS                  4U      /* GTK key IDs 0..3 */
 #define WPA2_MAC_ADDR_LEN                   6U
 #define WPA2_MAX_SSID_LEN                   32U
 #define WPA2_MAX_PASS_LEN                   64U
@@ -193,6 +194,7 @@ typedef struct {
     uint32_t     group_rekeys;
     uint32_t     mic_failures;
     uint32_t     replay_errors;
+    uint32_t     rsn_ie_unchecked;  /* M3 accepted without a beacon RSN IE to compare against */
     uint32_t     m1_rx_count;
     uint32_t     m2_tx_count;
     uint32_t     m3_rx_count;

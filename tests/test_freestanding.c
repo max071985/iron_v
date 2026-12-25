@@ -3198,6 +3198,7 @@ static void test_tcp_reliability(void)
         pattern[i] = (uint8_t)(i * 7U + 3U);
     }
 
+    arp_insert(NET_IP4_ADDR(192, 168, 1, 50), (const uint8_t *)"\x02\x00\x00\x00\x00\x32");   /* the peer */
     TEST_ASSERT(tcp_init() == TCP_OK, "tcp_init");
     s_tt_now = 100000U;
     tcp_host_set_time_ms(s_tt_now);
@@ -3669,6 +3670,7 @@ static void test_http_overload(void)
     TEST_ASSERT(expect_len > TCP_SNDBUF_PCB_MAX_BYTES / 2U, "page response fills half the per-connection backlog");
     TEST_ASSERT(http_server_start(HO_HTTP_PORT) == HTTP_OK, "HTTP server listening");
 
+    arp_insert(NET_IP4_ADDR(192, 168, 1, 50), (const uint8_t *)"\x02\x00\x00\x00\x00\x32");   /* the peer */
     memset(s_ho, 0, sizeof(s_ho));
     s_tt_now = 200000U;
     tcp_host_set_time_ms(s_tt_now);
@@ -4953,6 +4955,7 @@ static void test_mdns_traffic_rules(void)
     mdns_tick(t + 200U * MDNS_ANNOUNCE_INTERVAL_US);
     TEST_ASSERT(s_td_mdns_frames == 3U, "No second announcement for an address that changed");
     net_set_ip(0x0A000029U, 0xFFFFFF00U, 0x0A000001U);
+    arp_insert(0x0A000032U, (const uint8_t *)"\x02\x11\x22\x33\x44\x55");   /* the address change emptied the table */
 
     /* Multicast answers at most once per second (RFC 6762 6) */
     s_host_now_us += 10U * MDNS_US_PER_SEC;
@@ -5632,6 +5635,10 @@ static void test_hw_rng_consumers(void)
     host_rng_unpin();
 
     /* 1. TCP: every connection draws its own ISN */
+    net_config_t saved_net;
+    net_get_config(&saved_net);
+    net_set_ip(NET_IP4_ADDR(192, 168, 1, 77), 0xFFFFFF00U, NET_IP4_ADDR(192, 168, 1, 1));
+    arp_insert(NET_IP4_ADDR(192, 168, 1, 50), (const uint8_t *)"\x02\x00\x00\x00\x00\x32");   /* the peer */
     TEST_ASSERT(tcp_init() == TCP_OK, "tcp_init");
     s_tt_now = 100000U;
     tcp_host_set_time_ms(s_tt_now);
@@ -5703,6 +5710,7 @@ static void test_hw_rng_consumers(void)
     tcp_abort(p3);
     tcp_abort(p4);
     wifi_host_set_tx_hook(NULL);
+    net_set_ip(saved_net.ip, saved_net.netmask, saved_net.gateway);
     TEST_ASSERT(tcp_init() == TCP_OK, "stack reset");
 
     /* 4. DHCP: a random xid per exchange, never the previous one */

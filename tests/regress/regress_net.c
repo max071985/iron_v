@@ -67,6 +67,7 @@ static void rn_mdns_compression(void)
 /* ---------------------------------------------------------------- TCP ---- */
 #define RN_OUR_IP    NET_IP4_ADDR(192, 168, 1, 77)
 #define RN_PEER_IP   NET_IP4_ADDR(192, 168, 1, 50)
+#define RN_GW_IP     NET_IP4_ADDR(192, 168, 1, 1)
 #define RN_PORT      8080U
 #define RN_PEER_ISN  7000U
 #define RN_WND       4096U
@@ -169,6 +170,8 @@ static void rn_advance(uint32_t ms)
 static tcp_pcb_t *rn_listen(void)
 {
     (void)tcp_init();
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, RN_GW_IP);
+    (void)arp_insert(RN_PEER_IP, (const uint8_t *)"\x02\x00\x00\x00\x00\x32");
     tcp_host_set_time_ms(s_rn_now);
     s_rn_rx = 0U;
     s_rn_errs = 0U;
@@ -674,6 +677,176 @@ static void rn_arp_learning(void)
     (void)net_init();
 }
 
+/* One ARP frame to us from ip with MAC 02:..:tag */
+static void rn_arp_from(uint32_t ip, uint8_t tag, uint32_t us)
+{
+    arp_frame_t a;
+    memset(&a, 0, sizeof(a));
+    a.eth.ethertype = NET_HTONS(ETHERTYPE_ARP);
+    a.arp.hw_type = NET_HTONS(ARP_HW_TYPE_ETHERNET);
+    a.arp.proto_type = NET_HTONS(ARP_PROTO_IPV4);
+    a.arp.hw_size = ETH_ADDR_LEN;
+    a.arp.proto_size = IPV4_ADDR_LEN;
+    a.arp.opcode = NET_HTONS(ARP_OPCODE_REPLY);
+    a.arp.sender_mac[0] = 2U;
+    a.arp.sender_mac[5] = tag;
+    a.arp.sender_ip = NET_HTONL(ip);
+    a.arp.target_ip = NET_HTONL(us);
+    (void)net_input((const uint8_t *)&a, (uint16_t)sizeof(a), NET_IF_STA);
+}
+
+/* Last IPv4 frame sent: destination MAC tag, and how many went to the broadcast MAC */
+static uint8_t s_rn_dst;
+static uint32_t s_rn_ip_frames;
+static uint32_t s_rn_bcast;
+
+static bool rn_dst_hook(const uint8_t *frame, uint16_t len)
+{
+    if (NET_NTOHS(((const ethernet_header_t *)frame)->ethertype) == ETHERTYPE_IPV4)
+    {
+        s_rn_ip_frames++;
+        s_rn_dst = frame[5];
+        s_rn_bcast += (frame[0] == 0xFFU) ? 1U : 0U;
+    }
+    return rn_whohas_hook(frame, len) && rn_tx_hook(frame, len);
+}
+
+static void rn_arp_table(void)
+{
+    const uint32_t lan = NET_IP4_ADDR(10, 1, 0, 0);
+    const uint32_t gw = lan + 1U;
+    const uint32_t us = lan + 2U;
+    const uint32_t broker = lan + 7U;
+    (void)net_init();
+    (void)tcp_init();
+    (void)net_set_ip(us, 0xFFFFFF00U, gw);
+    wifi_host_set_tx_hook(rn_dst_hook);
+
+    rn_arp_from(gw, 1U, us);
+    rn_arp_from(broker, 7U, us);
+    tcp_pcb_t *m = tcp_new();
+    (void)tcp_connect(m, broker, 1883U);
+    for (uint8_t h = 0U; h < 20U; h++)
+    {
+        rn_ip_from(lan + 100U + h, (uint8_t)(100U + h), us, NET_IF_STA);
+    }
+    REGRESS_ASSERT(rn_mac_of(gw) == 1U && rn_mac_of(broker) == 7U,
+                   "20 other hosts displace neither the gateway nor the peer of an open connection");
+    REGRESS_ASSERT(rn_mac_of(lan + 119U) == 119U && rn_mac_of(lan + 100U) == 0U, "the oldest others go");
+
+    (void)rn_mac_of(lan + 114U);   /* the oldest of the six left, now used */
+    rn_arp_from(lan + 115U, 115U, us);   /* talks, but we send nothing to it */
+    rn_ip_from(lan + 120U, 120U, us, NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(lan + 114U) == 114U && rn_mac_of(lan + 115U) == 0U, "the least recently used one goes");
+
+    (void)tcp_abort(m);
+    for (uint8_t h = 0U; h < 20U; h++)
+    {
+        rn_ip_from(lan + 100U + h, (uint8_t)(100U + h), us, NET_IF_STA);
+    }
+    REGRESS_ASSERT(rn_mac_of(broker) == 0U && rn_mac_of(gw) == 1U, "without a connection the peer goes too");
+
+    /* Multicast chatter: nothing learned, but an answer reaches the querier */
+    (void)net_init();
+    static const uint8_t dgram[UDP_HDR_LEN] = { 0x14, 0xE9, 0x14, 0xE9, 0, UDP_HDR_LEN, 0, 0 };
+    rn_ip(MDNS_MULTICAST_IPV4, IPV4_PROTO_UDP, 0U, dgram, sizeof(dgram), NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(RN_PEER_IP) == 0U, "no entry from another network");
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, RN_GW_IP);
+    rn_ip(MDNS_MULTICAST_IPV4, IPV4_PROTO_UDP, 0U, dgram, sizeof(dgram), NET_IF_STA);
+    REGRESS_ASSERT(rn_mac_of(RN_PEER_IP) == 0U, "multicast adds no entry");
+
+    static uint8_t query[UDP_HDR_LEN + 64U];
+    mdns_init();
+    const char *host = mdns_get_hostname();
+    size_t hlen = strlen(host);
+    size_t n = UDP_HDR_LEN + 12U;
+    memset(query, 0, sizeof(query));
+    query[0] = 0x9CU; query[1] = 0x40U; query[2] = 0x14U; query[3] = 0xE9U;   /* 40000 -> 5353: one-shot */
+    query[UDP_HDR_LEN + 5U] = 1U;
+    query[n++] = (uint8_t)hlen;
+    memcpy(&query[n], host, hlen);
+    n += hlen;
+    memcpy(&query[n], "\x05local\0\0\x01\0\x01", 11U);
+    n += 11U;
+    query[5] = (uint8_t)n;
+    s_rn_ip_frames = 0U;
+    s_rn_dst = 0xEEU;
+    s_rn_bcast = 0U;
+    rn_ip(MDNS_MULTICAST_IPV4, IPV4_PROTO_UDP, 0U, query, (uint16_t)n, NET_IF_STA);
+    REGRESS_ASSERT(s_rn_ip_frames == 1U && s_rn_dst == 0U && s_rn_bcast == 0U,
+                   "multicast one-shot query answered to the sender's MAC");
+    mdns_init();
+
+    /* The setup network and the home network may use the same addresses */
+    (void)net_set_ip(RN_GW_IP, 0xFFFFFF00U, RN_GW_IP);
+    (void)arp_insert(RN_PEER_IP, (const uint8_t *)"\x02\x00\x00\x00\x00\x09");
+    (void)net_set_ip(RN_GW_IP, 0xFFFFFF00U, RN_GW_IP);
+    REGRESS_ASSERT(rn_mac_of(RN_PEER_IP) == 9U, "same configuration again (DHCP renewal): entries stay");
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, RN_GW_IP);
+    REGRESS_ASSERT(rn_mac_of(RN_PEER_IP) == 0U, "new address: table empty");
+
+    wifi_host_set_tx_hook(NULL);
+    (void)tcp_init();
+    (void)net_init();
+}
+
+/* TCP never sends to the broadcast MAC: it asks for the hop, repeats that, and sends when the answer comes */
+static void rn_arp_unresolved(void)
+{
+    (void)rn_listen();
+    (void)net_init();
+    wifi_host_set_tx_hook(rn_dst_hook);
+    s_rn_ip_frames = 0U;
+    s_rn_bcast = 0U;
+    s_rn_whohas = 0U;
+
+    tcp_pcb_t *o = tcp_new();
+    REGRESS_ASSERT(tcp_connect(o, RN_PEER_IP, 1883U) == TCP_OK, "connect with an unknown hop is no error");
+    REGRESS_ASSERT(s_rn_ip_frames == 0U && s_rn_whohas == 1U, "who-has instead of a SYN");
+    for (uint32_t i = 0U; i < 15U; i++)
+    {
+        rn_advance(100U);
+    }
+    REGRESS_ASSERT(s_rn_ip_frames == 0U && s_rn_whohas == 2U && o->in_use, "asked again after a second");
+    rn_arp_from(RN_PEER_IP, 50U, RN_OUR_IP);
+    rn_advance(1U);
+    REGRESS_ASSERT(s_rn_ip_frames == 1U && s_rn_dst == 50U && s_rn.flags == TCP_FLAG_SYN && o->rto_ms == TCP_RTO_INITIAL_MS,
+                   "the SYN leaves as soon as the hop has answered, without backoff");
+
+    /* An open connection whose neighbour entry is lost */
+    rn_seg(1883U, o->local_port, RN_PEER_ISN, o->snd_max, TCP_FLAG_SYN | TCP_FLAG_ACK, RN_WND, NULL, 0U, NULL);
+    (void)net_init();
+    s_rn_ip_frames = 0U;
+    s_rn_whohas = 0U;
+    REGRESS_ASSERT(tcp_write(o, "PUBLISH", 7U) == TCP_OK && s_rn_ip_frames == 0U && s_rn_whohas == 1U,
+                   "data waits for ARP");
+    rn_arp_from(RN_PEER_IP, 51U, RN_OUR_IP);
+    rn_advance(1U);
+    REGRESS_ASSERT(s_rn_ip_frames == 1U && s_rn_dst == 51U && s_rn.len == 7U && o->retries == 0U, "then goes out");
+
+    /* A received segment is acknowledged late rather than never */
+    (void)net_init();
+    s_rn_ip_frames = 0U;
+    rn_seg(1883U, o->local_port, RN_PEER_ISN + 1U, o->snd_max, TCP_FLAG_ACK, RN_WND, NULL, 0U, "PINGRESP");
+    rn_arp_from(RN_PEER_IP, 52U, RN_OUR_IP);
+    rn_advance(1U);
+    REGRESS_ASSERT(s_rn_ip_frames == 1U && s_rn.ack == RN_PEER_ISN + 9U, "ACK sent after the ARP answer");
+
+    /* A hop that never answers ends like any dead peer */
+    (void)net_init();
+    s_rn_ip_frames = 0U;
+    (void)tcp_write(o, "PUBLISH", 7U);
+    for (uint32_t i = 0U; i < 400U && o->in_use; i++)
+    {
+        rn_advance(1000U);
+    }
+    REGRESS_ASSERT(!o->in_use && s_rn_ip_frames == 0U && s_rn_bcast == 0U, "no answer: times out, nothing broadcast");
+
+    (void)tcp_init();
+    (void)net_init();
+    wifi_host_set_tx_hook(NULL);
+}
+
 /* --------------------------------------------------------------- DHCP ---- */
 /* Server reply with the client's current xid through net_input() */
 static void rn_dhcp_reply(uint8_t type, uint32_t yiaddr, uint32_t mask, uint32_t lease, net_if_t rx_if)
@@ -797,6 +970,8 @@ void regress_net(void)
     printf("  [TEST] regressions: net...\n");
     rn_mdns_compression();
 
+    net_config_t saved;
+    (void)net_get_config(&saved);
     wifi_host_set_tx_hook(rn_tx_hook);
     rn_syn_flood();
     rn_rst();
@@ -807,11 +982,11 @@ void regress_net(void)
     wifi_host_set_tx_hook(NULL);
     (void)tcp_init();
 
-    net_config_t saved;
-    (void)net_get_config(&saved);
     rn_destination();
     rn_speedtest_sources();
     rn_arp_learning();
+    rn_arp_table();
+    rn_arp_unresolved();
     rn_dhcp_client();
     rn_dhcp_server();
     (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);

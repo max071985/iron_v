@@ -92,7 +92,7 @@
 
 /* Static Sizing & Capacity Limits (Zero Heap Allocation) */
 #define ARP_TABLE_CAPACITY               8U
-#define NET_ARP_REASK_MS                 1000U   /* at most one gateway who-has from IPv4 traffic per period */
+#define NET_ARP_REASK_MS                 1000U   /* who-has repeat: gateway (IPv4 traffic), each waiting TCP connection */
 #define ARP_BROADCAST_OCTET              0xFFU   /* who-has goes to ff:ff:ff:ff:ff:ff */
 #define NET_MAX_FRAME_SIZE               1536U
 #define NET_IP_STR_BUF_LEN               16U
@@ -228,7 +228,7 @@ typedef struct {
     uint32_t ip;
     uint8_t mac[ETH_ADDR_LEN];
     bool valid;
-    uint32_t updated_ticks;
+    uint32_t used_ms;      /* added or last looked up for sending */
 } arp_entry_t;
 
 typedef struct {
@@ -273,6 +273,7 @@ typedef enum {
 net_status_t net_init(void);
 
 /* Interface Configuration & Telemetry */
+/* A change of address, mask or gateway also empties the ARP table */
 net_status_t net_set_ip(uint32_t ip, uint32_t netmask, uint32_t gateway);
 net_status_t net_set_mac(const uint8_t *mac);
 net_status_t net_reset_defaults(void);
@@ -295,6 +296,8 @@ uint16_t net_udp_checksum(uint32_t src_ip, uint32_t dest_ip,
 
 /* ARP Resolution & Cache Controls */
 net_status_t arp_lookup(uint32_t ip, uint8_t *out_mac);
+/* When the table is full the least recently used entry goes, but never the gateway's or one an open TCP
+ * connection sends through; NET_ERR_QUEUE_FULL if only such entries are left */
 net_status_t arp_insert(uint32_t ip, const uint8_t *mac);
 net_status_t arp_process_packet(const uint8_t *in_frame, uint16_t in_len,
                                 uint8_t *out_reply, uint16_t max_out_len,

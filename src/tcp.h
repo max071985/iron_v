@@ -39,7 +39,6 @@
 #define TCP_EPHEMERAL_PORT_MIN           49152U        /* RFC 6335 dynamic range */
 #define TCP_EPHEMERAL_PORT_MAX           65535U
 #define TCP_EPHEMERAL_PORT_COUNT         (TCP_EPHEMERAL_PORT_MAX - TCP_EPHEMERAL_PORT_MIN + 1U)
-#define TCP_ETH_BROADCAST_OCTET          0xFFU         /* no ARP entry for peer or gateway */
 #define TCP_DEBUG_NO_PCB_STATE           99U           /* debug log: segment matched no PCB */
 
 /* Send buffer (REV-13): unacknowledged data is kept for retransmission in chunks of a shared pool, so a
@@ -175,6 +174,8 @@ typedef struct tcp_pcb {
     uint32_t rtt_seq;             /* sample taken when this sequence number is acknowledged */
     uint32_t rtt_start_ms;
     uint8_t retries;              /* retransmissions of the oldest unacknowledged segment */
+    bool arp_wait;                /* a segment could not leave: the next hop's MAC is unknown */
+    uint32_t arp_asked_ms;        /* last who-has for it */
     bool persisting;              /* the peer is advertising a zero window */
     uint32_t persist_start_ms;    /* since when */
 
@@ -235,6 +236,8 @@ tcp_status_t tcp_write(tcp_pcb_t *pcb, const void *data, uint16_t len);
 uint32_t tcp_sndbuf_space(const tcp_pcb_t *pcb);
 tcp_status_t tcp_close(tcp_pcb_t *pcb);
 tcp_status_t tcp_abort(tcp_pcb_t *pcb);
+/* True while an open connection sends through this neighbour (its ARP entry must stay) */
+bool tcp_uses_neighbour(uint32_t ip);
 
 /* Segment Input Processing & Timer Tick */
 tcp_status_t tcp_input(const uint8_t *ip_packet, uint16_t ip_len);

@@ -98,6 +98,19 @@ function Install-Pip([string]$Package) {
     if ($LASTEXITCODE -ne 0) { throw "pip install $Package failed (exit $LASTEXITCODE)" }
 }
 
+# Extracts next to the destination and renames at the end, so an interrupted extraction never
+# looks installed. The staging name is short: the toolchain's paths are long.
+function Expand-Toolchain([string]$Zip, [string]$Parent, [string]$Name) {
+    $staging = Join-Path $Parent ('x' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+    try {
+        Expand-Archive -Path $Zip -DestinationPath $staging
+        $target = Join-Path $Parent $Name
+        if (Test-Path $target) { Remove-Item -Recurse -Force $target }   # left over, incomplete
+        Move-Item -Path (Join-Path $staging $Name) -Destination $target
+    }
+    finally { Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue }
+}
+
 function Install-RiscvGcc {
     $work = Join-Path ([IO.Path]::GetTempPath()) ('iron-v-setup-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $work | Out-Null
@@ -111,7 +124,7 @@ function Install-RiscvGcc {
         if ($hash -ne $XpackSha256) { throw "SHA-256 mismatch for ${XpackZip}: got $hash, expected $XpackSha256" }
         New-Item -ItemType Directory -Force -Path $XpackParent | Out-Null
         Write-Host "Extracting to $XpackParent ..."
-        Expand-Archive -Path $zip -DestinationPath $XpackParent -Force
+        Expand-Toolchain $zip $XpackParent "xpack-riscv-none-elf-gcc-$XpackVersion"
     }
     finally { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
 }

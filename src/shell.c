@@ -484,7 +484,9 @@ void shell_print_info(void)
     {
         console_puts("Active (");
         put_dec(wdt.feed_interval_ms);
-        console_puts(" ms timeout, 1s epoch window)\r\n");
+        console_puts(" ms timeout, 1s epoch window; RTC WDT backup ");
+        put_dec(WDT_RTC_TIMEOUT_MS / 1000U);
+        console_puts(" s)\r\n");
         console_puts(" Uptime:  ");
         put_dec(wdt.epoch_count);
         console_puts(" s (total feeds: ");

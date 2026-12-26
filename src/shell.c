@@ -310,7 +310,7 @@ void shell_print_help(void)
     console_puts("  arena               - Show static memory arena allocation telemetry\r\n");
     console_puts("  mem [reset]         - RAM budget: layout and buffer peaks (reset: restart the peaks)\r\n");
     console_puts("  lp [status|start|stop] - Show or control LP core coprocessor\r\n");
-    console_puts("  power [status|mode|sample|store] - Show or control power management & shared mailbox\r\n");
+    console_puts("  power [status|mode|sample|store] - Power mode record (no sleep yet), LP mailbox, retained store\r\n");
     console_puts("  gpio [status|set|get|dir|pull] - Show or control GPIO pins & IO_MUX\r\n");
     console_puts("  dma [status]        - Show GDMA multi-channel engine status\r\n");
     console_puts("  modem [status|all|wifi|ble|15.4|coex] - Show or control wireless modem clocks and power\r\n");
@@ -605,6 +605,7 @@ void shell_print_info(void)
     if (pwtel.current_mode == PM_STATE_ACTIVE) console_puts("ACTIVE");
     else if (pwtel.current_mode == PM_STATE_LIGHT_SLEEP) console_puts("LIGHT_SLEEP");
     else console_puts("DEEP_SLEEP");
+    console_puts(" (record only)");
     console_puts(", Mailbox: ");
     put_hex(pwtel.mailbox_magic);
     console_puts(", WakeCount: ");
@@ -1637,17 +1638,17 @@ void shell_execute(char *input_buffer)
             if (strcmp(mode_str, "active") == 0)
             {
                 power_set_mode(PM_STATE_ACTIVE);
-                console_puts("Power mode transitioned to ACTIVE.\r\n");
+                console_puts("Power mode record: ACTIVE.\r\n");
             }
             else if (strcmp(mode_str, "light") == 0)
             {
                 power_set_mode(PM_STATE_LIGHT_SLEEP);
-                console_puts("Power mode transitioned to LIGHT_SLEEP.\r\n");
+                console_puts("Power mode record: LIGHT_SLEEP. Sleep is not implemented: the CPU keeps running.\r\n");
             }
             else if (strcmp(mode_str, "deep") == 0)
             {
                 power_set_mode(PM_STATE_DEEP_SLEEP);
-                console_puts("Power mode transitioned to DEEP_SLEEP.\r\n");
+                console_puts("Power mode record: DEEP_SLEEP. Sleep is not implemented: the CPU keeps running.\r\n");
             }
             else
             {
@@ -1709,7 +1710,7 @@ void shell_execute(char *input_buffer)
             power_telemetry_t pt;
             power_get_telemetry(&pt);
             console_puts("Power Management & Shared Mailbox Status:\r\n");
-            console_puts("  Mode:             ");
+            console_puts("  Mode record:      ");
             if (pt.current_mode == PM_STATE_ACTIVE) console_puts("ACTIVE\r\n");
             else if (pt.current_mode == PM_STATE_LIGHT_SLEEP) console_puts("LIGHT_SLEEP\r\n");
             else console_puts("DEEP_SLEEP\r\n");

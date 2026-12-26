@@ -28,17 +28,10 @@
 #define LP_AON_STORE0_OFFSET             0x00U
 #define POWER_AON_STORE_COUNT            10U          /* STORE0 through STORE9 */
 
-/* PMU Base & Power Configuration Register */
-#define PMU_BASE_ADDR                    0x600B0000U
-#define PMU_SLP_HP_PERI_CONF_OFFSET      0x018U
-#define PMU_HP_PERI_PD_EN_BIT            (1U << 31)
-
 /* ========================================================================= */
 /* Parameterized Register Accessor Macros (AGENTS.md Compliance)             */
 /* ========================================================================= */
 #define LP_AON_STORE_REG(idx)            ((volatile uint32_t *)((uintptr_t)(LP_AON_BASE_ADDR + LP_AON_STORE0_OFFSET + ((idx) * 4U))))
-#define LP_AON_STORE0_REG                LP_AON_STORE_REG(0U)
-#define PMU_SLP_HP_PERI_CONF_REG         ((volatile uint32_t *)((uintptr_t)(PMU_BASE_ADDR + PMU_SLP_HP_PERI_CONF_OFFSET)))
 
 /* ========================================================================= */
 /* Command & Wakeup Opcodes                                                  */
@@ -148,13 +141,14 @@ int power_sample_telemetry(uint32_t *out_telemetry, uint32_t timeout_cycles);
 
 /*
  * power_set_mode
- * Transitions the system power state (PM_STATE_ACTIVE, PM_STATE_LIGHT_SLEEP, PM_STATE_DEEP_SLEEP).
+ * Records the mode (and tells a running LP core about light sleep). Sleep is not implemented: the
+ * CPU keeps running in every mode.
  */
 int power_set_mode(power_mode_t mode);
 
 /*
  * power_get_mode
- * Returns current system power mode.
+ * Returns the recorded power mode.
  */
 power_mode_t power_get_mode(void);
 

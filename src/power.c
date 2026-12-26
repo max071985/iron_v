@@ -208,10 +208,9 @@ int power_set_mode(power_mode_t mode)
             return POWER_OK;
 
         case PM_STATE_DEEP_SLEEP:
-#if defined(__riscv)
-            *PMU_SLP_HP_PERI_CONF_REG |= PMU_HP_PERI_PD_EN_BIT;
-            power_fence();
-#endif
+            /* No register write: PMU + 0x18 bit 31, once set here as a "peripheral power-down", is
+             * HP_ACTIVE_BIAS.BIAS_SLEEP (regs/pmu.h). It puts the analog bias of the running chip in
+             * its sleep mode and stays set over software resets. */
             s_power_mode = PM_STATE_DEEP_SLEEP;
             return POWER_OK;
 

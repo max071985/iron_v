@@ -337,14 +337,18 @@ typedef struct {
     int                    magic;
 } wifi_init_config_t;
 
-/* ABI layout checks against ESP-IDF 66ab063a9a7f (pins the blobs in libs/esp32c6/VERSION).
- * Expected values are the RV32 ILP32 layout of the upstream definitions. */
+/* ABI layout checks against ESP-IDF a015a6c695f0 (pins the blobs in libs/esp32c6/VERSION; the
+ * file references to 66ab063a9a7f in this header are unchanged there).
+ * Expected values are the RV32 ILP32 layout of the upstream definitions, compiled from its headers. */
 #if defined(__riscv)
 #include <stddef.h>
 _Static_assert(sizeof(wifi_os_time_t) == 16U && offsetof(wifi_os_time_t, usec) == 8U, "struct os_time layout");
 _Static_assert(sizeof(wpa_crypto_funcs_t) == 52U, "wpa_crypto_funcs_t: 2 words + 11 callbacks");
 _Static_assert(sizeof(wifi_osi_funcs_t) == 508U, "wifi_osi_funcs_t: _version + 125 callbacks + _magic");
 _Static_assert(offsetof(wifi_osi_funcs_t, _magic) == 504U, "wifi_osi_funcs_t: _magic is the last word");
+_Static_assert(offsetof(wifi_osi_funcs_t, _malloc) == 172U && offsetof(wifi_osi_funcs_t, _event_post) == 180U &&
+               offsetof(wifi_osi_funcs_t, _nvs_open) == 292U && offsetof(wifi_osi_funcs_t, _log_writev) == 336U &&
+               offsetof(wifi_osi_funcs_t, _coex_init) == 384U, "wifi_osi_funcs_t order");
 _Static_assert(offsetof(wifi_init_config_t, wpa_crypto_funcs) == 4U, "wifi_init_config_t layout");
 _Static_assert(offsetof(wifi_init_config_t, static_rx_buf_num) == 56U, "wifi_init_config_t layout");
 _Static_assert(offsetof(wifi_init_config_t, feature_caps) == 128U, "wifi_init_config_t layout");
@@ -540,6 +544,7 @@ typedef struct {
     uint8_t                    home_chan_dwell_time;
     wifi_scan_channel_bitmap_t channel_bitmap;
     bool                       coex_background_scan;
+    uint8_t                    max_scan_ap_num;   /* 0: no limit. The driver reads it, so zero the struct */
 } wifi_scan_config_t;
 
 typedef struct {
@@ -863,6 +868,42 @@ typedef struct {
     bool     is_mesh_child;
     uint16_t reason;
 } wifi_event_ap_stadisconnected_t;
+
+#if defined(__riscv)
+/* Structures the libraries read or fill (ESP-IDF a015a6c695f0, as above) */
+_Static_assert(sizeof(wifi_country_t) == 12U && offsetof(wifi_country_t, policy) == 8U, "wifi_country_t layout");
+_Static_assert(offsetof(wifi_scan_config_t, scan_type) == 12U && offsetof(wifi_scan_config_t, scan_time) == 16U &&
+               offsetof(wifi_scan_config_t, home_chan_dwell_time) == 28U &&
+               offsetof(wifi_scan_config_t, channel_bitmap) == 32U &&
+               offsetof(wifi_scan_config_t, coex_background_scan) == 40U &&
+               offsetof(wifi_scan_config_t, max_scan_ap_num) == 41U, "wifi_scan_config_t layout");
+_Static_assert(sizeof(wifi_scan_config_t) == 44U, "wifi_scan_config_t size");
+_Static_assert(offsetof(wifi_ap_record_t, primary) == 39U && offsetof(wifi_ap_record_t, rssi) == 44U &&
+               offsetof(wifi_ap_record_t, authmode) == 48U && offsetof(wifi_ap_record_t, country) == 68U &&
+               offsetof(wifi_ap_record_t, he_ap) == 80U && offsetof(wifi_ap_record_t, bandwidth) == 84U,
+               "wifi_ap_record_t layout");
+_Static_assert(sizeof(wifi_ap_record_t) == 92U, "wifi_ap_record_t size");
+_Static_assert(offsetof(wifi_ap_config_t, channel) == 97U && offsetof(wifi_ap_config_t, authmode) == 100U &&
+               offsetof(wifi_ap_config_t, max_connection) == 105U && offsetof(wifi_ap_config_t, beacon_interval) == 106U &&
+               offsetof(wifi_ap_config_t, pairwise_cipher) == 112U &&
+               offsetof(wifi_ap_config_t, bss_max_idle_cfg) == 126U &&
+               offsetof(wifi_ap_config_t, gtk_rekey_interval) == 130U, "wifi_ap_config_t layout");
+_Static_assert(offsetof(wifi_sta_config_t, channel) == 107U && offsetof(wifi_sta_config_t, threshold) == 116U &&
+               offsetof(wifi_sta_config_t, pmf_cfg) == 128U && offsetof(wifi_sta_config_t, sae_pwe_h2e) == 136U &&
+               offsetof(wifi_sta_config_t, failure_retry_cnt) == 144U &&
+               offsetof(wifi_sta_config_t, sae_h2e_identifier) == 151U, "wifi_sta_config_t layout");
+_Static_assert(sizeof(wifi_ap_config_t) == 132U && sizeof(wifi_sta_config_t) == 184U && sizeof(wifi_config_t) == 184U,
+               "wifi_config_t sizes");
+_Static_assert(sizeof(esp_wifi_rxctrl_t) == 92U && offsetof(wifi_promiscuous_pkt_t, payload) == 92U,
+               "wifi_promiscuous_pkt_t layout");
+_Static_assert(sizeof(wifi_event_sta_connected_t) == 48U && offsetof(wifi_event_sta_connected_t, channel) == 39U &&
+               offsetof(wifi_event_sta_connected_t, authmode) == 40U && offsetof(wifi_event_sta_connected_t, aid) == 44U,
+               "wifi_event_sta_connected_t layout");
+_Static_assert(sizeof(wifi_event_sta_disconnected_t) == 41U && offsetof(wifi_event_sta_disconnected_t, reason) == 39U &&
+               offsetof(wifi_event_sta_disconnected_t, rssi) == 40U, "wifi_event_sta_disconnected_t layout");
+_Static_assert(sizeof(wifi_event_ap_staconnected_t) == 8U && sizeof(wifi_event_ap_stadisconnected_t) == 10U &&
+               offsetof(wifi_event_ap_stadisconnected_t, reason) == 8U, "AP station event layout");
+#endif
 
 /* ========================================================================= */
 /* Espressif Closed-Source Wi-Fi Library Function Prototypes                */

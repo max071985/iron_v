@@ -779,6 +779,7 @@ static bool s_dhcp_client_initialized = false;
 
 /* Lease held across link loss (RAM only, O-20); times are systimer microseconds */
 static bool     s_lease_valid = false;
+static bool     s_hold_lease = false;         /* dhcp_client_hold_lease() */
 static uint64_t s_lease_t1_us = 0ULL;
 static uint64_t s_lease_t2_us = 0ULL;
 static uint64_t s_lease_end_us = 0ULL;
@@ -1016,6 +1017,7 @@ static void dhcp_client_drop_lease(void)
                    s_dhcp_client_telem.state == DHCP_CLIENT_STATE_REBINDING ||
                    s_dhcp_client_telem.state == DHCP_CLIENT_STATE_REBOOTING);
     s_lease_valid = false;
+    s_hold_lease = false;
     s_dhcp_client_telem.assigned_ip = 0U;
     if (in_use)
     {
@@ -1028,6 +1030,7 @@ dhcp_status_t dhcp_client_init(void)
     memset(&s_dhcp_client_telem, 0, sizeof(s_dhcp_client_telem));
     s_dhcp_client_telem.state = DHCP_CLIENT_STATE_IDLE;
     s_lease_valid = false;
+    s_hold_lease = false;
     s_lease_t1_us = 0ULL;
     s_lease_t2_us = 0ULL;
     s_lease_end_us = 0ULL;
@@ -1059,6 +1062,11 @@ dhcp_status_t dhcp_client_start(void)
         dhcp_client_log_ip("[DHCP] INIT-REBOOT: asking for ", s_dhcp_client_telem.assigned_ip);
         console_puts(" again\r\n");
 #endif
+        if (s_hold_lease)
+        {
+            (void)net_set_ip(s_dhcp_client_telem.assigned_ip, s_dhcp_client_telem.netmask,
+                             s_dhcp_client_telem.gateway);
+        }
         return dhcp_client_start_request(now, DHCP_CLIENT_STATE_REBOOTING);
     }
 
@@ -1105,7 +1113,15 @@ void dhcp_client_tick(void)
         case DHCP_CLIENT_STATE_REBOOTING:
             if (now >= s_next_tx_us)
             {
-                if (s_tries >= DHCP_CLIENT_REQUEST_MAX_TRIES)
+                if (s_tries >= DHCP_CLIENT_REQUEST_MAX_TRIES && s_hold_lease &&
+                    s_dhcp_client_telem.state == DHCP_CLIENT_STATE_REBOOTING)
+                {
+                    /* Go on where the rejoin interrupted the lease: T1, T2 and its end still hold */
+                    s_hold_lease = false;
+                    s_dhcp_client_telem.state = DHCP_CLIENT_STATE_BOUND;
+                    s_tries = 0U;
+                }
+                else if (s_tries >= DHCP_CLIENT_REQUEST_MAX_TRIES)
                 {
                     /* No ACK/NAK after the retransmissions: start over (an unanswered INIT-REBOOT
                      * does not keep the old address) */
@@ -1163,9 +1179,15 @@ dhcp_status_t dhcp_client_stop(void)
     return DHCP_OK;
 }
 
+void dhcp_client_hold_lease(void)
+{
+    s_hold_lease = s_lease_valid;
+}
+
 void dhcp_client_forget(void)
 {
     s_lease_valid = false;
+    s_hold_lease = false;
     if (s_dhcp_client_telem.state == DHCP_CLIENT_STATE_IDLE)
     {
         s_dhcp_client_telem.assigned_ip = 0U;
@@ -1343,6 +1365,7 @@ static void dhcp_client_bind(const dhcp_packet_t *pkt, const uint8_t *eth_frame,
     }
 
     s_lease_valid = true;
+    s_hold_lease = false;
     s_dhcp_client_telem.state = DHCP_CLIENT_STATE_BOUND;
     s_discover_backoff_us = DHCP_CLIENT_BACKOFF_INITIAL_US;
     s_tries = 0U;

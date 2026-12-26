@@ -1296,6 +1296,52 @@ static void rn_dhcp_client(void)
     (void)dhcp_client_init();
 }
 
+static void rn_seconds(uint32_t secs)
+{
+    for (uint32_t i = 0U; i < secs; i++)
+    {
+        host_clock_advance_us(DHCP_US_PER_SEC);
+        dhcp_client_tick();
+    }
+}
+
+/* A rejoin on suspicion keeps the address in use, until the server refuses it or the lease ends */
+static void rn_dhcp_hold(void)
+{
+    const uint32_t ip = NET_IP4_ADDR(10, 1, 2, 3);
+    net_config_t nc;
+    for (uint32_t refused = 0U; refused < 2U; refused++)
+    {
+        (void)net_set_ip(0U, 0U, 0U);
+        (void)dhcp_client_init();
+        (void)dhcp_client_start();
+        rn_dhcp_reply(DHCP_MSG_OFFER, ip, 0xFFFFFF00U, 3600U, NET_IF_STA);
+        rn_dhcp_reply(DHCP_MSG_ACK, ip, 0xFFFFFF00U, 3600U, NET_IF_STA);
+        dhcp_client_hold_lease();
+        (void)dhcp_client_stop();
+        (void)net_set_ip(0U, 0U, 0U);       /* wpa2_client_join() */
+        (void)dhcp_client_start();
+        (void)net_get_config(&nc);
+        REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_REBOOTING && nc.ip == ip, "in use at once");
+        if (refused != 0U)
+        {
+            rn_dhcp_reply(DHCP_MSG_NAK, 0U, 0U, 0U, NET_IF_STA);
+            (void)net_get_config(&nc);
+            REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_DISCOVERING && nc.ip == 0U, "refused: given up");
+            continue;
+        }
+        rn_seconds(60U);
+        (void)net_get_config(&nc);
+        REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_BOUND && nc.ip == ip, "no answer: kept");
+        rn_seconds(1800U);
+        REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_RENEWING, "T1 as before");
+        rn_seconds(1800U);
+        (void)net_get_config(&nc);
+        REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_DISCOVERING && nc.ip == 0U, "and its end");
+    }
+    (void)dhcp_client_init();
+}
+
 static uint8_t s_rn_dhcp_type;   /* the server's last answer, 0: none */
 static uint32_t s_rn_dhcp_ip;     /* and the address in it */
 
@@ -1500,6 +1546,7 @@ void regress_net(void)
     rn_arp_table();
     rn_arp_unresolved();
     rn_dhcp_client();
+    rn_dhcp_hold();
     rn_dhcp_server();
     (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);
 }

@@ -783,6 +783,41 @@ static void regress_web_reentry(void)
     (void)http_server_init();
 }
 
+static uint32_t s_rw_handled;
+
+static void rw_counting_handler(const char *query, char *body, size_t max_len)
+{
+    (void)query;
+    (void)max_len;
+    s_rw_handled++;
+    strcpy(body, "{}");
+}
+
+/* The server closes after its first answer: a second request on the connection is not carried out */
+static void regress_web_pipelined(void)
+{
+    static rw_peer_t c, next;
+    const char req[] = "POST /api/rw-count HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    rw_net_up();
+    (void)http_route_register("/api/rw-count", HTTP_METHOD_POST, rw_counting_handler);
+    rw_connect(&c, RW_PEER_IP, 43101U);
+    s_rw_handled = 0U;
+    rw_send(&c, 0x18U, req);
+    REGRESS_ASSERT(s_rw_handled == 1U && c.rx > 0U, "first request answered");
+    uint32_t rx = c.rx;
+    rw_send(&c, 0x18U, req);                 /* our FIN not acknowledged yet */
+    c.ack++;
+    rw_send(&c, 0x18U, req);                 /* and after it was */
+    REGRESS_ASSERT(s_rw_handled == 1U && c.rx == rx && !c.rst, "later requests neither carried out nor answered");
+    rw_send(&c, 0x11U, NULL);
+
+    rw_connect(&next, RW_PEER_IP, 43102U);
+    rw_send(&next, 0x18U, req);
+    REGRESS_ASSERT(s_rw_handled == 2U && next.rx > 0U, "a new connection is served");
+    rw_net_down();
+    (void)http_server_init();
+}
+
 /* A main loop blocked for seconds (a scan) must not turn a tap into a long press */
 static void regress_web_button(void)
 {
@@ -927,6 +962,7 @@ void regress_web(void)
     regress_web_m4();
     regress_web_key_install();
     regress_web_reentry();
+    regress_web_pipelined();
     regress_web_button();
     regress_web_shell();
     regress_web_ssid_hex();

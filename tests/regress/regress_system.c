@@ -12,6 +12,7 @@
 #include "power.h"
 #include "wdt.h"
 #include "ota.h"
+#include "modem.h"
 
 #define SYS_MCAUSE_ILLEGAL      2U
 #define SYS_PC                  0x42001234U
@@ -147,6 +148,15 @@ static void test_ota_commands_refuse(void)
                    "the shell commands leave the records alone");
 }
 
+/* The radio kept the last run's receive descriptors over a restart, which damaged the Wi-Fi heap */
+static void test_radio_reset_once(void)
+{
+    (void)modem_init();
+    REGRESS_ASSERT(modem_mock_radio_resets() == 1U, "the first init resets the radio");
+    (void)modem_init();
+    REGRESS_ASSERT(modem_mock_radio_resets() == 1U, "a later init leaves a running radio alone");
+}
+
 void regress_system(void)
 {
     printf("  [TEST] regressions: system...\n");
@@ -154,4 +164,5 @@ void regress_system(void)
     test_crash_loop_delay();
     test_rtc_watchdog_timeout();
     test_ota_commands_refuse();
+    test_radio_reset_once();
 }

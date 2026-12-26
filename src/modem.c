@@ -71,6 +71,7 @@ static uint32_t s_mock_modem_syscon_clk_conf = MODEM_CLK_DATA_DUMP_MUX_BIT;
 static uint32_t s_mock_modem_syscon_clk_conf_fo = 0U;
 static uint32_t s_mock_modem_syscon_clk_conf1 = 0U;
 static uint32_t s_mock_modem_syscon_rst_conf  = 0U;
+static uint32_t s_mock_radio_resets         = 0U;
 static uint32_t s_mock_modem_lpcon_coex_lp  = 0U;
 static uint32_t s_mock_modem_lpcon_clk_conf = 0U;
 static uint32_t s_mock_modem_syscon_date    = MODEM_SYSCON_DATE_EXPECTED;
@@ -207,7 +208,11 @@ static inline void reg_write(volatile uint32_t *addr, uint32_t val)
     else if (a == (uintptr_t)MODEM_SYSCON_CLK_CONF_REG) s_mock_modem_syscon_clk_conf = val;
     else if (a == (uintptr_t)MODEM_SYSCON_CLK_CONF_FORCE_ON_REG) s_mock_modem_syscon_clk_conf_fo = val;
     else if (a == (uintptr_t)MODEM_SYSCON_CLK_CONF1_REG) s_mock_modem_syscon_clk_conf1 = val;
-    else if (a == (uintptr_t)MODEM_SYSCON_MODEM_RST_CONF_REG) s_mock_modem_syscon_rst_conf = val;
+    else if (a == (uintptr_t)MODEM_SYSCON_MODEM_RST_CONF_REG)
+    {
+        s_mock_modem_syscon_rst_conf = val;
+        if (val == UINT32_MAX) s_mock_radio_resets++;
+    }
     else if (a == (uintptr_t)MODEM_LPCON_COEX_LP_CLK_CONF_REG) s_mock_modem_lpcon_coex_lp = val;
     else if (a == (uintptr_t)MODEM_LPCON_CLK_CONF_REG) s_mock_modem_lpcon_clk_conf = val;
     else if (a == (uintptr_t)MODEM_LPCON_I2C_MST_CLK_CONF_REG) s_mock_lpcon_i2c_mst = val;
@@ -315,6 +320,11 @@ static inline void reg_clear_bits(volatile uint32_t *addr, uint32_t mask)
     reg_write(addr, reg_read(addr) & ~mask);
 }
 
+uint32_t modem_mock_radio_resets(void)
+{
+    return s_mock_radio_resets;
+}
+
 #endif /* __riscv */
 
 /* ========================================================================= */
@@ -345,6 +355,20 @@ modem_status_t modem_init(void)
     /* 4. Enable PCR Modem APB peripheral clock and release hardware reset */
     reg_set_bits(PCR_MODEM_APB_CONF_REG, PCR_MODEM_APB_CLK_EN_BIT);
     reg_clear_bits(PCR_MODEM_APB_CONF_REG, PCR_MODEM_RST_EN_BIT);
+
+    /* Reset the radio once per boot. It keeps its state over every reset but a power cycle, the address of
+     * the last run's receive descriptors included. The driver puts its new list at the same address, and in
+     * about one start in 25 a marker then landed behind a receive buffer: the Wi-Fi heap was damaged and the
+     * board did not join. ESP-IDF resets the radio before it restarts (modem_syscon_ll_reset_all() and
+     * modem_lpcon_ll_reset_all() in esp_system/port/soc/esp32c6/system_internal.c); done here it also covers
+     * a reset by a watchdog or over USB. Later calls must not do it: Wi-Fi may be running (do-test). */
+    if (!s_modem_initialized)
+    {
+        reg_write(MODEM_SYSCON_MODEM_RST_CONF_REG, UINT32_MAX);
+        reg_write(MODEM_SYSCON_MODEM_RST_CONF_REG, 0U);
+        reg_write(MODEM_LPCON_RST_CONF_REG, MODEM_LPCON_RST_ALL);
+        reg_write(MODEM_LPCON_RST_CONF_REG, 0U);
+    }
 
     /* 5. Configure RF Coexistence Low-Power Clock (Select XTAL source) */
     reg_set_bits(MODEM_LPCON_COEX_LP_CLK_CONF_REG, MODEM_LPCON_CLK_COEX_LP_SEL_XTAL_BIT);

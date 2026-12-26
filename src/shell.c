@@ -323,7 +323,7 @@ void shell_print_help(void)
     console_puts("  rng [n]             - Draw n hardware random words: bit balance, repeats, time per word\r\n");
     console_puts("  http [status|routes|start|stop] - Show or control zero-allocation local REST/HTTP server\r\n");
     console_puts("  efuse [status|summary|security|mac] - Silicon eFuse controller & security seal state\r\n");
-    console_puts("  ota [status|partitions|switch|rollback|mark-valid|verify] - Dual-slot Flash OTA upgrade & rollback\r\n");
+    console_puts("  ota [status|partitions|mark-valid|verify] - Slot records & image check; the board always boots Slot 0\r\n");
     console_puts("  nvs [status|list|get|set|erase|format] - Non-Volatile Flash Key-Value storage\r\n");
     console_puts("                      set: unquoted number (decimal or 0x hex, max 8 digits) is stored as a number,\r\n");
     console_puts("                      anything else as text; quote the value (\"...\") to keep digits as text\r\n");
@@ -715,7 +715,7 @@ void shell_print_info(void)
 
     ota_status_report_t ota_rep;
     ota_get_status(&ota_rep);
-    console_puts(" OTA:     Active: Slot ");
+    console_puts(" OTA:     Boot: Slot 0 (fixed), Record: Slot ");
     put_dec(ota_rep.active_slot);
     console_puts(" (Seq: ");
     put_dec(ota_rep.active_seq);
@@ -857,6 +857,14 @@ static int shell_next_arg(char **args, char *out, size_t out_size)
     return 1;
 }
 
+/* `ota switch` and `ota rollback`: the records in ota.c do not choose what boots, so changing one
+ * would only make the status wrong */
+static void shell_ota_refuse(void)
+{
+    console_puts("Refused, nothing changed: booting another slot is not implemented. The board always boots "
+                 "Slot 0; flash new firmware over USB or UART.\r\n");
+}
+
 /* Nothing but spaces is left of the command line */
 static bool shell_args_done(const char *args)
 {
@@ -923,44 +931,11 @@ void shell_execute(char *input_buffer)
         }
         else if (strncmp(p, "switch", 6) == 0)
         {
-            p += 6;
-            skip_space(&p);
-            uint32_t target_slot = 1U;
-            if (*p == '0') target_slot = 0U;
-            else if (*p == '1') target_slot = 1U;
-            ota_status_t rc = ota_switch_slot((ota_slot_t)target_slot);
-            if (rc == OTA_OK)
-            {
-                console_puts("Switched active slot to Slot ");
-                put_dec(target_slot);
-                console_puts(" (State: TESTING). Reboot to run new firmware.\r\n");
-            }
-            else if (rc == OTA_ERR_ALREADY_ACTIVE)
-            {
-                console_puts("Slot ");
-                put_dec(target_slot);
-                console_puts(" is already the active slot.\r\n");
-            }
-            else
-            {
-                console_puts("Failed to switch slot: error ");
-                put_dec((uint32_t)(-rc));
-                console_puts("\r\n");
-            }
+            shell_ota_refuse();
         }
         else if (strncmp(p, "rollback", 8) == 0)
         {
-            ota_status_t rc = ota_rollback();
-            if (rc == OTA_OK)
-            {
-                console_puts("Rolled back to previous slot (State: VALID). Reboot to run fallback firmware.\r\n");
-            }
-            else
-            {
-                console_puts("Rollback failed: error ");
-                put_dec((uint32_t)(-rc));
-                console_puts("\r\n");
-            }
+            shell_ota_refuse();
         }
         else if (strncmp(p, "mark-valid", 10) == 0)
         {

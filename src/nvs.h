@@ -72,6 +72,13 @@ typedef enum {
  * the gate (provisioning: a Wi-Fi join in flight) is busy, unless a change has waited this long */
 #define NVS_COMMIT_MAX_HOLD_US  (60000000ULL)
 
+/* Flash wear limit of nvs_tick(), so that no caller (a request repeated over the network) can wear
+ * the sectors out: NVS_COMMIT_BURST commits at once, then one per NVS_COMMIT_REFILL_US. A change
+ * that has to wait stays in RAM and the last value wins. nvs_commit(), nvs_erase_all() and snapshot
+ * restore write at once and are not counted: only the serial console reaches them. */
+#define NVS_COMMIT_BURST        (8U)
+#define NVS_COMMIT_REFILL_US    (60000000ULL)
+
 #define GOLDEN_MASTER_MAGIC     (0x5A5A5A5AU)  /* Golden Seal Verification Marker */
 
 /* Packed Key-Value Entry Structure */
@@ -127,7 +134,8 @@ nvs_status_t nvs_get_stats(nvs_stats_t *out_stats);
 /* nvs_init() returns NVS_ERR_FLASH_IO if a sector could not be read; nothing is written until a
  * later nvs_init() reads them all.
  * Setters and nvs_erase_key() change the RAM copy; the sector is rewritten by nvs_tick() when the
- * commit gate is not busy, or by nvs_commit() now. nvs_erase_all() and snapshot restore commit at once. */
+ * commit gate is not busy and the wear limit allows it, or by nvs_commit() now. nvs_erase_all() and
+ * snapshot restore commit at once. */
 typedef bool (*nvs_commit_gate_t)(void);   /* true: do not erase flash now */
 nvs_status_t nvs_commit(void);
 void         nvs_tick(uint64_t now_us);

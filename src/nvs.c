@@ -62,6 +62,12 @@ typedef struct {
     uint32_t count;
 } nvs_sector_info_t;
 
+/* Token bucket: `tokens` uses are free at once, then one more per refill interval */
+typedef struct {
+    uint32_t tokens;
+    uint64_t since_us;          /* the next token is counted from here; follows the clock while full */
+} nvs_bucket_t;
+
 /* Static Subsystem State */
 static nvs_entry_t  s_nvs_cache[NVS_MAX_ENTRIES];
 static uint32_t     s_active_entries_count = 0U;
@@ -84,6 +90,8 @@ static bool              s_flash_unsure = false;    /* a commit failed: flash ma
  * the job; nvs_tick() looks at one sector per call. */
 static bool              s_scrub_pending = false;
 static bool              s_live_scrub = false;
+/* Wear limit of nvs_tick(), see NVS_COMMIT_BURST */
+static nvs_bucket_t      s_commit_bucket;
 static uint32_t          s_scrub_next = 0U;
 static bool              s_scrub_failed = false;    /* a sector of this pass could not be erased */
 static uint64_t          s_scrub_wait_us = 0U;
@@ -305,6 +313,30 @@ static nvs_status_t verify_sector(uint32_t sector, const nvs_sector_hdr_t *hdr)
     return NVS_OK;
 }
 
+static void bucket_fill(nvs_bucket_t *b, uint32_t burst)
+{
+    b->tokens = burst;
+    b->since_us = 0U;
+}
+
+/* true if a token is there. Unsigned differences: right across a wrap of the clock. */
+static bool bucket_ready(nvs_bucket_t *b, uint32_t burst, uint64_t interval_us, uint64_t now_us)
+{
+    if (b->tokens < burst)
+    {
+        uint64_t earned = (now_us - b->since_us) / interval_us;
+        if (earned < (uint64_t)(burst - b->tokens))
+        {
+            b->tokens += (uint32_t)earned;
+            b->since_us += earned * interval_us;
+            return b->tokens > 0U;
+        }
+        b->tokens = burst;
+    }
+    b->since_us = now_us;
+    return true;
+}
+
 /* The change stays pending; nvs_tick() retries after a growing delay */
 static nvs_status_t commit_failed(void)
 {
@@ -508,6 +540,11 @@ void nvs_tick(uint64_t now_us)
             return;
         }
     }
+    if (!bucket_ready(&s_commit_bucket, NVS_COMMIT_BURST, NVS_COMMIT_REFILL_US, now_us))
+    {
+        s_dirty_since_us = now_us;   /* the gate's time limit starts when a commit is allowed */
+        return;
+    }
     uint64_t held_us = now_us - s_dirty_since_us;
     bool busy = (s_commit_gate != NULL) && s_commit_gate();
     if (busy && held_us < NVS_COMMIT_MAX_HOLD_US)
@@ -522,7 +559,12 @@ void nvs_tick(uint64_t now_us)
     {
         s_stats.commit_max_hold_us = (uint32_t)held_us;
     }
+    uint32_t erases_before = s_stats.erases_count;
     (void)nvs_commit();
+    if (s_stats.erases_count != erases_before)
+    {
+        s_commit_bucket.tokens--;
+    }
 }
 
 /* Find Key in Cache */
@@ -636,6 +678,7 @@ nvs_status_t nvs_init(void)
     s_flash_unsure = false;
     s_scrub_pending = false;
     s_live_scrub = false;
+    bucket_fill(&s_commit_bucket, NVS_COMMIT_BURST);
     s_scrub_next = 0U;
     s_scrub_failed = false;
     s_scrub_wait_us = 0U;

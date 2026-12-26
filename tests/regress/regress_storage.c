@@ -350,6 +350,81 @@ static uint32_t copies_of(const char *text)
     return copies;
 }
 
+#define SECOND_US       1000000ULL
+#define DAY_SECONDS     86400U
+
+/* One main loop pass a second while something keeps changing `key`; returns the time reached */
+static uint64_t churn(const char *key, uint64_t t, uint32_t seconds)
+{
+    for (uint32_t i = 0U; i < seconds; i++)
+    {
+        (void)nvs_set_str(key, (i & 1U) ? "alternate-1" : "alternate-2");
+        t += SECOND_US;
+        nvs_tick(t);
+    }
+    return t;
+}
+
+/* Main loop passes `step` apart */
+static uint64_t ticks(uint64_t t, uint32_t count, uint64_t step)
+{
+    for (uint32_t i = 0U; i < count; i++)
+    {
+        t += step;
+        nvs_tick(t);
+    }
+    return t;
+}
+
+/* Settings changed without end (POST /api/v1/mqtt) cost a bounded number of erases */
+static void regress_nvs_wear_limit(void)
+{
+    const uint32_t per_day = DAY_SECONDS * SECOND_US / NVS_COMMIT_REFILL_US;
+    old_board(9U);
+    uint64_t t = SECOND_US;
+    (void)nvs_set_str("wifi_ssid", "NewNet");
+    nvs_tick(t);
+    (void)nvs_set_u32("mqtt_port", 1884U);
+    nvs_tick(t + 1U);
+    REGRESS_ASSERT(erases() == 2U && !nvs_commit_pending(), "setup changes are saved at once");
+
+    t = churn("mqtt_user", t, DAY_SECONDS);
+    REGRESS_ASSERT(erases() >= per_day && erases() <= per_day + NVS_COMMIT_BURST,
+                   "a day of changes: the burst, then one erase a minute");
+    (void)nvs_set_str("mqtt_user", "last-value");
+    t = ticks(t, 120U, SECOND_US);
+    REGRESS_ASSERT(!nvs_commit_pending(), "the waiting change is written");
+    nvs_mock_reboot();
+    REGRESS_ASSERT(str_is("mqtt_user", "last-value"), "the last value wins");
+
+    /* A spent allowance, across a wrap of the clock */
+    nvs_mock_reset();
+    t = churn("mqtt_user", UINT64_MAX - 100U * SECOND_US, 40U);
+    uint32_t spent = erases();
+    t = churn("mqtt_user", t, 600U);
+    REGRESS_ASSERT(erases() >= spent + 9U && erases() <= spent + 11U, "the refill goes on across the wrap");
+
+    /* The direct commit does not wait */
+    (void)nvs_set_str("mqtt_user", "typed-in");
+    REGRESS_ASSERT(nvs_commit() == NVS_OK && !nvs_commit_pending(), "nvs_commit writes at once");
+
+    /* The gate's 60 s start when the limit allows the commit, not while the change waits for it */
+    nvs_mock_reset();
+    t = SECOND_US;
+    for (uint32_t i = 0U; i < NVS_COMMIT_BURST; i++)
+    {
+        (void)nvs_set_u32("light", i);
+        t = ticks(t, 1U, 1U);
+    }
+    (void)nvs_set_u32("light", 100U);
+    nvs_set_commit_gate(gate_busy);
+    t = ticks(t, 90U, SECOND_US);
+    REGRESS_ASSERT(erases() == NVS_COMMIT_BURST, "a busy gate is honoured after a wait for the limit");
+    t = ticks(t, 40U, SECOND_US);
+    REGRESS_ASSERT(erases() == NVS_COMMIT_BURST + 1U, "and overridden in time");
+    nvs_set_commit_gate(NULL);
+}
+
 static void regress_nvs_rotation(void)
 {
     fill_rotation();
@@ -650,6 +725,7 @@ void regress_storage(void)
     regress_nvs_secret_masked();
     regress_nvs_rotation();
     regress_nvs_scrub();
+    regress_nvs_wear_limit();
     regress_nvs_failed_commit();
     regress_nvs_entry_bounds();
     regress_light_save_interval();

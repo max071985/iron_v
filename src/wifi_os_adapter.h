@@ -22,12 +22,26 @@ extern "C" {
 /* PHY PLL tracking period (ESP-IDF CONFIG_ESP_PHY_PLL_TRACK_PERIOD_MS default) */
 #define WIFI_PHY_PLL_TRACK_PERIOD_US 1000000ULL
 
+/* Failed heap requests are counted per class of this many bytes, up to 2 KB (a packet buffer is 1.7 KB) */
+#define WIFI_HEAP_CLASS_BYTES 256U
+#define WIFI_HEAP_CLASSES 8U
+/* A request that cannot be served for this long: the heap is stuck, not just busy */
+#define WIFI_HEAP_STUCK_US 120000000ULL
+#define WIFI_HEAP_RESTART_MIN_UPTIME_US 60000000ULL
+
 /* OSAL Subsystem lifecycle */
 void wifi_os_adapter_init(void);
 void wifi_os_adapter_poll(void);
 void wifi_os_adapter_print_timers(void);
-/* Main loop, after its task_yield(): restarts the chip when the blob's task is blocked for good */
+/* Main loop, after its task_yield(): restarts the chip when the blob's task is blocked for good or its
+ * heap is damaged or stuck, and later after a failed driver init */
 void wifi_os_adapter_watch_task(void);
+/* Main loop only: says why on the console, commits pending settings and resets the chip */
+void wifi_os_adapter_restart(const char *why);
+#if !defined(__riscv)
+/* Host tests: restarts asked for; the call returns there */
+uint32_t wifi_os_adapter_host_restarts(void);
+#endif
 
 /* OSAL Static Arena telemetry query */
 void wifi_os_adapter_get_heap_stats(size_t *used_bytes, size_t *free_bytes, size_t *peak_bytes);

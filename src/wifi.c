@@ -19,13 +19,13 @@
 #include "regs/wifi_mac.h"
 #include "regs/modem_rf.h"
 #include "wpa2_client.h"
+#include "systimer.h"
+#include "wifi_os_adapter.h"
 
 #if defined(__riscv)
 #include "wifi_vendor_types.h"
 #include "wifi_regulatory.h"
-#include "wifi_os_adapter.h"
 #include "wifi_link.h"
-#include "systimer.h"
 #include "task.h"
 #include "wdt.h"
 #include "console.h"
@@ -101,7 +101,7 @@ static bool s_wifi_initialized = false;
 /* A failed driver init is not repeated: it may have left blob tasks and blocks in the adapter heap,
  * which a second wifi_os_adapter_init() would reset under them. Cleared by a reboot */
 static bool s_wifi_init_failed = false;
-
+static uint64_t s_wifi_init_failed_us = 0ULL;
 
 #if !defined(__riscv)
 static uint8_t s_host_last_tx[PACKET_BUFFER_SIZE];
@@ -536,26 +536,41 @@ static void wifi_set_world_safe_country(void)
 }
 #endif
 
+/* Software resets made in a row because of a failed driver init */
+static uint32_t wifi_init_resets(void)
+{
+    uint32_t v = power_read_retained_store(WIFI_INIT_RESET_STORE);
+    return ((v & ~WIFI_INIT_RESET_COUNT_MASK) == WIFI_INIT_RESET_MAGIC) ? (v & WIFI_INIT_RESET_COUNT_MASK) : 0U;
+}
+
+uint64_t wifi_init_retry_delay_us(uint32_t resets)
+{
+    if (resets < WIFI_INIT_MAX_RESETS)
+    {
+        return 0ULL;
+    }
+    uint64_t delay_us = WIFI_INIT_RETRY_MIN_US;
+    for (uint32_t i = WIFI_INIT_MAX_RESETS; i < resets && delay_us < WIFI_INIT_RETRY_MAX_US; i++)
+    {
+        delay_us *= 2ULL;
+    }
+    return (delay_us < WIFI_INIT_RETRY_MAX_US) ? delay_us : WIFI_INIT_RETRY_MAX_US;
+}
+
 /* Another try after a failed driver init starts from a reset: see s_wifi_init_failed */
 static void wifi_init_retry_by_reset(void)
 {
-    uint32_t v = power_read_retained_store(WIFI_INIT_RESET_STORE);
-    uint32_t resets = ((v & ~WIFI_INIT_RESET_COUNT_MASK) == WIFI_INIT_RESET_MAGIC)
-                          ? (v & WIFI_INIT_RESET_COUNT_MASK) : 0U;
-    if (resets >= WIFI_INIT_MAX_RESETS)
+    uint32_t resets = wifi_init_resets();
+    if (resets < WIFI_INIT_RESET_COUNT_MASK)
     {
-        return;
+        resets++;   /* else the longest wait stays */
     }
-    resets++;
     (void)power_write_retained_store(WIFI_INIT_RESET_STORE, WIFI_INIT_RESET_MAGIC | resets);
 #if defined(__riscv)
-    console_puts("[Wi-Fi] ERROR: driver init failed; software reset ");
+    console_puts("[Wi-Fi] Reset ");
     put_dec(resets);
-    console_puts(" of ");
-    put_dec(WIFI_INIT_MAX_RESETS);
-    console_puts("\r\n");
-    console_flush();
-    wdt_restart_system();
+    console_puts(" in a row for the driver init\r\n");
+    wifi_os_adapter_restart("no Wi-Fi driver");
 #else
     s_host_init_resets++;
 #endif
@@ -563,15 +578,31 @@ static void wifi_init_retry_by_reset(void)
 
 static wifi_status_t wifi_init_failed(void)
 {
-    wifi_init_retry_by_reset();
+    uint64_t wait_us = wifi_init_retry_delay_us(wifi_init_resets());
+    if (wait_us == 0ULL)
+    {
+        wifi_init_retry_by_reset();
+    }
 
     s_wifi_init_failed = true;
+    s_wifi_init_failed_us = systimer_get_us();
     s_wifi_initialized = false;
     s_wifi_telemetry.state = WIFI_STATE_OFF;
 #if defined(__riscv)
-    console_puts("[Wi-Fi] ERROR: driver init failed again; no Wi-Fi until a power cycle\r\n");
+    console_puts("[Wi-Fi] ERROR: driver init failed again; no Wi-Fi, next try by a reset in ");
+    put_dec((uint32_t)(wait_us / (US_PER_SECOND * SEC_PER_MINUTE)));
+    console_puts(" min\r\n");
 #endif
     return WIFI_ERR_DRIVER;
+}
+
+void wifi_init_retry_tick(uint64_t now_us)
+{
+    if (s_wifi_init_failed && now_us - s_wifi_init_failed_us >= wifi_init_retry_delay_us(wifi_init_resets()))
+    {
+        s_wifi_init_failed_us = now_us;
+        wifi_init_retry_by_reset();
+    }
 }
 
 wifi_status_t wifi_init(void)
@@ -865,11 +896,24 @@ const uint8_t *wifi_host_last_tx(uint16_t *out_len, wifi_tx_if_t *out_ifx)
 }
 #endif
 
+/* Called by the main loop and by wifi_os_adapter_poll(), which also runs in the blob's task and in its
+ * waits. An answer sent from net_input() may wait and let the other task run: a second drain would
+ * then handle the frame in progress again and release its slot twice, which leaves the head of the
+ * queue out of step for good. The tasks are cooperative, so a plain flag is enough. */
+static bool s_rx_draining = false;
+
 void wifi_poll_rx_traffic(void)
 {
+    if (s_rx_draining)
+    {
+        return;   /* the drain in progress takes what is queued, the next main-loop pass what is left */
+    }
+    s_rx_draining = true;
+
     net_packet_t *pkt = NULL;
     uint16_t len = 0U;
-    while (wifi_rx_poll(&pkt, &len) == WIFI_OK)
+    /* One queue length per call: frames that keep arriving must not hold up the main loop */
+    for (uint32_t n = 0U; n < PACKET_RING_COUNT && wifi_rx_poll(&pkt, &len) == WIFI_OK; n++)
     {
         if (pkt != NULL && len > 0U)
         {
@@ -877,6 +921,7 @@ void wifi_poll_rx_traffic(void)
         }
         wifi_rx_release(pkt);
     }
+    s_rx_draining = false;
 }
 
 /* ========================================================================= */

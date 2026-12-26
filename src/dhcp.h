@@ -229,6 +229,9 @@ dhcp_status_t dhcp_client_start(void);
 dhcp_status_t dhcp_client_stop(void);
 /* Different network: drop the held lease so the next start uses DISCOVER */
 void dhcp_client_forget(void);
+/* The station is about to rejoin its own network on suspicion only: the next start uses the held lease at once
+ * and keeps it when the server does not answer (RFC 2131 3.2: the client may use it until it ends) */
+void dhcp_client_hold_lease(void);
 const char *dhcp_client_state_name(dhcp_client_state_t state);
 dhcp_status_t dhcp_client_process_packet(const uint8_t *eth_frame, const uint8_t *payload, uint16_t len);
 dhcp_client_state_t dhcp_client_get_state(void);

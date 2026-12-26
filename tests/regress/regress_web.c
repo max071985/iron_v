@@ -15,6 +15,8 @@
 #include "wpa_driver.h"
 #include "wpa_ie.h"
 #include "string.h"
+#include "dhcp.h"
+#include "wifi_os_adapter.h"
 
 static char s_resp[HTTP_RESPONSE_BUF_SIZE];
 
@@ -749,6 +751,312 @@ static void regress_web_key_install(void)
     rw_fresh();
 }
 
+/* ------------------------------------------------- associated but dead ---- */
+#define LD_IP        NET_IP4_ADDR(10, 0, 0, 41)
+#define LD_GATEWAY   NET_IP4_ADDR(10, 0, 0, 1)
+#define LD_HOST      NET_IP4_ADDR(10, 0, 0, 50)
+#define LD_MINUTE    60U
+#define LD_HOUR      3600U
+#define LD_DAY       86400U
+
+/* The network behind the AP. The AP itself always accepts the station */
+static struct {
+    bool     gateway_arp;     /* the gateway answers ARP */
+    bool     dhcp;
+    bool     host_arp;        /* another host answers ARP */
+    bool     host_talks;      /* and sends a broadcast every 20 s */
+    uint32_t lease_s;
+    uint32_t asked_ip[4];     /* questions waiting for their answer */
+    uint32_t asked;
+    uint8_t  dhcp_type;
+    uint32_t questions;       /* who-has sent since the start */
+    uint32_t restarts;
+    uint32_t rejoins;
+    uint32_t longest_gap_s;   /* longest time without an address since the first one */
+    uint32_t left;            /* disconnect calls seen */
+} s_ld;
+
+static bool ld_tx_hook(const uint8_t *frame, uint16_t len)
+{
+    const arp_frame_t *a = (const arp_frame_t *)frame;
+    const ipv4_header_t *ip = (const ipv4_header_t *)(frame + ETH_HDR_LEN);
+    if (a->eth.ethertype == NET_HTONS(ETHERTYPE_ARP))
+    {
+        s_ld.questions++;
+        if (s_ld.asked < 4U)
+        {
+            s_ld.asked_ip[s_ld.asked++] = NET_NTOHL(a->arp.target_ip);
+        }
+    }
+    else if (ip->protocol == IPV4_PROTO_UDP && len > 280U)
+    {
+        const dhcp_packet_t *p = (const dhcp_packet_t *)(frame + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + UDP_HDR_LEN);
+        s_ld.dhcp_type = p->options[2];
+    }
+    return true;
+}
+
+static void ld_arp(uint32_t from, uint32_t to, uint16_t opcode)
+{
+    net_config_t cfg;
+    arp_frame_t a;
+    (void)net_get_config(&cfg);
+    memset(&a, 0, sizeof(a));
+    memset(a.eth.dest_mac, 0xFF, ETH_ADDR_LEN);
+    if (opcode == ARP_OPCODE_REPLY)
+    {
+        memcpy(a.eth.dest_mac, cfg.mac, ETH_ADDR_LEN);
+    }
+    a.eth.src_mac[0] = 0x02U;
+    a.eth.src_mac[5] = (uint8_t)from;
+    memcpy(a.arp.sender_mac, a.eth.src_mac, ETH_ADDR_LEN);
+    a.eth.ethertype = NET_HTONS(ETHERTYPE_ARP);
+    a.arp.hw_type = NET_HTONS(ARP_HW_TYPE_ETHERNET);
+    a.arp.proto_type = NET_HTONS(ARP_PROTO_IPV4);
+    a.arp.opcode = NET_HTONS(opcode);
+    a.arp.sender_ip = NET_HTONL(from);
+    a.arp.target_ip = NET_HTONL(to);
+    (void)net_input((const uint8_t *)&a, (uint16_t)sizeof(a), NET_IF_STA);
+}
+
+static void ld_dhcp_answer(uint8_t type)
+{
+    static uint8_t f[ETH_HDR_LEN + IPV4_MIN_HDR_LEN + UDP_HDR_LEN + sizeof(dhcp_packet_t)];
+    dhcp_client_telemetry_t t;
+    (void)dhcp_client_get_telemetry(&t);
+    memset(f, 0, sizeof(f));
+    ethernet_header_t *eth = (ethernet_header_t *)f;
+    ipv4_header_t *ip = (ipv4_header_t *)(f + ETH_HDR_LEN);
+    udp_header_t *udp = (udp_header_t *)(f + ETH_HDR_LEN + IPV4_MIN_HDR_LEN);
+    dhcp_packet_t *p = (dhcp_packet_t *)(f + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + UDP_HDR_LEN);
+    memset(eth->dest_mac, 0xFF, ETH_ADDR_LEN);
+    eth->src_mac[0] = 0x02U;
+    eth->src_mac[5] = 1U;
+    eth->ethertype = NET_HTONS(ETHERTYPE_IPV4);
+    ip->ver_ihl = IPV4_VER_IHL_DEFAULT;
+    ip->total_len = NET_HTONS((uint16_t)(sizeof(f) - ETH_HDR_LEN));
+    ip->protocol = IPV4_PROTO_UDP;
+    ip->src_ip = NET_HTONL(LD_GATEWAY);
+    ip->dest_ip = NET_HTONL(IPV4_BROADCAST_ADDR);
+    ip->checksum = NET_HTONS(net_ipv4_checksum(ip));
+    udp->src_port = NET_HTONS(DHCP_SERVER_PORT);
+    udp->dest_port = NET_HTONS(DHCP_CLIENT_PORT);
+    udp->length = NET_HTONS((uint16_t)(UDP_HDR_LEN + sizeof(dhcp_packet_t)));
+    p->op = DHCP_OP_BOOTREPLY;
+    p->xid = NET_HTONL(t.xid);
+    p->yiaddr = NET_HTONL(LD_IP);
+    p->magic_cookie = NET_HTONL(DHCP_MAGIC_COOKIE);
+    const uint32_t opt[4][2] = {{DHCP_OPT_SUBNET_MASK, NET_HTONL(0xFFFFFF00U)}, {DHCP_OPT_ROUTER, NET_HTONL(LD_GATEWAY)},
+                                {DHCP_OPT_SERVER_ID, NET_HTONL(LD_GATEWAY)}, {DHCP_OPT_LEASE_TIME, NET_HTONL(s_ld.lease_s)}};
+    uint8_t *o = p->options;
+    *o++ = DHCP_OPT_MSG_TYPE; *o++ = 1U; *o++ = type;
+    for (uint32_t i = 0U; i < 4U; i++)
+    {
+        *o++ = (uint8_t)opt[i][0]; *o++ = 4U;
+        memcpy(o, &opt[i][1], 4U);
+        o += 4;
+    }
+    *o = DHCP_OPT_END;
+    (void)net_input(f, (uint16_t)sizeof(f), NET_IF_STA);
+}
+
+/* The main loop, once a second: driver events, answers of the network, DHCP client and join */
+static void ld_run(uint32_t secs)
+{
+    prov_join_info_t j;
+    net_config_t cfg;
+    uint32_t gap = 0U;
+    uint32_t restarts = wifi_os_adapter_host_restarts();
+    (void)provisioning_get_join(&j);
+    uint32_t rejoins = j.dead_rejoins;
+    for (uint32_t s = 0U; s < secs; s++)
+    {
+        host_clock_advance_us(RW_US_PER_S);
+        if (wifi_host_sta_disconnect_calls() != s_ld.left)
+        {
+            s_ld.left = wifi_host_sta_disconnect_calls();
+            wifi_host_post_sta_disconnect(WIFI_REASON_ASSOC_LEAVE);
+            (void)dhcp_client_stop();
+        }
+        (void)provisioning_get_join(&j);
+        if (j.state == PROV_JOIN_JOINING && !wifi_is_sta_connected())
+        {
+            wifi_host_set_sta_connected(true);
+            (void)dhcp_client_start();
+        }
+        uint32_t asked = s_ld.asked;
+        s_ld.asked = 0U;
+        for (uint32_t i = 0U; i < asked; i++)
+        {
+            if ((s_ld.asked_ip[i] == LD_GATEWAY && s_ld.gateway_arp) || (s_ld.asked_ip[i] == LD_HOST && s_ld.host_arp))
+            {
+                ld_arp(s_ld.asked_ip[i], LD_IP, ARP_OPCODE_REPLY);
+            }
+        }
+        uint8_t type = s_ld.dhcp_type;
+        s_ld.dhcp_type = 0U;
+        if (type != 0U && s_ld.dhcp)
+        {
+            ld_dhcp_answer((type == DHCP_MSG_DISCOVER) ? DHCP_MSG_OFFER : DHCP_MSG_ACK);
+        }
+        if (s_ld.host_talks && s % 20U == 0U)
+        {
+            ld_arp(LD_HOST, NET_IP4_ADDR(10, 0, 0, 99), ARP_OPCODE_REQUEST);
+        }
+        dhcp_client_tick();
+        provisioning_tick(systimer_get_us());
+        (void)net_get_config(&cfg);
+        gap = (cfg.ip == 0U) ? (gap + 1U) : 0U;
+        s_ld.longest_gap_s = (gap > s_ld.longest_gap_s) ? gap : s_ld.longest_gap_s;
+    }
+    (void)provisioning_get_join(&j);
+    s_ld.rejoins = j.dead_rejoins - rejoins;
+    s_ld.restarts = wifi_os_adapter_host_restarts() - restarts;
+}
+
+/* The board (re)starts and joins; RAM state is new, the credentials are saved */
+static void ld_boot(void)
+{
+    rw_fresh();
+    (void)wifi_init();
+    (void)dhcp_client_init();
+    (void)net_init();
+    (void)net_set_ip(0U, 0U, 0U);
+    (void)provisioning_set_credentials("homenet", "homepass1");
+    s_ld.left = wifi_host_sta_disconnect_calls();
+    s_ld.asked = 0U;
+    s_ld.dhcp_type = 0U;
+    (void)provisioning_request_join(false);
+    ld_run(LD_MINUTE);
+    s_ld.longest_gap_s = 0U;
+    s_ld.questions = 0U;
+}
+
+static void ld_network(bool gateway_arp, bool dhcp, bool host_arp, bool host_talks)
+{
+    s_ld.gateway_arp = gateway_arp;
+    s_ld.dhcp = dhcp;
+    s_ld.host_arp = host_arp;
+    s_ld.host_talks = host_talks;
+}
+
+static bool ld_online(uint32_t ip)
+{
+    prov_join_info_t j;
+    net_config_t cfg;
+    (void)provisioning_get_join(&j);
+    (void)net_get_config(&cfg);
+    return j.state == PROV_JOIN_ONLINE && cfg.ip == ip;
+}
+
+static void regress_web_dead_link(void)
+{
+    net_config_t saved;
+    (void)net_get_config(&saved);
+    memset(&s_ld, 0, sizeof(s_ld));
+    s_ld.lease_s = 7U * LD_DAY;
+    wifi_host_set_tx_hook(ld_tx_hook);
+
+    /* A quiet network, also one without internet: the gateway answers */
+    ld_network(true, true, false, false);
+    ld_boot();
+    REGRESS_ASSERT(ld_online(LD_IP), "joined");
+    ld_run(LD_DAY);
+    REGRESS_ASSERT(s_ld.rejoins == 0U && s_ld.restarts == 0U && s_ld.questions <= LD_DAY / (5U * LD_MINUTE) + 2U,
+                   "quiet: left alone, few questions");
+
+    /* The router reboots, at any time since the last question */
+    for (uint32_t i = 0U; i < 12U; i++)
+    {
+        ld_network(false, false, false, false);
+        ld_run(9U * LD_MINUTE + 30U);
+        REGRESS_ASSERT(s_ld.rejoins == 0U, "router away: left alone");
+        ld_network(true, true, false, false);
+        ld_run(LD_HOUR + 27U * i);
+        REGRESS_ASSERT(s_ld.rejoins == 0U && s_ld.restarts == 0U && s_ld.longest_gap_s == 0U, "and back");
+    }
+
+    /* The AP passes nothing any more until the station joins again */
+    ld_network(false, false, false, false);
+    ld_run(9U * LD_MINUTE);
+    REGRESS_ASSERT(s_ld.rejoins == 0U, "not at once");
+    ld_run(7U * LD_MINUTE);
+    REGRESS_ASSERT(s_ld.rejoins == 1U && s_ld.restarts == 0U, "dead link: joined again");
+    ld_network(true, true, false, false);
+    ld_run(LD_DAY);
+    REGRESS_ASSERT(ld_online(LD_IP) && s_ld.rejoins <= 1U && s_ld.restarts == 0U && s_ld.longest_gap_s < 10U,
+                   "then it works, with the same address");
+
+    /* Nothing helps: a few rejoins, one restart after an hour, and none after that */
+    ld_network(false, false, false, false);
+    ld_run(LD_HOUR);
+    REGRESS_ASSERT(s_ld.restarts == 0U && s_ld.rejoins >= 2U, "no restart in the first hour");
+    ld_run(LD_HOUR);
+    REGRESS_ASSERT(s_ld.restarts == 1U, "then one");
+    ld_boot();
+    ld_run(3U * LD_DAY);
+    REGRESS_ASSERT(s_ld.restarts == 0U && s_ld.rejoins >= 5U && s_ld.rejoins <= 24U,
+                   "a network still dead after the restart: rejoins only, ever less often");
+    ld_network(true, true, false, false);
+    ld_run(5U * LD_MINUTE);
+    REGRESS_ASSERT(ld_online(LD_IP), "it comes back by itself");
+
+    /* The driver reports losses meanwhile, as when the router is off: no restart */
+    ld_network(false, false, false, false);
+    ld_run(LD_HOUR);
+    wifi_host_post_sta_disconnect(WIFI_REASON_BEACON_TIMEOUT);
+    ld_run(LD_DAY);
+    REGRESS_ASSERT(s_ld.restarts == 0U, "an AP that goes away is no stuck driver");
+
+    /* A gateway that never answers ARP */
+    ld_network(false, true, false, false);
+    ld_boot();
+    ld_run(3U * LD_DAY);
+    REGRESS_ASSERT(ld_online(LD_IP) && s_ld.rejoins == 0U && s_ld.restarts == 0U, "silent gateway: left alone");
+
+    /* No DHCP server, with and without an address set by hand */
+    ld_network(false, false, false, true);
+    ld_boot();
+    ld_run(3U * LD_DAY);
+    REGRESS_ASSERT(s_ld.restarts == 0U && s_ld.rejoins <= 24U, "no DHCP server: rejoins only");
+    ld_boot();
+    (void)net_set_ip(LD_IP, 0xFFFFFF00U, LD_GATEWAY);
+    ld_run(3U * LD_DAY);
+    REGRESS_ASSERT(ld_online(LD_IP) && s_ld.rejoins == 0U && s_ld.restarts == 0U, "address set by hand: left alone");
+
+    /* The router is switched off for good, the AP and another host stay */
+    ld_network(true, true, true, true);
+    ld_boot();
+    ld_run(LD_HOUR);
+    ld_network(false, false, true, true);
+    ld_run(3U * LD_DAY);
+    REGRESS_ASSERT(ld_online(LD_IP) && s_ld.rejoins == 0U && s_ld.restarts == 0U, "the LAN still answers: left alone");
+
+    /* The same, but the host cannot be asked: rejoins, never a restart, the address stays in use */
+    ld_network(true, true, false, true);
+    ld_boot();
+    ld_network(false, false, false, true);
+    ld_run(3U * LD_DAY);
+    REGRESS_ASSERT(ld_online(LD_IP) && s_ld.rejoins >= 3U && s_ld.rejoins <= 24U && s_ld.restarts == 0U &&
+                   s_ld.longest_gap_s < 10U, "broadcasts still arrive: no restart, address kept");
+
+    /* DHCP dies: the lease ends, and the station looks for a server that answers */
+    s_ld.lease_s = LD_HOUR;
+    ld_network(true, true, false, true);
+    ld_boot();
+    ld_network(true, false, false, true);
+    ld_run(LD_HOUR - 2U * LD_MINUTE);
+    REGRESS_ASSERT(s_ld.rejoins == 0U, "no rejoin while the lease lasts");
+    ld_run(18U * LD_MINUTE);
+    REGRESS_ASSERT(ld_online(0U) && s_ld.rejoins == 1U && s_ld.restarts == 0U, "no address: joined again");
+
+    wifi_host_set_tx_hook(NULL);
+    rw_fresh();
+    (void)dhcp_client_init();
+    (void)net_init();
+    (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);
+}
+
 static http_status_t s_rw_nested_direct;
 static uint32_t s_rw_nested_rx;
 static rw_peer_t s_rw_outer, s_rw_inner;
@@ -779,6 +1087,41 @@ static void regress_web_reentry(void)
     s_rw_inner.seq -= (uint32_t)strlen("GET /api/v1/device HTTP/1.1\r\n\r\n");
     rw_send(&s_rw_inner, 0x18U, "GET /api/v1/device HTTP/1.1\r\n\r\n");
     REGRESS_ASSERT(s_rw_inner.rx > 0U, "the client's resend is served");
+    rw_net_down();
+    (void)http_server_init();
+}
+
+static uint32_t s_rw_handled;
+
+static void rw_counting_handler(const char *query, char *body, size_t max_len)
+{
+    (void)query;
+    (void)max_len;
+    s_rw_handled++;
+    strcpy(body, "{}");
+}
+
+/* The server closes after its first answer: a second request on the connection is not carried out */
+static void regress_web_pipelined(void)
+{
+    static rw_peer_t c, next;
+    const char req[] = "POST /api/rw-count HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    rw_net_up();
+    (void)http_route_register("/api/rw-count", HTTP_METHOD_POST, rw_counting_handler);
+    rw_connect(&c, RW_PEER_IP, 43101U);
+    s_rw_handled = 0U;
+    rw_send(&c, 0x18U, req);
+    REGRESS_ASSERT(s_rw_handled == 1U && c.rx > 0U, "first request answered");
+    uint32_t rx = c.rx;
+    rw_send(&c, 0x18U, req);                 /* our FIN not acknowledged yet */
+    c.ack++;
+    rw_send(&c, 0x18U, req);                 /* and after it was */
+    REGRESS_ASSERT(s_rw_handled == 1U && c.rx == rx && !c.rst, "later requests neither carried out nor answered");
+    rw_send(&c, 0x11U, NULL);
+
+    rw_connect(&next, RW_PEER_IP, 43102U);
+    rw_send(&next, 0x18U, req);
+    REGRESS_ASSERT(s_rw_handled == 2U && next.rx > 0U, "a new connection is served");
     rw_net_down();
     (void)http_server_init();
 }
@@ -926,7 +1269,9 @@ void regress_web(void)
     regress_web_credentials();
     regress_web_m4();
     regress_web_key_install();
+    regress_web_dead_link();
     regress_web_reentry();
+    regress_web_pipelined();
     regress_web_button();
     regress_web_shell();
     regress_web_ssid_hex();

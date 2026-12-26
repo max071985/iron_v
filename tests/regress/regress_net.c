@@ -736,6 +736,74 @@ static uint32_t rn_echo(uint32_t dest, uint16_t frag, net_if_t rx_if)
     return s_rn_sent;
 }
 
+/* The driver waits while it sends an answer, and the other task drains the queue meanwhile */
+static bool s_rn_rx_nested;
+
+static bool rn_nested_rx_hook(const uint8_t *frame, uint16_t len)
+{
+    (void)frame;
+    (void)len;
+    s_rn_sent++;
+    if (!s_rn_rx_nested)
+    {
+        s_rn_rx_nested = true;
+        wifi_poll_rx_traffic();
+        s_rn_rx_nested = false;
+    }
+    return true;
+}
+
+static uint32_t s_rn_flood;     /* frames that still arrive, one per answer */
+
+static bool rn_flood_hook(const uint8_t *frame, uint16_t len)
+{
+    (void)frame;
+    (void)len;
+    s_rn_sent++;
+    if (s_rn_flood > 0U)
+    {
+        s_rn_flood--;
+        (void)wifi_host_rx_push(WIFI_TX_IF_STA, s_rn_frame, ETH_HDR_LEN + IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN);
+    }
+    return true;
+}
+
+static void rn_rx_reentry(void)
+{
+    const uint16_t len = ETH_HDR_LEN + IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN;
+    wifi_telemetry_t t;
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, RN_GW_IP);
+    (void)rn_echo(RN_OUR_IP, 0U, NET_IF_STA);       /* leaves the echo request in s_rn_frame */
+    wifi_poll_rx_traffic();
+    wifi_host_set_tx_hook(rn_nested_rx_hook);
+    for (uint32_t round = 0U; round < 2U * PACKET_RING_COUNT; round++)
+    {
+        s_rn_sent = 0U;
+        for (uint32_t i = 0U; i < 3U; i++)
+        {
+            REGRESS_ASSERT(wifi_host_rx_push(WIFI_TX_IF_STA, s_rn_frame, len), "queue has room");
+        }
+        wifi_poll_rx_traffic();
+        (void)wifi_get_telemetry(&t);
+        REGRESS_ASSERT(s_rn_sent == 3U, "each frame handled once, none left behind");
+        REGRESS_ASSERT(t.rx_ring_head == t.rx_ring_tail && t.rx_ring_queued == 0U, "queue still in step");
+    }
+
+    /* Frames that arrive as fast as they are answered do not keep the caller for ever */
+    wifi_host_set_tx_hook(rn_flood_hook);
+    s_rn_sent = 0U;
+    s_rn_flood = 10U * PACKET_RING_COUNT;
+    (void)wifi_host_rx_push(WIFI_TX_IF_STA, s_rn_frame, len);
+    wifi_poll_rx_traffic();
+    REGRESS_ASSERT(s_rn_sent == PACKET_RING_COUNT, "one queue length per call");
+    for (uint32_t i = 0U; i < 10U; i++)
+    {
+        wifi_poll_rx_traffic();
+    }
+    REGRESS_ASSERT(s_rn_sent == 10U * PACKET_RING_COUNT + 1U, "the rest on the next passes");
+    wifi_host_set_tx_hook(NULL);
+}
+
 /* Header checks of net_input(): each frame is an echo request or datagram with one thing wrong */
 static net_status_t rn_ip_bad(uint8_t ver_ihl, uint16_t total_len, uint16_t checksum_xor, uint16_t frame_len)
 {
@@ -1228,6 +1296,52 @@ static void rn_dhcp_client(void)
     (void)dhcp_client_init();
 }
 
+static void rn_seconds(uint32_t secs)
+{
+    for (uint32_t i = 0U; i < secs; i++)
+    {
+        host_clock_advance_us(DHCP_US_PER_SEC);
+        dhcp_client_tick();
+    }
+}
+
+/* A rejoin on suspicion keeps the address in use, until the server refuses it or the lease ends */
+static void rn_dhcp_hold(void)
+{
+    const uint32_t ip = NET_IP4_ADDR(10, 1, 2, 3);
+    net_config_t nc;
+    for (uint32_t refused = 0U; refused < 2U; refused++)
+    {
+        (void)net_set_ip(0U, 0U, 0U);
+        (void)dhcp_client_init();
+        (void)dhcp_client_start();
+        rn_dhcp_reply(DHCP_MSG_OFFER, ip, 0xFFFFFF00U, 3600U, NET_IF_STA);
+        rn_dhcp_reply(DHCP_MSG_ACK, ip, 0xFFFFFF00U, 3600U, NET_IF_STA);
+        dhcp_client_hold_lease();
+        (void)dhcp_client_stop();
+        (void)net_set_ip(0U, 0U, 0U);       /* wpa2_client_join() */
+        (void)dhcp_client_start();
+        (void)net_get_config(&nc);
+        REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_REBOOTING && nc.ip == ip, "in use at once");
+        if (refused != 0U)
+        {
+            rn_dhcp_reply(DHCP_MSG_NAK, 0U, 0U, 0U, NET_IF_STA);
+            (void)net_get_config(&nc);
+            REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_DISCOVERING && nc.ip == 0U, "refused: given up");
+            continue;
+        }
+        rn_seconds(60U);
+        (void)net_get_config(&nc);
+        REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_BOUND && nc.ip == ip, "no answer: kept");
+        rn_seconds(1800U);
+        REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_RENEWING, "T1 as before");
+        rn_seconds(1800U);
+        (void)net_get_config(&nc);
+        REGRESS_ASSERT(dhcp_client_get_state() == DHCP_CLIENT_STATE_DISCOVERING && nc.ip == 0U, "and its end");
+    }
+    (void)dhcp_client_init();
+}
+
 static uint8_t s_rn_dhcp_type;   /* the server's last answer, 0: none */
 static uint32_t s_rn_dhcp_ip;     /* and the address in it */
 
@@ -1426,11 +1540,13 @@ void regress_net(void)
 
     rn_destination();
     rn_ip_header();
+    rn_rx_reentry();
     rn_speedtest_sources();
     rn_arp_learning();
     rn_arp_table();
     rn_arp_unresolved();
     rn_dhcp_client();
+    rn_dhcp_hold();
     rn_dhcp_server();
     (void)net_set_ip(saved.ip, saved.netmask, saved.gateway);
 }

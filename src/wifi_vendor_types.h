@@ -502,7 +502,7 @@ typedef enum {
 #define WIFI_PROTOCOL_11G               (1U << 1)
 #define WIFI_PROTOCOL_11N               (1U << 2)
 #define WIFI_PROTOCOL_LR                (1U << 3)
-#define WIFI_PROTOCOL_11AX              (1U << 4)
+#define WIFI_PROTOCOL_11AX              (1U << 6)
 
 /* ========================================================================= */
 /* Wi-Fi Configuration Structures                                            */

@@ -12,8 +12,9 @@ libnet80211.a, libpp.a, libcore.a
 libphy.a, libbtbb.a  (libbtbb.a is kept for provenance but not linked: no
                       BLE in this build and libphy needs none of its objects)
   Source:  https://github.com/espressif/esp-phy-lib
-  Commit:  5695f4f38108658bc4a33e4712c1ebcb34911434 (2026-07-22)
-           "C6 phy_version: 345, 552b044, Jul 14 2026"
+  Commit:  65cc4d05b72ed6ae99beecd64950474054a09764 (2026-11-13)
+           "C6 H2 add coex protect", C6 phy_version: 346, aaf0a2f, Oct 27 2026
+  Pinned by the same ESP-IDF revision as the Wi-Fi libraries.
 
 License: Apache License 2.0, copied unmodified to LICENSE from both source
 repositories (byte-identical at the commits above).

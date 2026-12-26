@@ -13,6 +13,8 @@
 #include "power.h"
 #include "provisioning.h"
 #include "wifi_os_adapter.h"
+#include "nvs.h"
+#include "systimer.h"
 
 
 /* ------------------------------------------------------------------------- */
@@ -612,6 +614,134 @@ static void test_oom_message_with_interrupts_on(void)
     wifi_os_adapter_init();
 }
 
+#define HEAP_BUF     1700U       /* a received frame */
+#define HEAP_BUFS    40U
+static void *s_heap_buf[HEAP_BUFS];
+
+/* Allocates frame buffers until one is refused; returns how many there are */
+static uint32_t heap_fill(void)
+{
+    uint32_t n = 0U;
+    wifi_os_adapter_init();
+    while (n < HEAP_BUFS && (s_heap_buf[n] = wifi_osi_malloc(HEAP_BUF)) != NULL)
+    {
+        n++;
+    }
+    return n;
+}
+
+static uint32_t heap_watch(uint64_t wait_us)
+{
+    uint32_t before = wifi_os_adapter_host_restarts();
+    host_clock_advance_us(wait_us);
+    wifi_os_adapter_watch_task();
+    return wifi_os_adapter_host_restarts() - before;
+}
+
+/* A damaged heap restarts the board: from the main loop, with settings saved, not right after a boot */
+static void test_heap_damage_restarts(void)
+{
+    (void)wifi_init();
+    wifi_os_adapter_init();
+    REGRESS_ASSERT(heap_watch(0U) == 0U, "sound heap");
+    nvs_mock_reset();
+    (void)nvs_init();
+    (void)nvs_set_u32("rwheap", 7U);
+
+    uint8_t *a = (uint8_t *)wifi_osi_malloc(16U);
+    void *b = wifi_osi_malloc(16U);
+    uint32_t before = wifi_os_adapter_host_restarts();
+    memset(a, 0x41, 16U + 2U * sizeof(size_t));      /* size and link of the next block, not its magic */
+    REGRESS_ASSERT(wifi_osi_malloc(16U) == NULL, "a broken link is not followed");
+    REGRESS_ASSERT(wifi_os_adapter_host_restarts() == before, "no reset inside the allocator");
+    REGRESS_ASSERT(heap_watch(WIFI_HEAP_RESTART_MIN_UPTIME_US - 1U) == 0U, "time for the console after a boot");
+    REGRESS_ASSERT(nvs_commit_pending() && heap_watch(1U) == 1U && !nvs_commit_pending(),
+                   "then a restart, with the pending setting saved");
+
+    /* Found when a block is freed, too */
+    wifi_os_adapter_init();
+    a = (uint8_t *)wifi_osi_malloc(16U);
+    b = wifi_osi_malloc(16U);
+    void *c = wifi_osi_malloc(16U);
+    memset(b, 0x41, 16U + sizeof(size_t));
+    wifi_osi_free(a);
+    REGRESS_ASSERT(heap_watch(1000U) == 1U, "damage found by a free");
+    (void)c;
+    wifi_os_adapter_init();
+    REGRESS_ASSERT(heap_watch(1000U) == 0U, "a new heap is sound");
+    nvs_mock_reset();
+    (void)nvs_init();
+}
+
+static void test_heap_exhaustion_restarts(void)
+{
+    const uint64_t sec = 1000000ULL;
+    uint32_t restarts = 0U;
+
+    /* A page load: many refusals at once, then the buffers are free again; the next one much later */
+    for (uint32_t burst = 0U; burst < 3U; burst++)
+    {
+        uint32_t n = heap_fill();
+        for (uint32_t i = 0U; i < 500U; i++)
+        {
+            REGRESS_ASSERT(wifi_osi_malloc(HEAP_BUF) == NULL, "full");
+            restarts += heap_watch(sec / 50U);
+        }
+        for (uint32_t i = 0U; i < n; i++)
+        {
+            wifi_osi_free(s_heap_buf[i]);
+        }
+        restarts += heap_watch(600U * sec);
+    }
+    REGRESS_ASSERT(restarts == 0U, "bursts are survived");
+
+    /* An hour of load at the limit: refused all the time, but buffers come and go */
+    uint32_t n = heap_fill();
+    for (uint32_t i = 0U; i < 36000U; i++)
+    {
+        restarts += (wifi_osi_malloc(HEAP_BUF) != NULL) ? 1U : 0U;
+        if (i % 50U == 0U)
+        {
+            wifi_osi_free(s_heap_buf[i % n]);
+            s_heap_buf[i % n] = wifi_osi_malloc(HEAP_BUF);
+        }
+        restarts += heap_watch(sec / 10U);
+    }
+    REGRESS_ASSERT(restarts == 0U, "a busy heap is not a stuck one");
+
+    /* Requests that fit beside nothing but an empty heap say nothing about it */
+    for (uint32_t i = 0U; i < 10U; i++)
+    {
+        (void)wifi_osi_malloc(8192U);
+        restarts += heap_watch(300U * sec);
+    }
+    REGRESS_ASSERT(restarts == 0U, "large requests are ignored");
+
+    /* Never freed. Small requests still work, somebody needs a frame buffer every six minutes only */
+    (void)heap_fill();
+    restarts += heap_watch(3600U * sec);
+    REGRESS_ASSERT(restarts == 0U, "refused once, then nobody asked: no reason to restart");
+    void *small = wifi_osi_malloc(40U);
+    REGRESS_ASSERT(small != NULL, "a small one fits");
+    wifi_osi_free(small);
+    restarts += heap_watch(0U);
+    REGRESS_ASSERT(restarts == 0U, "and is no failure");
+    REGRESS_ASSERT(wifi_osi_malloc(HEAP_BUF) == NULL && heap_watch(0U) == 1U, "still refused: restart");
+
+    /* The same with failures all the time: not before WIFI_HEAP_STUCK_US */
+    (void)heap_fill();
+    uint32_t secs = 0U;
+    while (secs < 1000U && restarts == 0U)
+    {
+        (void)wifi_osi_malloc(HEAP_BUF + 8U * (secs % 4U));
+        restarts += heap_watch(sec);
+        secs++;
+    }
+    REGRESS_ASSERT(restarts == 1U && secs >= WIFI_HEAP_STUCK_US / sec && secs <= WIFI_HEAP_STUCK_US / sec + 5U,
+                   "a full heap restarts after the limit");
+    wifi_os_adapter_init();
+}
+
 /* The SPI flash pins, the USB pins and pins that do not exist are refused */
 static void test_gpio_flash_pins(void)
 {
@@ -905,6 +1035,8 @@ void regress_wifi(void)
     test_ssid_printable();
     test_health_verdict();
     test_oom_message_with_interrupts_on();
+    test_heap_damage_restarts();
+    test_heap_exhaustion_restarts();
     test_gpio_flash_pins();
     test_driver_errors();
     test_init_failure_resets();

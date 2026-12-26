@@ -31,6 +31,7 @@
 #include "wpa2_client.h"
 #include "wpa_ie.h"
 #include "wpa_driver.h"
+#include "nvs.h"
 
 /* ========================================================================= */
 /* 1. Deterministic Static Memory Arena for Wi-Fi Subsystem (60 KB)          */
@@ -57,6 +58,19 @@ static uint32_t s_timer_peak = 0U;
 static uint32_t s_timer_full = 0U;
 static void wifi_timer_invalidate_handle(void *ptr);
 
+/* Requests the heap could not serve, by size class. The heap is stuck when a request fails and one of
+ * that size failed WIFI_HEAP_STUCK_US ago, and no free block in between was large enough for it: a
+ * page load never does that, because its buffers are freed again and again, while failures of a
+ * full heap do, however seldom somebody asks. Set here, acted on by wifi_os_adapter_watch_task() */
+typedef struct {
+    size_t   size;            /* smallest request refused since (0: none) */
+    uint64_t since_us;
+} wifi_heap_refused_t;
+
+static wifi_heap_refused_t s_heap_refused[WIFI_HEAP_CLASSES];
+static bool s_heap_stuck = false;
+static bool s_heap_corrupt = false;
+
 static void wifi_heap_init(void)
 {
     s_heap_head = (wifi_block_t *)(void *)s_wifi_heap;
@@ -67,21 +81,83 @@ static void wifi_heap_init(void)
     s_allocated_bytes = 0U;
     s_peak_bytes = 0U;
     s_alloc_failures = 0U;
+    memset(s_heap_refused, 0, sizeof(s_heap_refused));
+    s_heap_stuck = false;
+    s_heap_corrupt = false;
 }
 
-static void wifi_heap_coalesce(void)
+/* The blocks lie back to back, so a header is checked before its size and link are used */
+static bool wifi_block_intact(const wifi_block_t *b)
+{
+    const uint8_t *data = (const uint8_t *)(b + 1);
+    size_t room = (size_t)(&s_wifi_heap[WIFI_HEAP_SIZE] - data);
+    if (b->magic != WIFI_BLOCK_MAGIC)
+    {
+        return false;
+    }
+    if (b->next == NULL)
+    {
+        return b->size == room;
+    }
+    return room > sizeof(wifi_block_t) && b->size <= room - sizeof(wifi_block_t) &&
+           (const uint8_t *)b->next == data + b->size;
+}
+
+/* Merges neighbouring free blocks; returns the size of the largest one */
+static size_t wifi_heap_coalesce(void)
 {
     wifi_block_t *curr = s_heap_head;
-    while (curr != NULL && curr->next != NULL)
+    size_t largest = 0U;
+    while (curr != NULL)
     {
-        if (curr->is_free && curr->next->is_free)
+        if (!wifi_block_intact(curr))
+        {
+            s_heap_corrupt = true;
+            break;
+        }
+        if (curr->is_free && curr->next != NULL && wifi_block_intact(curr->next) && curr->next->is_free)
         {
             curr->size += sizeof(wifi_block_t) + curr->next->size;
             curr->next = curr->next->next;
+            continue;
         }
-        else
+        if (curr->is_free && curr->size > largest)
         {
-            curr = curr->next;
+            largest = curr->size;
+        }
+        curr = curr->next;
+    }
+    return largest;
+}
+
+/* Interrupts off */
+static void wifi_heap_note_refused(size_t size)
+{
+    if (size > WIFI_HEAP_CLASSES * WIFI_HEAP_CLASS_BYTES)
+    {
+        return;   /* larger than any packet buffer: may never fit beside the driver's own buffers */
+    }
+    wifi_heap_refused_t *r = &s_heap_refused[(size - 1U) / WIFI_HEAP_CLASS_BYTES];
+    uint64_t now_us = systimer_get_us();
+    if (r->size == 0U || size < r->size)
+    {
+        r->size = size;
+        r->since_us = now_us;
+    }
+    else if (now_us - r->since_us >= WIFI_HEAP_STUCK_US)
+    {
+        s_heap_stuck = true;
+    }
+}
+
+/* Interrupts off; largest: the largest free block after a free */
+static void wifi_heap_note_free(size_t largest)
+{
+    for (uint32_t i = 0U; i < WIFI_HEAP_CLASSES; i++)
+    {
+        if (s_heap_refused[i].size <= largest)
+        {
+            s_heap_refused[i].size = 0U;
         }
     }
 }
@@ -109,9 +185,11 @@ void *wifi_osi_malloc(size_t size)
     /* First fit search */
     while (curr != NULL)
     {
-        if (curr->magic != WIFI_BLOCK_MAGIC)
+        if (!wifi_block_intact(curr))
         {
             uint32_t magic = curr->magic;
+            s_alloc_failures++;
+            s_heap_corrupt = true;
             interrupt_global_restore(prev_mstatus);
             console_puts("[wifi_malloc] CORRUPT: curr=0x");
             put_hex((uint32_t)(uintptr_t)curr);
@@ -132,7 +210,7 @@ void *wifi_osi_malloc(size_t size)
     if (best == NULL)
     {
         /* Coalesce adjacent free blocks and retry */
-        wifi_heap_coalesce();
+        (void)wifi_heap_coalesce();
         curr = s_heap_head;
         while (curr != NULL)
         {
@@ -149,6 +227,7 @@ void *wifi_osi_malloc(size_t size)
     {
         uint32_t used = (uint32_t)s_allocated_bytes;
         s_alloc_failures++;
+        wifi_heap_note_refused(size);
         interrupt_global_restore(prev_mstatus);
         console_puts("[wifi_malloc] OOM: need=");
         put_dec((uint32_t)size);
@@ -201,7 +280,7 @@ void wifi_osi_free(void *ptr)
         {
             s_allocated_bytes -= block->size;
         }
-        wifi_heap_coalesce();
+        wifi_heap_note_free(wifi_heap_coalesce());
     }
 
     /* Invalidate any timer tracker referencing freed memory */
@@ -278,6 +357,52 @@ void wifi_os_adapter_get_fault_stats(uint32_t *alloc_failures, uint32_t *timer_p
     if (alloc_failures != NULL) *alloc_failures = s_alloc_failures;
     if (timer_peak != NULL) *timer_peak = s_timer_peak;
     if (timer_full != NULL) *timer_full = s_timer_full;
+}
+
+#if !defined(__riscv)
+static uint32_t s_host_restarts = 0U;
+
+uint32_t wifi_os_adapter_host_restarts(void)
+{
+    return s_host_restarts;
+}
+#endif
+
+void wifi_os_adapter_restart(const char *why)
+{
+    console_puts("[wifi_os] ERROR: ");
+    console_puts(why);
+    console_puts("; restarting\r\n");
+    /* A setting that waits for its flash commit, such as the light's state, comes back after the restart */
+    (void)nvs_commit();
+#if defined(__riscv)
+    console_flush();
+    wdt_restart_system();
+#else
+    s_host_restarts++;
+#endif
+}
+
+/* Main loop only: the allocator may run in an interrupt and only leaves a note */
+static void wifi_heap_watch(uint64_t now_us)
+{
+    static bool started = false;
+    static uint64_t start_us = 0ULL;
+    if (!started)
+    {
+        started = true;
+        start_us = now_us;
+    }
+    if (wifi_get_state() == WIFI_STATE_OFF)
+    {
+        return;   /* no driver uses the heap */
+    }
+    /* Damage that comes back on every boot must leave time to use the console */
+    if ((!s_heap_corrupt && !s_heap_stuck) || now_us - start_us < WIFI_HEAP_RESTART_MIN_UPTIME_US)
+    {
+        return;
+    }
+    wifi_os_adapter_restart(s_heap_corrupt ? "the Wi-Fi heap is damaged" : "the Wi-Fi heap stays full");
 }
 
 #if defined(__riscv)
@@ -1283,16 +1408,16 @@ static int32_t task_create_pinned_to_core_wrapper(void *task_func, const char *n
 void wifi_os_adapter_watch_task(void)
 {
     static wdt_task_watch_t watch;
+    uint64_t now_us = systimer_get_us();
+    wifi_heap_watch(now_us);
     /* Not created, or ended by the blob after a failed init: nothing to watch */
     if (s_wifi_task == NULL || s_wifi_task->state == TASK_STATE_TERMINATED || s_wifi_task->state == TASK_STATE_UNUSED)
     {
         return;
     }
-    if (wdt_task_blocked(&watch, s_wifi_task_passes, systimer_get_us()))
+    if (wdt_task_blocked(&watch, s_wifi_task_passes, now_us))
     {
-        console_puts("[wifi_os] ERROR: the Wi-Fi task is blocked; restarting\r\n");
-        console_flush();
-        wdt_restart_system();
+        wifi_os_adapter_restart("the Wi-Fi task is blocked");
     }
 }
 
@@ -2159,6 +2284,11 @@ void console_puts(const char *s) { if (g_host_console_hook != NULL) g_host_conso
 void put_hex(uint32_t val) { (void)val; }
 void put_dec(uint32_t val) { (void)val; }
 void wifi_os_adapter_poll(void) {}
+void wifi_os_adapter_watch_task(void)
+{
+    uint64_t now_us = systimer_get_us();
+    wifi_heap_watch(now_us);
+}
 void wifi_os_adapter_print_timers(void) {}
 void wifi_os_adapter_register_wpa_stubs(void) {}
 static void wifi_timer_invalidate_handle(void *ptr) { (void)ptr; }

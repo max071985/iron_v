@@ -865,11 +865,24 @@ const uint8_t *wifi_host_last_tx(uint16_t *out_len, wifi_tx_if_t *out_ifx)
 }
 #endif
 
+/* Called by the main loop and by wifi_os_adapter_poll(), which also runs in the blob's task and in its
+ * waits. An answer sent from net_input() may wait and let the other task run: a second drain would
+ * then handle the frame in progress again and release its slot twice, which leaves the head of the
+ * queue out of step for good. The tasks are cooperative, so a plain flag is enough. */
+static bool s_rx_draining = false;
+
 void wifi_poll_rx_traffic(void)
 {
+    if (s_rx_draining)
+    {
+        return;   /* the drain in progress takes what is queued, the next main-loop pass what is left */
+    }
+    s_rx_draining = true;
+
     net_packet_t *pkt = NULL;
     uint16_t len = 0U;
-    while (wifi_rx_poll(&pkt, &len) == WIFI_OK)
+    /* One queue length per call: frames that keep arriving must not hold up the main loop */
+    for (uint32_t n = 0U; n < PACKET_RING_COUNT && wifi_rx_poll(&pkt, &len) == WIFI_OK; n++)
     {
         if (pkt != NULL && len > 0U)
         {
@@ -877,6 +890,7 @@ void wifi_poll_rx_traffic(void)
         }
         wifi_rx_release(pkt);
     }
+    s_rx_draining = false;
 }
 
 /* ========================================================================= */

@@ -736,6 +736,74 @@ static uint32_t rn_echo(uint32_t dest, uint16_t frag, net_if_t rx_if)
     return s_rn_sent;
 }
 
+/* The driver waits while it sends an answer, and the other task drains the queue meanwhile */
+static bool s_rn_rx_nested;
+
+static bool rn_nested_rx_hook(const uint8_t *frame, uint16_t len)
+{
+    (void)frame;
+    (void)len;
+    s_rn_sent++;
+    if (!s_rn_rx_nested)
+    {
+        s_rn_rx_nested = true;
+        wifi_poll_rx_traffic();
+        s_rn_rx_nested = false;
+    }
+    return true;
+}
+
+static uint32_t s_rn_flood;     /* frames that still arrive, one per answer */
+
+static bool rn_flood_hook(const uint8_t *frame, uint16_t len)
+{
+    (void)frame;
+    (void)len;
+    s_rn_sent++;
+    if (s_rn_flood > 0U)
+    {
+        s_rn_flood--;
+        (void)wifi_host_rx_push(WIFI_TX_IF_STA, s_rn_frame, ETH_HDR_LEN + IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN);
+    }
+    return true;
+}
+
+static void rn_rx_reentry(void)
+{
+    const uint16_t len = ETH_HDR_LEN + IPV4_MIN_HDR_LEN + ICMP_MIN_HDR_LEN;
+    wifi_telemetry_t t;
+    (void)net_set_ip(RN_OUR_IP, 0xFFFFFF00U, RN_GW_IP);
+    (void)rn_echo(RN_OUR_IP, 0U, NET_IF_STA);       /* leaves the echo request in s_rn_frame */
+    wifi_poll_rx_traffic();
+    wifi_host_set_tx_hook(rn_nested_rx_hook);
+    for (uint32_t round = 0U; round < 2U * PACKET_RING_COUNT; round++)
+    {
+        s_rn_sent = 0U;
+        for (uint32_t i = 0U; i < 3U; i++)
+        {
+            REGRESS_ASSERT(wifi_host_rx_push(WIFI_TX_IF_STA, s_rn_frame, len), "queue has room");
+        }
+        wifi_poll_rx_traffic();
+        (void)wifi_get_telemetry(&t);
+        REGRESS_ASSERT(s_rn_sent == 3U, "each frame handled once, none left behind");
+        REGRESS_ASSERT(t.rx_ring_head == t.rx_ring_tail && t.rx_ring_queued == 0U, "queue still in step");
+    }
+
+    /* Frames that arrive as fast as they are answered do not keep the caller for ever */
+    wifi_host_set_tx_hook(rn_flood_hook);
+    s_rn_sent = 0U;
+    s_rn_flood = 10U * PACKET_RING_COUNT;
+    (void)wifi_host_rx_push(WIFI_TX_IF_STA, s_rn_frame, len);
+    wifi_poll_rx_traffic();
+    REGRESS_ASSERT(s_rn_sent == PACKET_RING_COUNT, "one queue length per call");
+    for (uint32_t i = 0U; i < 10U; i++)
+    {
+        wifi_poll_rx_traffic();
+    }
+    REGRESS_ASSERT(s_rn_sent == 10U * PACKET_RING_COUNT + 1U, "the rest on the next passes");
+    wifi_host_set_tx_hook(NULL);
+}
+
 /* Header checks of net_input(): each frame is an echo request or datagram with one thing wrong */
 static net_status_t rn_ip_bad(uint8_t ver_ihl, uint16_t total_len, uint16_t checksum_xor, uint16_t frame_len)
 {
@@ -1426,6 +1494,7 @@ void regress_net(void)
 
     rn_destination();
     rn_ip_header();
+    rn_rx_reentry();
     rn_speedtest_sources();
     rn_arp_learning();
     rn_arp_table();

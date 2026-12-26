@@ -425,6 +425,140 @@ static void regress_nvs_wear_limit(void)
     nvs_set_commit_gate(NULL);
 }
 
+/* A replaced password must not stay readable in the other sectors */
+static void regress_nvs_secret_change(void)
+{
+    static const char *const keys[] = { "wifi_pass", "mqtt_pass" };
+    for (uint32_t k = 0U; k < 2U; k++)
+    {
+        old_board(9U);
+        (void)nvs_set_str(keys[k], "first-secret");
+        (void)nvs_commit();
+        (void)nvs_set_str(keys[k], "second-secret");
+        nvs_tick(SECOND_US);
+        (void)ticks(SECOND_US, 2U * SECTORS, 1U);
+        REGRESS_ASSERT(!flash_contains("first-secret") && str_is(keys[k], "second-secret"),
+                       "no copy of the replaced password is left");
+        nvs_mock_reboot();
+        REGRESS_ASSERT(str_is(keys[k], "second-secret") && str_is("wifi_ssid", "HomeNet"), "the live copy stays");
+    }
+
+    /* Nothing else starts an erasing: a new password, another value, a change undone in time */
+    old_board(9U);
+    (void)nvs_set_str("mqtt_pass", "first-secret");
+    (void)nvs_set_u32("light", 8U);
+    (void)nvs_commit();
+    settle();
+    REGRESS_ASSERT(erases() == 1U, "no erasing for a first password or an ordinary value");
+    (void)nvs_set_str("wifi_pass", "unproven-pass");
+    (void)nvs_set_str("wifi_pass", "goodpass1");
+    (void)nvs_commit();
+    settle();
+    REGRESS_ASSERT(erases() == 1U && !nvs_commit_pending(), "an undone password change writes nothing");
+
+    /* A commit that fails, then the change is undone: the failed copy does not keep the password */
+    (void)nvs_set_str("wifi_pass", "leaked-pass");
+    nvs_mock_fail(NVS_MOCK_READ, 0U);
+    (void)nvs_commit();
+    nvs_mock_clear_faults();
+    (void)nvs_set_str("wifi_pass", "goodpass1");
+    REGRESS_ASSERT(nvs_commit() == NVS_OK, "written again");
+    settle();
+    REGRESS_ASSERT(!flash_contains("leaked-pass"), "the password of the failed copy is gone");
+
+    /* Power lost after any number of the erases, the last one torn: the next boot finishes */
+    fill_rotation();
+    (void)nvs_set_str("wifi_pass", "newpass22");
+    (void)nvs_commit();
+    image_save();
+    bool left = false;
+    for (uint32_t cut = 0U; cut < SECTORS; cut++)
+    {
+        image_load();
+        nvs_mock_power_cut(cut);
+        settle();
+        nvs_mock_reboot();
+        settle();
+        left = left || flash_contains("goodpass1") || !str_is("wifi_pass", "newpass22") ||
+               !str_is("wifi_ssid", "HomeNet");
+    }
+    REGRESS_ASSERT(!left, "an interrupted erasing after a password change resumes at boot");
+
+    /* Power cut during the commit that replaces the password */
+    fill_rotation();
+    image_save();
+    bool done = false;
+    bool torn = false;
+    for (uint32_t budget = 0U; budget < NVS_FLASH_SECTOR_SIZE && !done; budget++)
+    {
+        image_load();
+        (void)nvs_set_str("wifi_pass", "newpass22");
+        nvs_mock_power_cut(budget);
+        done = (nvs_commit() == NVS_OK);
+        nvs_mock_reboot();
+        settle();
+        torn = torn || !(str_is("wifi_pass", "newpass22") ? !flash_contains("goodpass1")
+                                                          : (!done && str_is("wifi_pass", "goodpass1")));
+    }
+    REGRESS_ASSERT(done && !torn, "old password, or the new one and no old copy");
+}
+
+/* Erasing passes are limited too: later, never forgotten */
+static void regress_nvs_scrub_limit(void)
+{
+    static const char *const pass[] = { "secret-zero", "secret-one", "secret-two", "secret-three" };
+    fill_rotation();
+    (void)nvs_set_str("mqtt_pass", pass[0]);
+    (void)nvs_commit();
+    nvs_mock_reboot();
+    uint64_t t = SECOND_US;
+    for (uint32_t i = 1U; i <= NVS_SCRUB_BURST; i++)
+    {
+        (void)nvs_set_str("mqtt_pass", pass[i]);
+        t = ticks(t, 2U * SECTORS, 1U);
+        REGRESS_ASSERT(!flash_contains(pass[i - 1U]), "the first password changes are erased at once");
+    }
+    (void)nvs_set_str("mqtt_pass", pass[3]);
+    t = ticks(t, 2U * SECTORS, 1U);
+    REGRESS_ASSERT(!nvs_commit_pending() && flash_contains(pass[2]), "the next one waits for its erasing");
+
+    image_save();
+    image_load();                                    /* a restart while it waits */
+    settle();
+    REGRESS_ASSERT(!flash_contains(pass[2]) && str_is("mqtt_pass", pass[3]), "a restart does not forget it");
+
+    image_load();
+    nvs_mock_reboot();
+    /* The same state without a restart: spend the passes again, then wait */
+    t = SECOND_US;
+    for (uint32_t i = 0U; i < NVS_SCRUB_BURST + 1U; i++)
+    {
+        (void)nvs_set_str("mqtt_pass", pass[i]);
+        t = ticks(t, 2U * SECTORS, 1U);
+    }
+    REGRESS_ASSERT(flash_contains(pass[NVS_SCRUB_BURST - 1U]), "waiting");
+    t = ticks(t, 2U * SECTORS, NVS_SCRUB_INTERVAL_US / SECTORS);
+    REGRESS_ASSERT(!flash_contains(pass[NVS_SCRUB_BURST - 1U]), "erased when the interval is over");
+
+    /* nvs_erase_all is the operator's: its old copies go now, however many passes were spent */
+    (void)nvs_set_str("mqtt_pass", pass[3]);
+    (void)nvs_commit();
+    REGRESS_ASSERT(nvs_erase_all() == NVS_OK, "format");
+    (void)ticks(t, 2U * SECTORS, 1U);
+    REGRESS_ASSERT(!flash_contains("secret-"), "format erases at once");
+
+    /* A password changed without end: bounded erases, and the erasing still happens */
+    fill_rotation();
+    (void)nvs_set_str("mqtt_pass", "first-secret");
+    (void)nvs_commit();
+    nvs_mock_reboot();
+    t = churn("mqtt_pass", SECOND_US, DAY_SECONDS);
+    const uint32_t commits = DAY_SECONDS * SECOND_US / NVS_COMMIT_REFILL_US + NVS_COMMIT_BURST;
+    const uint32_t passes = DAY_SECONDS * SECOND_US / NVS_SCRUB_INTERVAL_US + NVS_SCRUB_BURST;
+    REGRESS_ASSERT(erases() <= commits + passes * SECTORS, "erases stay within the two limits");
+    REGRESS_ASSERT(!flash_contains("first-secret"), "old copies are erased although changes never stop");
+}
+
 static void regress_nvs_rotation(void)
 {
     fill_rotation();
@@ -726,6 +860,8 @@ void regress_storage(void)
     regress_nvs_rotation();
     regress_nvs_scrub();
     regress_nvs_wear_limit();
+    regress_nvs_secret_change();
+    regress_nvs_scrub_limit();
     regress_nvs_failed_commit();
     regress_nvs_entry_bounds();
     regress_light_save_interval();

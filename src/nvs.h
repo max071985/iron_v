@@ -9,8 +9,9 @@
  * Commits rotate over the first NVS_SECTOR_COUNT 4 KB sectors of the 448 KB partition at 0x00790000,
  * so a power cut leaves either the old or the new store, and each sector sees one erase in
  * NVS_SECTOR_COUNT commits. Boot erases nothing; a settings change erases one sector. After a
- * deletion or nvs_erase_all(), nvs_tick() also erases every other used sector, one per call (an
- * interrupted pass resumes at the next boot), so no old copy of the deleted value remains.
+ * deletion, a changed password or nvs_erase_all(), nvs_tick() also erases every other used sector,
+ * one per call (an interrupted pass resumes at the next boot), so no old copy of the value remains.
+ * nvs_tick() limits how often it writes and erases (NVS_COMMIT_BURST, NVS_SCRUB_BURST).
  *
  * Downgrading: firmware from before the rotation reads only the first sector (or the first two) and
  * may find no settings or old ones; Wi-Fi may have to be set up again. Upgrading once more can bring
@@ -72,12 +73,18 @@ typedef enum {
  * the gate (provisioning: a Wi-Fi join in flight) is busy, unless a change has waited this long */
 #define NVS_COMMIT_MAX_HOLD_US  (60000000ULL)
 
-/* Flash wear limit of nvs_tick(), so that no caller (a request repeated over the network) can wear
- * the sectors out: NVS_COMMIT_BURST commits at once, then one per NVS_COMMIT_REFILL_US. A change
- * that has to wait stays in RAM and the last value wins. nvs_commit(), nvs_erase_all() and snapshot
- * restore write at once and are not counted: only the serial console reaches them. */
+/* Flash wear limits of nvs_tick(), so that no caller (a request repeated over the network) can wear
+ * the sectors out. Commits: NVS_COMMIT_BURST at once, then one per NVS_COMMIT_REFILL_US; a change
+ * that has to wait stays in RAM and the last value wins. Passes that erase the older copies:
+ * NVS_SCRUB_BURST at once, then one per NVS_SCRUB_INTERVAL_US. Worst case per sector and day:
+ * 1440 commits / 32 sectors = 45 erases, plus one for each of 4 passes = 49, so 100,000 erases
+ * last 2040 days, about 5.6 years of non-stop changes. A restart refills both buckets.
+ * nvs_commit(), nvs_erase_all() and snapshot restore write at once and are not counted: only the
+ * serial console reaches them. */
 #define NVS_COMMIT_BURST        (8U)
 #define NVS_COMMIT_REFILL_US    (60000000ULL)
+#define NVS_SCRUB_BURST         (2U)
+#define NVS_SCRUB_INTERVAL_US   (21600000000ULL)   /* 6 hours */
 
 #define GOLDEN_MASTER_MAGIC     (0x5A5A5A5AU)  /* Golden Seal Verification Marker */
 

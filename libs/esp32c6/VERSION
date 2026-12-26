@@ -2,15 +2,19 @@ Espressif ESP32-C6 closed-source radio libraries, vendored unmodified.
 
 libnet80211.a, libpp.a, libcore.a
   Source:  https://github.com/espressif/esp32-wifi-lib
-  Commit:  dda243ecef8005c7499448569b3800ebe462fb2b (master, 2026-09-04)
-           "feat(coex): support phy grant protect (5c2a13a4)"
-  Build ID printed at boot: "wifi firmware version: 5c2a13a"
+  Commit:  4106ca55b77810f8cd91a963e712996912233744 (master, 2026-11-27)
+           "fix(wifi): drop A-MSDU subframes longer than received (7d0115f7)"
+  Pinned by ESP-IDF a015a6c695f083f842a813c1777374c60491f87c (master, 2026-11-27).
+  ld/rom/*.ld and the layouts in src/wifi_vendor_types.h match that revision:
+  update them together with these libraries.
+  Build ID printed at boot: "wifi firmware version: 7d0115f"
 
 libphy.a, libbtbb.a  (libbtbb.a is kept for provenance but not linked: no
                       BLE in this build and libphy needs none of its objects)
   Source:  https://github.com/espressif/esp-phy-lib
-  Commit:  5695f4f38108658bc4a33e4712c1ebcb34911434 (2026-07-22)
-           "C6 phy_version: 345, 552b044, Jul 14 2026"
+  Commit:  65cc4d05b72ed6ae99beecd64950474054a09764 (2026-11-13)
+           "C6 H2 add coex protect", C6 phy_version: 346, aaf0a2f, Oct 27 2026
+  Pinned by the same ESP-IDF revision as the Wi-Fi libraries.
 
 License: Apache License 2.0, copied unmodified to LICENSE from both source
 repositories (byte-identical at the commits above).

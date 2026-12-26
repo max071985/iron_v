@@ -1619,6 +1619,22 @@ static int32_t event_post_wrapper(const char *event_base, int32_t event_id, void
     return esp_event_send_internal(event_base, event_id, event_data, event_data_size, ticks_to_wait);
 }
 
+/* The libraries' log lines. mini_vsnprintf() does not know '*' (width or precision taken from the
+ * arguments); it would read the wrong argument for every later conversion and load through one in
+ * %s. The libraries have one such debug line ("ssid=%.*s, channel=%d, ... type=%s"): print it raw. */
+static void blob_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap)
+{
+    for (const char *p = fmt; p != NULL && *p != '\0'; p++)
+    {
+        if (p[0] == '%' && (p[1] == '*' || (p[1] == '.' && p[2] == '*')))
+        {
+            mini_snprintf(buf, size, "%s", fmt);
+            return;
+        }
+    }
+    mini_vsnprintf(buf, size, fmt, ap);
+}
+
 static void log_writev_wrapper(unsigned int level, const char *tag, const char *format, va_list args)
 {
     (void)level;
@@ -1629,7 +1645,7 @@ static void log_writev_wrapper(unsigned int level, const char *tag, const char *
         console_puts("] ");
     }
     char log_buf[256];
-    mini_vsnprintf(log_buf, sizeof(log_buf), format, args);
+    blob_vsnprintf(log_buf, sizeof(log_buf), format, args);
     console_puts(log_buf);
 }
 
@@ -1874,7 +1890,7 @@ int net80211_printf(const char *fmt, ...)
     va_list ap;
     va_start(ap, fmt);
     char buf[256];
-    mini_vsnprintf(buf, sizeof(buf), fmt, ap);
+    blob_vsnprintf(buf, sizeof(buf), fmt, ap);
     console_puts(buf);
     va_end(ap);
     return 0;
@@ -1885,7 +1901,7 @@ int phy_printf(const char *fmt, ...)
     va_list ap;
     va_start(ap, fmt);
     char buf[256];
-    mini_vsnprintf(buf, sizeof(buf), fmt, ap);
+    blob_vsnprintf(buf, sizeof(buf), fmt, ap);
     console_puts(buf);
     va_end(ap);
     return 0;
@@ -1896,7 +1912,7 @@ int pp_printf(const char *fmt, ...)
     va_list ap;
     va_start(ap, fmt);
     char buf[256];
-    mini_vsnprintf(buf, sizeof(buf), fmt, ap);
+    blob_vsnprintf(buf, sizeof(buf), fmt, ap);
     console_puts(buf);
     va_end(ap);
     return 0;
@@ -2044,8 +2060,13 @@ struct wpa_funcs {
     int (*wpa_parse_wpa_ie_scan_only)(const uint8_t *wpa_ie, size_t wpa_ie_len, wifi_wpa_ie_t *data);
 };
 #if defined(__riscv)
-/* Same 28 slots in the same order as ESP-IDF 66ab063a9a7f esp_wifi_driver.h */
+/* Same 28 slots in the same order as ESP-IDF a015a6c695f0 esp_wifi_driver.h */
 _Static_assert(sizeof(struct wpa_funcs) == 112U, "struct wpa_funcs: 28 callbacks");
+_Static_assert(offsetof(struct wpa_funcs, wpa_sta_rx_eapol) == 20U && offsetof(struct wpa_funcs, wpa_parse_wpa_ie) == 60U &&
+               offsetof(struct wpa_funcs, wpa_sta_rx_mgmt) == 84U &&
+               offsetof(struct wpa_funcs, wpa_parse_wpa_ie_scan_only) == 108U, "struct wpa_funcs order");
+_Static_assert(sizeof(wifi_wpa_ie_t) == 36U && offsetof(wifi_wpa_ie_t, mgmt_group_cipher) == 28U &&
+               offsetof(wifi_wpa_ie_t, rsnxe_capa) == 32U, "wifi_wpa_ie_t layout");
 #endif
 
 extern int esp_wifi_register_wpa_cb_internal(struct wpa_funcs *cb);

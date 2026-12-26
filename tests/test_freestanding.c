@@ -8023,6 +8023,7 @@ int main(void)
     regress_json();
     regress_mqtt();
     regress_usb();
+    regress_system();
 
     printf("======================================================================\n");
     if (g_assert_failures == 0)

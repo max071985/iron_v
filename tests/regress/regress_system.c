@@ -1,4 +1,4 @@
-/* Regression tests: crash record, crash loop delay, brownout detector, RTC watchdog timeout, OTA commands */
+/* Regression tests: crash record, crash loop delay, RTC watchdog timeout, OTA commands */
 
 /* Compile check: gpio.h before the headers that include regs/pcr.h, regs/gpio.h and regs/io_mux.h
  * (it defined the same names again; an error under -Werror). Keep these three first. */
@@ -12,8 +12,6 @@
 #include "power.h"
 #include "wdt.h"
 #include "ota.h"
-#include "regs/lp_ana.h"
-#include "regs/i2c_ana.h"
 
 #define SYS_MCAUSE_ILLEGAL      2U
 #define SYS_PC                  0x42001234U
@@ -119,38 +117,6 @@ static void test_crash_loop_delay(void)
     sys_clear_store(0U);
 }
 
-/* Register values from ESP-IDF's brownout_hal_config(): level 7, system reset, mode 1 kept */
-static void test_brownout(void)
-{
-    power_mock_brownout_t *hw = power_mock_brownout();
-    for (uint32_t master = 0U; master < 2U; master++)
-    {
-        memset(hw, 0, sizeof(*hw));
-        hw->bod_mode0 = 0x0FFC0100U;                         /* reset value (TRM register 12.81) */
-        hw->fib_enable = 0xFFFFFFFFU;
-        hw->ana_conf1 = 0x0000002DU;
-        hw->ana_conf2 = (master == 0U) ? POWER_I2C_ULP_CAL_MST_SEL_BIT : 0U;
-        hw->threshold_reg = 0xA2U;
-        REGRESS_ASSERT(power_brownout_init() == POWER_OK, "brownout set up");
-        REGRESS_ASSERT(hw->threshold_reg == 0xA7U, "level 7, the other bits kept");
-        REGRESS_ASSERT(hw->i2c_ctrl[1U - master] == 0U, "only the selected I2C master is used");
-        REGRESS_ASSERT(hw->ana_conf1_at_transfer == 0x00FFFEFFU && hw->ana_conf1 == 0x0000002DU,
-                       "slave selected for the transfer, selection put back");
-        REGRESS_ASSERT(hw->bod_mode0 == 0xEFFC02C0U, "mode 0: on, system reset, waits 2 and 1023");
-        REGRESS_ASSERT(hw->bod_mode1 == LP_ANA_BOD_MODE1_CNTL_BOD_MODE1_RESET_ENA_M && hw->fib_enable == 0xFFFFFFFDU,
-                       "mode 1 stays on under software control");
-    }
-
-    memset(hw, 0, sizeof(*hw));
-    hw->ana_conf1 = 0x0000002DU;
-    hw->bod_mode0 = 0x0FFC0100U;
-    hw->fib_enable = 0xFFFFFFFFU;
-    hw->stuck = true;
-    REGRESS_ASSERT(power_brownout_init() == POWER_ERR_TIMEOUT, "a stuck I2C master ends the wait");
-    REGRESS_ASSERT(hw->bod_mode0 == 0x0FFC0100U && hw->bod_mode1 == 0U && hw->fib_enable == 0xFFFFFFFFU &&
-                   hw->ana_conf1 == 0x0000002DU, "and leaves the detector as it was");
-}
-
 /* The backup must not fire before TIMG0, whatever the slow clock's tolerance */
 static void test_rtc_watchdog_timeout(void)
 {
@@ -186,7 +152,6 @@ void regress_system(void)
     printf("  [TEST] regressions: system...\n");
     test_crash_record();
     test_crash_loop_delay();
-    test_brownout();
     test_rtc_watchdog_timeout();
     test_ota_commands_refuse();
 }

@@ -34,7 +34,7 @@ void wifi_os_adapter_init(void);
 void wifi_os_adapter_poll(void);
 void wifi_os_adapter_print_timers(void);
 /* Main loop, after its task_yield(): restarts the chip when the blob's task is blocked for good or its
- * heap is damaged or stuck */
+ * heap is damaged or stuck, and later after a failed driver init */
 void wifi_os_adapter_watch_task(void);
 /* Main loop only: says why on the console, commits pending settings and resets the chip */
 void wifi_os_adapter_restart(const char *why);

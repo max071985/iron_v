@@ -816,6 +816,43 @@ static void test_init_failure_resets(void)
                    "success clears it");
 }
 
+/* After these resets the board tries again, seldom enough to be used without Wi-Fi in between */
+static void test_init_failure_late_retry(void)
+{
+    const uint64_t minute = 60000000ULL;
+    static const uint32_t wait_min[] = {15U, 30U, 60U, 120U, 240U, 240U, 240U};
+    (void)power_write_retained_store(WIFI_INIT_RESET_STORE, WIFI_INIT_RESET_MAGIC | WIFI_INIT_MAX_RESETS);
+    for (uint32_t i = 0U; i < sizeof(wait_min) / sizeof(wait_min[0]); i++)
+    {
+        uint32_t before = wifi_host_init_resets();
+        wifi_host_set_driver_errors(0x101, 0);          /* the board has reset */
+        REGRESS_ASSERT(wifi_init() == WIFI_ERR_DRIVER, "init fails again");
+        wifi_os_adapter_watch_task();
+        host_clock_advance_us(wait_min[i] * minute - 1U);
+        wifi_os_adapter_watch_task();
+        REGRESS_ASSERT(wifi_host_init_resets() == before, "the board stays up for the whole wait");
+        host_clock_advance_us(1U);
+        wifi_os_adapter_watch_task();
+        REGRESS_ASSERT(wifi_host_init_resets() == before + 1U, "then one reset");
+    }
+
+    /* The largest count does not wrap to the quick resets */
+    (void)power_write_retained_store(WIFI_INIT_RESET_STORE, WIFI_INIT_RESET_MAGIC | WIFI_INIT_RESET_COUNT_MASK);
+    wifi_host_set_driver_errors(0x101, 0);
+    (void)wifi_init();
+    host_clock_advance_us(WIFI_INIT_RETRY_MAX_US);
+    wifi_os_adapter_watch_task();
+    REGRESS_ASSERT(power_read_retained_store(WIFI_INIT_RESET_STORE) ==
+                   (WIFI_INIT_RESET_MAGIC | WIFI_INIT_RESET_COUNT_MASK), "count stays at its end");
+
+    uint32_t before = wifi_host_init_resets();
+    wifi_host_set_driver_errors(0, 0);
+    REGRESS_ASSERT(wifi_init() == WIFI_OK && power_read_retained_store(WIFI_INIT_RESET_STORE) == 0U, "works again");
+    host_clock_advance_us(2U * WIFI_INIT_RETRY_MAX_US);
+    wifi_os_adapter_watch_task();
+    REGRESS_ASSERT(wifi_host_init_resets() == before, "a working driver is never reset");
+}
+
 /* Leaving the network does not stop the STA interface: the state must still allow the next join to send */
 static void test_stop_sta_keeps_interface(void)
 {
@@ -1040,6 +1077,7 @@ void regress_wifi(void)
     test_gpio_flash_pins();
     test_driver_errors();
     test_init_failure_resets();
+    test_init_failure_late_retry();
     test_stop_sta_keeps_interface();
     test_world_safe_channels();
     test_wait_feed_decision();

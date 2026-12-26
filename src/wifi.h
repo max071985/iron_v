@@ -41,10 +41,13 @@
 #define WIFI_SNIFFER_MAX_BEACONS_LOGGED  32U
 #define WIFI_STA_START_TIMEOUT_US        5000000ULL
 #define WIFI_STA_LEAVE_TIMEOUT_US        5000000ULL   /* disconnect event before joining another AP */
-/* A failed driver init is retried by this many software resets, then the board stays up without
- * Wi-Fi. The count is kept in LP_AON STORE2 (unused by the ROM and the blob): it survives software
- * resets and is cleared by a power cycle and by a successful init */
+/* A failed driver init is retried by this many software resets at once. Then the board stays up without
+ * Wi-Fi (console, button and light work) and resets once more after a wait, which doubles from
+ * WIFI_INIT_RETRY_MIN_US to WIFI_INIT_RETRY_MAX_US. The count is kept in LP_AON STORE2 (unused by the
+ * ROM and the blob): it survives software resets and is cleared by a power cycle and by a successful init */
 #define WIFI_INIT_MAX_RESETS             3U
+#define WIFI_INIT_RETRY_MIN_US           900000000ULL     /* 15 min */
+#define WIFI_INIT_RETRY_MAX_US           14400000000ULL   /* 4 h */
 #define WIFI_INIT_RESET_STORE            2U
 #define WIFI_INIT_RESET_MAGIC            0x57494600U     /* "WIF", count in the low byte */
 #define WIFI_INIT_RESET_COUNT_MASK       0xFFU
@@ -202,6 +205,10 @@ typedef struct {
 
 /* Core lifecycle initialization */
 wifi_status_t wifi_init(void);
+/* Main loop: the later resets after a failed wifi_init() */
+void wifi_init_retry_tick(uint64_t now_us);
+/* Wait before the next reset once `resets` were made in a row (0: at once) */
+uint64_t wifi_init_retry_delay_us(uint32_t resets);
 
 /* Packet Ring Initialization & Verification */
 wifi_status_t wifi_rx_ring_init(void);

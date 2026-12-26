@@ -395,7 +395,7 @@ static void wifi_heap_watch(uint64_t now_us)
     }
     if (wifi_get_state() == WIFI_STATE_OFF)
     {
-        return;   /* no driver uses the heap */
+        return;   /* no driver uses the heap; wifi_init_retry_tick() decides about the next try */
     }
     /* Damage that comes back on every boot must leave time to use the console */
     if ((!s_heap_corrupt && !s_heap_stuck) || now_us - start_us < WIFI_HEAP_RESTART_MIN_UPTIME_US)
@@ -1410,6 +1410,7 @@ void wifi_os_adapter_watch_task(void)
     static wdt_task_watch_t watch;
     uint64_t now_us = systimer_get_us();
     wifi_heap_watch(now_us);
+    wifi_init_retry_tick(now_us);
     /* Not created, or ended by the blob after a failed init: nothing to watch */
     if (s_wifi_task == NULL || s_wifi_task->state == TASK_STATE_TERMINATED || s_wifi_task->state == TASK_STATE_UNUSED)
     {
@@ -2288,6 +2289,7 @@ void wifi_os_adapter_watch_task(void)
 {
     uint64_t now_us = systimer_get_us();
     wifi_heap_watch(now_us);
+    wifi_init_retry_tick(now_us);
 }
 void wifi_os_adapter_print_timers(void) {}
 void wifi_os_adapter_register_wpa_stubs(void) {}

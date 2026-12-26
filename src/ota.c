@@ -833,7 +833,9 @@ void ota_print_status(void)
     ota_get_status(&rep);
 
     console_puts("================ Dual-Slot Flash OTA Telemetry ================\r\n");
-    console_puts("  Active Slot:        Slot ");
+    console_puts("  Boot Slot:          Slot 0, always: the ROM loads it and mmu_init() maps its flash.\r\n");
+    console_puts("                      The slot records below have no effect on boot.\r\n");
+    console_puts("  Active Slot Record: Slot ");
     put_dec(rep.active_slot);
     console_puts(" (Seq: ");
     put_dec(rep.active_seq);
@@ -843,7 +845,7 @@ void ota_print_status(void)
     else if (rep.active_state == OTA_STATE_ABORTED) console_puts("ABORTED)\r\n");
     else console_puts("UNKNOWN)\r\n");
 
-    console_puts("  Inactive Slot:      Slot ");
+    console_puts("  Inactive Record:    Slot ");
     put_dec(rep.inactive_slot);
     console_puts("\r\n");
 
@@ -864,9 +866,6 @@ void ota_print_status(void)
     console_puts(", Erases=");
     put_dec(rep.flash_erases);
     console_puts("\r\n");
-
-    console_puts("  Rollback Ready:     ");
-    console_puts(rep.rollback_possible ? "YES\r\n" : "NO\r\n");
     console_puts("===============================================================\r\n");
 }
 
@@ -875,9 +874,9 @@ void ota_print_partitions(void)
 {
     console_puts("================ Flash Partition Geometry (8 MB) ================\r\n");
     console_puts("  [0x000000 - 0x3C0000] (3.75 MB) Slot 0: Primary/Factory App ");
-    console_puts((s_active_slot == OTA_SLOT_0) ? "[ACTIVE]\r\n" : "[INACTIVE]\r\n");
+    console_puts((s_active_slot == OTA_SLOT_0) ? "[BOOTS, ACTIVE RECORD]\r\n" : "[BOOTS]\r\n");
     console_puts("  [0x3C0000 - 0x780000] (3.75 MB) Slot 1: Secondary/Upgrade App ");
-    console_puts((s_active_slot == OTA_SLOT_1) ? "[ACTIVE]\r\n" : "[INACTIVE]\r\n");
+    console_puts((s_active_slot == OTA_SLOT_1) ? "[ACTIVE RECORD, NEVER BOOTS]\r\n" : "[NEVER BOOTS]\r\n");
     console_puts("  [0x780000 - 0x790000] ( 64 KB)  ota_data: Redundant Control Sectors\r\n");
     console_puts("  [0x790000 - 0x800000] (448 KB)  storage:  NVS Key-Value & Config\r\n");
     console_puts("=================================================================\r\n");

@@ -4,8 +4,9 @@
  * Dual-Slot Flash OTA Firmware Upgrade & Rollback Subsystem
  * Espressif ESP32-C6 RISC-V SoC Bare-Metal Kernel Runtime
  *
- * Implements fail-safe A/B dual-slot firmware partitioning, non-destructive
- * boot header validation, rollback state machine, and MSPI Flash MMU partition swapping.
+ * Implements the A/B slot records, their rollback state machine and image header validation.
+ * Not implemented: booting Slot 1. The ROM always loads Slot 0 and mmu_init() maps its flash, so
+ * ota_switch_slot() and ota_rollback() change the records only.
  */
 
 #ifndef IRONV_OTA_H

@@ -64,7 +64,7 @@ iron-v/
 │   ├── trap_entry.S / trap.c                    # Machine-mode trap entry, exception decoding, panic dump
 │   ├── main.c                                   # Kernel initialization and main loop
 │   ├── clock.c                                  # System clock configuration (160 MHz CPU, 40 MHz APB)
-│   ├── wdt.c                                    # Watchdog supervisor (TIMG0; SWD and RTC watchdog off at boot)
+│   ├── wdt.c                                    # Watchdog supervisor (TIMG0, RTC watchdog as backup; SWD off)
 │   ├── console.c / uart.c / usb_serial.c        # Dual multiplexed console (UART0 & USB CDC-ACM)
 │   ├── arena.c / arena.h                        # Static memory allocator and linear scratchpad
 │   ├── dpc.c / dpc.h                            # Lock-free SPSC deferred procedure call ring buffer

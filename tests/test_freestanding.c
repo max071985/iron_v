@@ -980,7 +980,6 @@ static void test_power_mailbox_subsystem(void)
     /* 1. Register Address & Offset Calculation Validation (AGENTS.md rule) */
     TEST_ASSERT((uintptr_t)LP_AON_STORE_REG(0U) == (LP_AON_BASE_ADDR + LP_AON_STORE0_OFFSET), "LP_AON_STORE_REG(0) address calculation");
     TEST_ASSERT((uintptr_t)LP_AON_STORE_REG(9U) == (LP_AON_BASE_ADDR + LP_AON_STORE0_OFFSET + 36U), "LP_AON_STORE_REG(9) address calculation");
-    TEST_ASSERT((uintptr_t)PMU_SLP_HP_PERI_CONF_REG == (PMU_BASE_ADDR + PMU_SLP_HP_PERI_CONF_OFFSET), "PMU_SLP_HP_PERI_CONF_REG address calculation");
 
     /* 2. Mailbox Structure Geometry & Alignment Validation */
     TEST_ASSERT(sizeof(lp_shared_mailbox_t) == 28U, "lp_shared_mailbox_t size must be exactly 28 bytes (7 * 4 bytes)");
@@ -8031,6 +8030,7 @@ int main(void)
     regress_json();
     regress_mqtt();
     regress_usb();
+    regress_system();
 
     printf("======================================================================\n");
     if (g_assert_failures == 0)

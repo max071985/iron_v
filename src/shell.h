@@ -33,6 +33,9 @@ typedef struct {
     uint32_t wifi_alloc_failures;
     uint32_t wifi_timers_peak;   /* blob timer slots: most in use, requests refused */
     uint32_t wifi_timers_refused;
+    uint32_t last_restart_crash; /* 1 if a panic caused the last restart; its PC and return address */
+    uint32_t crash_pc;
+    uint32_t crash_ra;
 } system_health_telemetry_t;
 
 /* What makes `health` report FAIL, one bit each */
@@ -40,6 +43,7 @@ typedef struct {
 #define SHELL_HEALTH_DPC_DROPS           (1U << 1)
 #define SHELL_HEALTH_HEAP_FAILURES       (1U << 2)
 #define SHELL_HEALTH_TIMERS_REFUSED      (1U << 3)
+#define SHELL_HEALTH_CRASH               (1U << 4)   /* the last restart was a panic */
 uint32_t shell_health_problems(const system_health_telemetry_t *h);
 
 /* ========================================================================= */

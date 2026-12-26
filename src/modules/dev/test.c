@@ -3592,7 +3592,7 @@ bool test_soak_run(uint32_t cycles, uint32_t delay_ms)
     put_dec(delay_ms);
     uart_puts(" ms\r\n");
     uart_puts("  Protocols Monitored: Wi-Fi 6, 802.15.4, Coexistence\r\n");
-    uart_puts("  Supervision:        MWDT0 (1000 ms epoch) + LP WDT (SWD)\r\n");
+    uart_puts("  Supervision:        MWDT0 (1000 ms epoch) + RTC WDT\r\n");
     print_banner_line();
     uart_puts("\r\n");
 

@@ -4,10 +4,11 @@
 #include "io_constants.h"
 #include "interrupt.h"
 #include "systimer.h"
-#include "regs/lp_aon.h"
+#include "power.h"
+#include "wdt.h"
 
-/* Time to read the dump before the reset; below the 5 s watchdog timeout */
-#define PANIC_RESET_DELAY_TICKS   (3000ULL * SYSTIMER_TICKS_PER_MS)
+/* The wait before the reset can be longer than the watchdog timeouts, see power_crash_delay_ms() */
+#define PANIC_WDT_FEED_TICKS      (500ULL * SYSTIMER_TICKS_PER_MS)
 /* Polls without a counter change after which SYSTIMER is taken as stopped (panic before systimer_init) */
 #define PANIC_TIMER_STALL_POLLS   1000000U
 
@@ -70,37 +71,85 @@ void panic_print_stack_preview(const trapframe_t *tf)
     }
 }
 
-/* Software system reset, also where the watchdogs are off (Wi-Fi/PHY init). Polls only:
- * no interrupts, scheduler or flash code */
-static void __attribute__((noreturn)) panic_reset(void)
+/* Software system reset after a delay that leaves time to read the dump. Polls only: no interrupts,
+ * scheduler or flash code. The watchdogs are fed only while the timer runs, so the wait always ends. */
+static void __attribute__((noreturn)) panic_reset(uint32_t delay_ms)
 {
-    console_puts(" RESTARTING IN 3 SECONDS\r\n");
-    console_flush();
     (void)interrupt_global_save_and_disable();
 
+    uint64_t delay = (uint64_t)delay_ms * SYSTIMER_TICKS_PER_MS;
     uint64_t start = systimer_get_ticks();
     uint64_t last = start;
+    uint64_t fed = start;
     uint32_t stalled = 0U;
+    wdt_feed();
     while (stalled < PANIC_TIMER_STALL_POLLS)
     {
         uint64_t now = systimer_get_ticks();
-        if ((now - start) >= PANIC_RESET_DELAY_TICKS)
+        if ((now - start) >= delay)
         {
             break;
+        }
+        if ((now - fed) >= PANIC_WDT_FEED_TICKS)
+        {
+            wdt_feed();
+            fed = now;
         }
         stalled = (now == last) ? (stalled + 1U) : 0U;
         last = now;
     }
 
-    *LP_AON_SYS_CFG_REG |= LP_AON_SYS_CFG_HPSYS_SW_RESET_M;
-    while (1)
+    wdt_restart_system();
+}
+
+/* Last lines of the dump, then the restart */
+static void __attribute__((noreturn)) panic_restart(uint32_t crashes)
+{
+    uint32_t delay_ms = power_crash_delay_ms(crashes);
+
+    console_puts("======================================================================\r\n");
+    console_puts(" RESTARTING IN ");
+    put_dec(delay_ms / 1000U);
+    console_puts(" SECONDS (crash ");
+    put_dec(crashes);
+    console_puts(" in a row)\r\n");
+    console_puts("======================================================================\r\n");
+    console_flush();
+    panic_reset(delay_ms);
+}
+
+void panic_report_last(void)
+{
+    power_crash_t crash;
+    if (!power_crash_take(&crash))
     {
-        asm volatile("wfi");
+        return;
     }
+    console_puts("[CRASH] Last restart: crash, ");
+    console_puts(crash.interrupt ? "Interrupt" : trap_get_exception_desc(crash.cause));
+    console_puts(", PC ");
+    put_hex(crash.pc);
+    console_puts(", RA ");
+    put_hex(crash.ra);
+    console_puts(" (");
+    put_dec(crash.count);
+    console_puts(" in a row)\r\n");
 }
 
 void panic_dump(const trapframe_t *tf)
 {
+    static uint32_t s_crashes;    /* not 0: this panic hit while an earlier one was printing */
+
+    if (s_crashes != 0U)
+    {
+        /* Keep the first record and print nothing: the console may be what failed */
+        panic_reset(power_crash_delay_ms(s_crashes));
+    }
+
+    /* Before any output, so that the record exists whatever happens next */
+    s_crashes = (tf != NULL) ? power_crash_save(tf->mcause, tf->mepc, tf->ra)
+                             : power_crash_save(POWER_CRASH_NO_FRAME, 0U, 0U);
+
     console_puts("\r\n======================================================================\r\n");
     console_puts("                     !!! FATAL KERNEL PANIC !!!                       \r\n");
     console_puts("======================================================================\r\n");
@@ -108,7 +157,7 @@ void panic_dump(const trapframe_t *tf)
     if (!tf)
     {
         console_puts("Panic called with NULL trapframe.\r\n");
-        panic_reset();
+        panic_restart(s_crashes);
     }
 
     uint32_t is_interrupt = (tf->mcause & MCAUSE_INTERRUPT_FLAG) != 0U;
@@ -159,9 +208,5 @@ void panic_dump(const trapframe_t *tf)
 
     panic_print_stack_preview(tf);
 
-    console_puts("======================================================================\r\n");
-    console_puts(" SYSTEM HALTED.\r\n");
-    console_puts("======================================================================\r\n");
-
-    panic_reset();
+    panic_restart(s_crashes);
 }

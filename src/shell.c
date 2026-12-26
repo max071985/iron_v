@@ -138,6 +138,14 @@ void shell_get_health_telemetry(system_health_telemetry_t *out_telem)
     out_telem->wifi_heap_peak = (uint32_t)heap_peak;
     wifi_os_adapter_get_fault_stats(&out_telem->wifi_alloc_failures, &out_telem->wifi_timers_peak,
                                     &out_telem->wifi_timers_refused);
+
+    power_crash_t crash;
+    if (power_crash_last(&crash))
+    {
+        out_telem->last_restart_crash = 1U;
+        out_telem->crash_pc = crash.pc;
+        out_telem->crash_ra = crash.ra;
+    }
 }
 
 uint32_t shell_health_problems(const system_health_telemetry_t *h)
@@ -170,6 +178,10 @@ uint32_t shell_health_problems(const system_health_telemetry_t *h)
     if (h->wifi_timers_refused != 0U)
     {
         problems |= SHELL_HEALTH_TIMERS_REFUSED;
+    }
+    if (h->last_restart_crash != 0U)
+    {
+        problems |= SHELL_HEALTH_CRASH;
     }
     return problems;
 }
@@ -264,6 +276,14 @@ void shell_print_health(void)
         if (problems & SHELL_HEALTH_DPC_DROPS) console_puts(" DPC drops;");
         if (problems & SHELL_HEALTH_HEAP_FAILURES) console_puts(" Wi-Fi heap exhausted;");
         if (problems & SHELL_HEALTH_TIMERS_REFUSED) console_puts(" timer slots exhausted;");
+        if (problems & SHELL_HEALTH_CRASH)
+        {
+            console_puts(" last restart: crash, PC ");
+            put_hex(h.crash_pc);
+            console_puts(", RA ");
+            put_hex(h.crash_ra);
+            console_puts(";");
+        }
         console_puts("\r\n");
     }
     console_puts("=====================================================\r\n");
@@ -943,7 +963,7 @@ void shell_execute(char *input_buffer)
             ota_status_t rc = ota_mark_valid();
             if (rc == OTA_OK)
             {
-                console_puts("Current running slot marked as VALID & STABLE.\r\n");
+                console_puts("Slot record marked VALID (no effect on boot: the board always boots Slot 0).\r\n");
             }
             else
             {

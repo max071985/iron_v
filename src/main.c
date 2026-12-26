@@ -73,6 +73,9 @@ void main(void)
     /* Initialize Unified Dual-Console Layer (UART0 interrupt-driven & USB CDC-ACM) */
     console_init();
 
+    /* A panic ends in a software reset: say so instead of looking like a normal restart */
+    panic_report_last();
+
     /* Initialize Deterministic Static Arena Memory Allocator */
     arena_init();
 
@@ -171,6 +174,7 @@ void main(void)
         looptime_iter_begin(now_us);
         wdt_report_progress();
         wdt_supervisor_tick();
+        power_crash_tick(now_us);
         dpc_process_all();
         looptime_mark(LOOP_CLIENT_DPC, systimer_get_us());
         tcp_tick();

@@ -15,6 +15,11 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+/* First, because the #undef lines below only work on what is already defined: a register header
+ * included after this one would define the same names again */
+#include "regs/gpio.h"
+#include "regs/io_mux.h"
+#include "regs/pcr.h"
 
 /* ========================================================================= */
 /* Peripheral Base Addresses (TRM Table 3-3 Peripheral Memory Cartography)   */
@@ -118,11 +123,6 @@
 #define IO_MUX_PIN_CTRL_REG              IO_MUX_REG(IO_MUX_PIN_CTRL_OFFSET)
 #undef IO_MUX_DATE_REG
 #define IO_MUX_DATE_REG                  IO_MUX_REG(IO_MUX_DATE_OFFSET)
-
-#undef PCR_IOMUX_CONF_REG
-#define PCR_IOMUX_CONF_REG               PCR_REG(PCR_IOMUX_CONF_OFFSET)
-#undef PCR_IOMUX_CLK_CONF_REG
-#define PCR_IOMUX_CLK_CONF_REG           PCR_REG(PCR_IOMUX_CLK_CONF_OFFSET)
 
 /* Per-Pin Indexed Accessor Macros */
 #undef IO_MUX_GPIO_REG

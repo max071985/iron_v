@@ -3,6 +3,7 @@
 #include "utils.h"
 #include "interrupt.h"
 #include "regs/lp_aon.h"
+#include "regs/efuse.h"
 
 static wdt_supervisor_t g_wdt_supervisor = {
     .feed_interval_ms = 0,
@@ -24,6 +25,50 @@ static inline uint64_t wdt_get_systimer_ticks(void)
     return systimer_get_ticks();
 }
 
+/* RTC watchdog (RWDT) as a backup that needs no PLL. Register sequence and values as in ESP-IDF v5.4:
+ * wdt_hal_init(), wdt_hal_config_stage() and wdt_hal_enable() (components/hal/wdt_hal_iram.c and
+ * components/hal/esp32c6/include/hal/lpwdt_ll.h). Stages as in its esp_restart_noos()
+ * (components/esp_system/port/soc/esp32c6/system_internal.c): first a core reset, which keeps the
+ * LP_AON store registers, then a reset that includes the LP system if the first one did not help. */
+static void wdt_rtc_start(void)
+{
+    uint32_t delay_sel = (*EFUSE_RD_REPEAT_DATA1_REG & EFUSE_RD_REPEAT_DATA1_WDT_DELAY_SEL_M) >>
+                         EFUSE_RD_REPEAT_DATA1_WDT_DELAY_SEL_S;
+    uint32_t cfg = LP_WDT_WDTCONFIG0_WDT_STG0_V((uint32_t)WDT_ACTION_RESET_SYSTEM) |
+                   LP_WDT_WDTCONFIG0_WDT_STG1_V(WDT_RTC_ACTION_RESET_RTC) |
+                   LP_WDT_WDTCONFIG0_WDT_CPU_RESET_LENGTH_V(WDT_RTC_RESET_LENGTH) |
+                   LP_WDT_WDTCONFIG0_WDT_SYS_RESET_LENGTH_V(WDT_RTC_RESET_LENGTH) |
+                   LP_WDT_WDTCONFIG0_WDT_PROCPU_RESET_EN_M |
+                   LP_WDT_WDTCONFIG0_WDT_PAUSE_IN_SLP_M;
+
+    *RTC_WDT_WPROTECT_REG = TIMG_WDT_WKEY;
+    FENCE();
+    /* Off, the ROM's flash boot mode included (TRM §15.2.2.4). It may still be counting from before a
+     * software reset, which does not reach the LP system. */
+    *RTC_WDT_CONFIG0_REG = 0;
+    FENCE();
+    *LP_WDT_CONFIG1_REG = wdt_rtc_stage0_hold(WDT_RTC_TIMEOUT_TICKS, delay_sel);
+    *LP_WDT_CONFIG2_REG = WDT_RTC_TIMEOUT_TICKS;
+    *RTC_WDT_CONFIG0_REG = cfg;
+    FENCE();
+    *LP_WDT_WDTFEED_REG = LP_WDT_WDTFEED_RTC_WDT_FEED_M;
+    FENCE();
+    *RTC_WDT_CONFIG0_REG = cfg | LP_WDT_WDTCONFIG0_WDT_EN_M;
+    FENCE();
+    *RTC_WDT_WPROTECT_REG = 0;
+    FENCE();
+}
+
+/* Every feed of TIMG0 goes through here, so the two watchdogs cannot be fed apart */
+static void wdt_feed_hw(void)
+{
+    *TIMG0_WDTWPROTECT = TIMG_WDT_WKEY;
+    FENCE();
+    *TIMG0_WDTFEED = 1;
+    FENCE();
+    lp_wdt_feed();
+}
+
 void wdt_init(uint32_t timeout_ms)
 {
     /* Apply default timeout if 0 provided */
@@ -40,13 +85,8 @@ void wdt_init(uint32_t timeout_ms)
     *RTC_WDT_SWD_WPROTECT_REG = 0;
     FENCE();
 
-    /* 2. Stop RTC Watchdog (RWDT) and clear its flash boot protection (TRM §15.2.2.4) */
-    *RTC_WDT_WPROTECT_REG = TIMG_WDT_WKEY;
-    FENCE();
-    *RTC_WDT_CONFIG0_REG = 0;
-    FENCE();
-    *RTC_WDT_WPROTECT_REG = 0;
-    FENCE();
+    /* 2. RTC watchdog: from the ROM's flash boot protection to the backup of TIMG0 */
+    wdt_rtc_start();
 
     /* 3. Stop TIMG1 watchdog to prevent conflicting resets */
     *TIMG1_WDTWPROTECT = TIMG_WDT_WKEY;
@@ -109,17 +149,14 @@ void wdt_init(uint32_t timeout_ms)
     g_wdt_supervisor.active = 1;
     g_wdt_supervisor.total_feed_count = 1;
 
-    uart_puts("[WDT] Active windowed epoch supervisor armed (TIMG0 MWDT, SYSTIMER epoch 1000ms).\r\n");
+    uart_puts("[WDT] Active windowed epoch supervisor armed (TIMG0 MWDT, SYSTIMER epoch 1000ms; RTC WDT backup 20 s).\r\n");
 }
 
 void wdt_feed(void)
 {
     if (!g_wdt_supervisor.active) return;
 
-    *TIMG0_WDTWPROTECT = TIMG_WDT_WKEY;
-    FENCE();
-    *TIMG0_WDTFEED = 1;
-    FENCE();
+    wdt_feed_hw();
 
     if (g_wdt_supervisor.feed_count < g_wdt_supervisor.max_feeds_per_epoch)
     {
@@ -127,8 +164,6 @@ void wdt_feed(void)
     }
     g_wdt_supervisor.total_feed_count++;
     g_wdt_last_feed_ticks = wdt_get_systimer_ticks();
-
-    lp_wdt_feed();
 }
 
 void wdt_supervisor_tick(void)
@@ -143,11 +178,8 @@ void wdt_supervisor_tick(void)
         /* Check if minimum liveness feed requirement was satisfied during epoch */
         if (g_wdt_supervisor.feed_count >= WDT_MIN_FEEDS_PER_EPOCH)
         {
-            /* Healthy epoch: refresh hardware watchdog */
-            *TIMG0_WDTWPROTECT = TIMG_WDT_WKEY;
-            FENCE();
-            *TIMG0_WDTFEED = 1;
-            FENCE();
+            /* Healthy epoch: refresh the hardware watchdogs */
+            wdt_feed_hw();
             g_wdt_last_feed_ticks = current_ticks;
             g_wdt_supervisor.total_feed_count++;
         }
@@ -175,7 +207,6 @@ void wdt_feed_if_progressing(void)
     if (wdt_progress_recent(systimer_get_us(), g_wdt_progress_us))
     {
         wdt_feed();
-        lp_wdt_feed();
     }
 }
 
@@ -248,8 +279,9 @@ void lp_wdt_enable(void)
 {
     *RTC_WDT_WPROTECT_REG = TIMG_WDT_WKEY;
     FENCE();
-    *RTC_WDT_CONFIG0_REG |= LP_WDT_WDTCONFIG0_WDT_EN_M;
     *LP_WDT_WDTFEED_REG = LP_WDT_WDTFEED_RTC_WDT_FEED_M;
+    FENCE();
+    *RTC_WDT_CONFIG0_REG |= LP_WDT_WDTCONFIG0_WDT_EN_M;   /* stages and timeouts: still as wdt_init() left them */
     FENCE();
     *RTC_WDT_WPROTECT_REG = 0;
     FENCE();
@@ -258,6 +290,7 @@ void lp_wdt_enable(void)
 void wdt_restart_system(void)
 {
     (void)interrupt_global_save_and_disable();
+    lp_wdt_feed();   /* keeps counting through the reset: the next boot gets the whole timeout */
     *LP_AON_SYS_CFG_REG |= LP_AON_SYS_CFG_HPSYS_SW_RESET_M;
     while (1)
     {

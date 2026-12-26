@@ -62,6 +62,12 @@ typedef struct {
     uint32_t count;
 } nvs_sector_info_t;
 
+/* Token bucket: `tokens` uses are free at once, then one more per refill interval */
+typedef struct {
+    uint32_t tokens;
+    uint64_t since_us;          /* the next token is counted from here; follows the clock while full */
+} nvs_bucket_t;
+
 /* Static Subsystem State */
 static nvs_entry_t  s_nvs_cache[NVS_MAX_ENTRIES];
 static uint32_t     s_active_entries_count = 0U;
@@ -80,10 +86,18 @@ static nvs_commit_gate_t s_commit_gate = NULL;
 static uint32_t          s_live_sector = NVS_NO_SECTOR;
 static bool              s_read_failed = false;     /* a sector could not be read: no writes */
 static bool              s_flash_unsure = false;    /* a commit failed: flash may differ from s_flash_crc */
-/* Older copies hold deleted values. The live header says so (s_live_scrub), which lets a boot finish
- * the job; nvs_tick() looks at one sector per call. */
+/* Older copies hold a deleted value or a replaced password. s_scrub_wanted: a deletion not yet
+ * committed. s_scrub_pending: the live copy is written and its header says so, which lets a boot
+ * finish the job; nvs_tick() looks at one sector per call. */
+static bool              s_scrub_wanted = false;
 static bool              s_scrub_pending = false;
-static bool              s_live_scrub = false;
+static bool              s_scrub_paid = false;      /* this pass has its token */
+/* Entry CRCs of the passwords the live copy holds: one that is gone at a commit starts a pass */
+static uint32_t          s_flash_secrets[NVS_MAX_ENTRIES];
+static uint32_t          s_flash_secret_count = 0U;
+/* Wear limits of nvs_tick(), see NVS_COMMIT_BURST */
+static nvs_bucket_t      s_commit_bucket;
+static nvs_bucket_t      s_scrub_bucket;
 static uint32_t          s_scrub_next = 0U;
 static bool              s_scrub_failed = false;    /* a sector of this pass could not be erased */
 static uint64_t          s_scrub_wait_us = 0U;
@@ -305,6 +319,68 @@ static nvs_status_t verify_sector(uint32_t sector, const nvs_sector_hdr_t *hdr)
     return NVS_OK;
 }
 
+static void bucket_fill(nvs_bucket_t *b, uint32_t burst)
+{
+    b->tokens = burst;
+    b->since_us = 0U;
+}
+
+/* true if a token is there. Unsigned differences: right across a wrap of the clock. */
+static bool bucket_ready(nvs_bucket_t *b, uint32_t burst, uint64_t interval_us, uint64_t now_us)
+{
+    if (b->tokens < burst)
+    {
+        uint64_t earned = (now_us - b->since_us) / interval_us;
+        if (earned < (uint64_t)(burst - b->tokens))
+        {
+            b->tokens += (uint32_t)earned;
+            b->since_us += earned * interval_us;
+            return b->tokens > 0U;
+        }
+        b->tokens = burst;
+    }
+    b->since_us = now_us;
+    return true;
+}
+
+static bool entry_is_secret(const nvs_entry_t *ent)
+{
+    return nvs_key_is_secret((const char *)ent->key);
+}
+
+/* Notes the passwords of the cache, which is what the live copy now holds */
+static void remember_secrets(void)
+{
+    s_flash_secret_count = 0U;
+    for (uint32_t i = 0U; i < s_active_entries_count; i++)
+    {
+        if (entry_is_secret(&s_nvs_cache[i]))
+        {
+            s_flash_secrets[s_flash_secret_count] = s_nvs_cache[i].crc32;
+            s_flash_secret_count++;
+        }
+    }
+}
+
+/* true if a password the live copy holds has been changed or removed. Compared at commit time, so
+ * that a change undone before then costs nothing. */
+static bool secret_replaced(void)
+{
+    for (uint32_t i = 0U; i < s_flash_secret_count; i++)
+    {
+        bool kept = false;
+        for (uint32_t j = 0U; j < s_active_entries_count && !kept; j++)
+        {
+            kept = (s_nvs_cache[j].crc32 == s_flash_secrets[i]) && entry_is_secret(&s_nvs_cache[j]);
+        }
+        if (!kept)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The change stays pending; nvs_tick() retries after a growing delay */
 static nvs_status_t commit_failed(void)
 {
@@ -341,7 +417,9 @@ static nvs_status_t flush_cache_to_flash(void)
     hdr.magic = NVS_SECTOR_MAGIC;
     hdr.seq = s_sector_seq + 1U;
     hdr.entry_count = s_active_entries_count;
-    hdr.commit = commit_value(image_crc, s_scrub_pending);
+    bool new_scrub = s_scrub_wanted || secret_replaced();
+    bool scrub = s_scrub_pending || new_scrub;
+    hdr.commit = commit_value(image_crc, scrub);
     hdr.crc32 = calc_crc32(&hdr, offsetof(nvs_sector_hdr_t, crc32));
 
     /* Entries first, header last: a sector with a header is completely written */
@@ -372,7 +450,13 @@ static nvs_status_t flush_cache_to_flash(void)
     s_sector_seq = hdr.seq;
     s_flash_crc = image_crc;
     s_flash_unsure = false;
-    s_live_scrub = s_scrub_pending;
+    s_scrub_pending = scrub;
+    s_scrub_wanted = false;
+    if (new_scrub)
+    {
+        s_scrub_paid = false;
+    }
+    remember_secrets();
     s_scrub_next = 0U;
     s_scrub_failed = false;
     s_scrub_wait_us = 0U;
@@ -411,7 +495,7 @@ nvs_status_t nvs_commit(void)
     {
         return NVS_OK;
     }
-    if (!s_flash_unsure && (!s_scrub_pending || s_live_scrub) && cache_image_crc() == s_flash_crc)
+    if (!s_flash_unsure && !s_scrub_wanted && cache_image_crc() == s_flash_crc)
     {
         s_dirty = false;
         s_dirty_seen = false;
@@ -453,7 +537,8 @@ static bool sector_is_blank(uint32_t sector)
     return true;
 }
 
-/* At most one erase per call: each blocks the main loop for some 40 ms */
+/* At most one erase per call: each blocks the main loop for some 40 ms. A pass takes its token at
+ * the first sector it has to erase. */
 static void scrub_step(uint64_t now_us)
 {
     if (!s_scrub_pending || s_read_failed || now_us < s_scrub_wait_us ||
@@ -461,15 +546,28 @@ static void scrub_step(uint64_t now_us)
     {
         return;
     }
+    if (!s_scrub_paid &&
+        !bucket_ready(&s_scrub_bucket, NVS_SCRUB_BURST, NVS_SCRUB_INTERVAL_US, now_us))
+    {
+        return;   /* later; the live header keeps it pending across a restart */
+    }
     if (s_scrub_next == s_live_sector)
     {
         s_scrub_next++;
     }
     if (s_scrub_next < NVS_SECTOR_COUNT)
     {
-        if (!sector_is_blank(s_scrub_next) && flash_erase_sector(sector_offset(s_scrub_next)) != NVS_OK)
+        if (!sector_is_blank(s_scrub_next))
         {
-            s_scrub_failed = true;   /* go on: the other sectors can still be erased */
+            if (!s_scrub_paid)
+            {
+                s_scrub_paid = true;
+                s_scrub_bucket.tokens--;
+            }
+            if (flash_erase_sector(sector_offset(s_scrub_next)) != NVS_OK)
+            {
+                s_scrub_failed = true;   /* go on: the other sectors can still be erased */
+            }
         }
         s_scrub_next++;
         return;
@@ -482,6 +580,7 @@ static void scrub_step(uint64_t now_us)
         return;
     }
     s_scrub_pending = false;
+    s_scrub_paid = false;
 }
 
 void nvs_tick(uint64_t now_us)
@@ -505,8 +604,15 @@ void nvs_tick(uint64_t now_us)
         }
         if (now_us < s_retry_at_us)
         {
+            scrub_step(now_us);
             return;
         }
+    }
+    if (!bucket_ready(&s_commit_bucket, NVS_COMMIT_BURST, NVS_COMMIT_REFILL_US, now_us))
+    {
+        s_dirty_since_us = now_us;   /* the gate's time limit starts when a commit is allowed */
+        scrub_step(now_us);          /* changes that never stop must not put the erasing off */
+        return;
     }
     uint64_t held_us = now_us - s_dirty_since_us;
     bool busy = (s_commit_gate != NULL) && s_commit_gate();
@@ -522,7 +628,12 @@ void nvs_tick(uint64_t now_us)
     {
         s_stats.commit_max_hold_us = (uint32_t)held_us;
     }
+    uint32_t erases_before = s_stats.erases_count;
     (void)nvs_commit();
+    if (s_stats.erases_count != erases_before)
+    {
+        s_commit_bucket.tokens--;
+    }
 }
 
 /* Find Key in Cache */
@@ -634,8 +745,12 @@ nvs_status_t nvs_init(void)
     s_dirty_seen = false;
     s_read_failed = false;
     s_flash_unsure = false;
+    s_scrub_wanted = false;
     s_scrub_pending = false;
-    s_live_scrub = false;
+    s_scrub_paid = false;
+    s_flash_secret_count = 0U;
+    bucket_fill(&s_commit_bucket, NVS_COMMIT_BURST);
+    bucket_fill(&s_scrub_bucket, NVS_SCRUB_BURST);
     s_scrub_next = 0U;
     s_scrub_failed = false;
     s_scrub_wait_us = 0U;
@@ -669,7 +784,6 @@ nvs_status_t nvs_init(void)
     {
         s_live_sector = live;
         s_sector_seq = best.seq;
-        s_live_scrub = best.scrub;
         s_scrub_pending = best.scrub;   /* the erasing may have been interrupted */
         for (uint32_t i = 0U; i < best.count; i++)
         {
@@ -698,6 +812,7 @@ nvs_status_t nvs_init(void)
     nvs_set_u32("boot_count", boot_cnt);
     s_dirty = false;
     s_flash_crc = cache_image_crc();
+    remember_secrets();
 
     return s_read_failed ? NVS_ERR_FLASH_IO : NVS_OK;
 }
@@ -955,7 +1070,7 @@ nvs_status_t nvs_erase_key(const char *key)
 
     s_active_entries_count--;
     memset(&s_nvs_cache[s_active_entries_count], 0, sizeof(nvs_entry_t));
-    s_scrub_pending = true;   /* older copies still hold the deleted value */
+    s_scrub_wanted = true;    /* older copies still hold the deleted value */
 
     return nvs_mark_dirty();
 }
@@ -969,7 +1084,11 @@ nvs_status_t nvs_erase_all(void)
     memset(s_nvs_cache, 0, sizeof(s_nvs_cache));
     s_active_entries_count = 0U;
     s_dirty = true;
-    s_scrub_pending = true;   /* older copies still hold the old values, passwords included */
+    s_scrub_wanted = true;    /* older copies still hold the old values, passwords included */
+    if (s_scrub_bucket.tokens == 0U)
+    {
+        s_scrub_bucket.tokens = 1U;   /* the operator asked: erase them now */
+    }
     return flush_cache_to_flash();
 }
 
@@ -1029,7 +1148,7 @@ void nvs_print_stats(void)
     console_puts(" ms, Pending=");
     console_puts(s_dirty ? "yes" : "no");
     console_puts(", Erasing old copies=");
-    console_puts(s_scrub_pending ? "yes" : "no");
+    console_puts((s_scrub_wanted || s_scrub_pending) ? "yes" : "no");
     console_puts("\r\n");
     console_puts("======================================================================\r\n");
 }

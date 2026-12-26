@@ -14,6 +14,24 @@
 #define WDT_TICKS_PER_MS                1000U   /* 1000 ticks per ms at 1 MHz */
 #define WDT_RESET_LENGTH_CYCLES         3U      /* Reset pulse duration: 32 clock cycles */
 
+/* RTC watchdog (RWDT): backup for TIMG0, whose clock comes from the PLL. It counts RTC_SLOW_CLK, by
+ * default the internal RC oscillator, nominally 136 kHz (ESP-IDF v5.4, components/soc/esp32c6/include/
+ * soc/clk_tree_defs.h: SOC_CLK_RC_SLOW_FREQ_APPROX) and neither trimmed nor calibrated here. The
+ * timeout is far enough above TIMG0's 5 s that TIMG0 fires first even with that clock at twice its
+ * nominal rate. */
+#define WDT_RTC_TIMEOUT_MS              20000U
+#define WDT_RTC_CLK_HZ                  136000U
+#define WDT_RTC_TIMEOUT_TICKS           (WDT_RTC_TIMEOUT_MS / 1000U * WDT_RTC_CLK_HZ)
+#define WDT_RTC_ACTION_RESET_RTC        4U      /* RWDT only: system reset, the LP system included */
+#define WDT_RTC_RESET_LENGTH            7U      /* 3.2 us, as ESP-IDF's wdt_hal_init() */
+
+/* Stage 0 of the RWDT only: the hardware shifts the hold value left by 1 + eFuse WDT_DELAY_SEL
+ * (TRM §15.2.2.2) */
+static inline uint32_t wdt_rtc_stage0_hold(uint32_t ticks, uint32_t efuse_delay_sel)
+{
+    return ticks >> (1U + (efuse_delay_sel & 3U));
+}
+
 #include "systimer.h"
 
 /* Watchdog supervision epoch and window boundaries */
@@ -104,7 +122,7 @@ typedef struct {
 /* Initialize multi-tier watchdog supervisor with windowed epoch tracking */
 void wdt_init(uint32_t timeout_ms);
 
-/* Reload active watchdog counter within current epoch budget */
+/* Reload TIMG0 and the RTC watchdog and count the feed in the current epoch */
 void wdt_feed(void);
 
 /* Periodic supervisor tick to service watchdogs, advance epochs, and maintain liveness */
@@ -113,7 +131,7 @@ void wdt_supervisor_tick(void);
 /* Main loop only, once per iteration */
 void wdt_report_progress(void);
 
-/* For wait loops that may never end: feed both watchdogs only while the main loop progresses */
+/* For wait loops that may never end: feed the watchdogs only while the main loop progresses */
 void wdt_feed_if_progressing(void);
 
 /* Temporarily disable watchdog hardware timer */
@@ -122,12 +140,13 @@ void wdt_disable(void);
 /* Re-enable watchdog hardware timer */
 void wdt_enable(void);
 
-/* Low-power / RTC Watchdog controls (TRM §15.2-§15.3 & RF Calibration protection) */
+/* RTC watchdog alone (TRM §15.2). wdt_feed(), wdt_disable() and wdt_enable() include it. The super
+ * watchdog (§15.3) stays off. */
 void lp_wdt_feed(void);
 void lp_wdt_disable(void);
 void lp_wdt_enable(void);
 
-/* Software system reset, as after a panic; flush the console first */
+/* Software system reset, also the end of a panic; flush the console first */
 void wdt_restart_system(void) __attribute__((noreturn));
 
 /* Query supervisor telemetry */

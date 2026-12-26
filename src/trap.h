@@ -39,8 +39,11 @@ void trap_init(void);
 /* C-level trap dispatcher called from assembly vector */
 void trap_handler(trapframe_t *tf);
 
-/* Crash dump and panic routine */
+/* Records the crash (power.h), dumps the registers and restarts; does not return */
 void panic_dump(const trapframe_t *tf);
+
+/* Boot, once: prints the crash that ended the last run, if there was one */
+void panic_report_last(void);
 
 /* mcause bitfield definitions (Privileged Spec Table 3.6) */
 #define MCAUSE_INTERRUPT_FLAG    (1U << 31)

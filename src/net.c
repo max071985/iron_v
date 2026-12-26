@@ -45,6 +45,7 @@ static net_config_t s_net_config = {
 static arp_entry_t s_arp_table[ARP_TABLE_CAPACITY];
 static uint32_t s_gateway_asked_ms = 0U;   /* last who-has for the gateway from net_learn_neighbour */
 static bool s_gateway_asked = false;
+static uint32_t s_heard_ip = 0U;           /* on-link host last heard by broadcast or multicast on the STA */
 /* Sender of the datagram being handled: a reply to it needs no ARP entry (mDNS queries come by multicast) */
 static uint32_t s_reply_ip = 0U;
 static const uint8_t *s_reply_mac = NULL;
@@ -120,6 +121,7 @@ static void net_forget_neighbours(void)
 {
     memset(s_arp_table, 0, sizeof(s_arp_table));
     s_gateway_asked = false;
+    s_heard_ip = 0U;
 }
 
 net_status_t net_init(void)
@@ -565,6 +567,11 @@ net_status_t arp_process_packet(const uint8_t *in_frame, uint16_t in_len,
     {
         arp_insert(sender_ip, frame->arp.sender_mac);
     }
+    if (opcode == ARP_OPCODE_REPLY && s_net_config.ip != 0U && target_ip == s_net_config.ip &&
+        sender_ip == s_net_config.gateway)
+    {
+        s_net_telemetry.gateway_replies++;
+    }
 
     s_net_telemetry.arp_requests_rx++;
 
@@ -736,6 +743,39 @@ static void net_learn_neighbour(uint32_t sender_ip, const uint8_t *mac, net_if_t
     }
 }
 
+/* What the frames on the STA say about the link (provisioning.c looks for a dead one) */
+static void net_note_sta_frame(const uint8_t *frame, uint16_t len, uint16_t ethertype)
+{
+    const ethernet_header_t *eth = (const ethernet_header_t *)frame;
+    uint32_t sender_ip = 0U;
+    if ((eth->dest_mac[0] & 0x01U) == 0U)
+    {
+        if (ethertype == ETHERTYPE_ARP || ethertype == ETHERTYPE_IPV4)
+        {
+            s_net_telemetry.sta_rx_unicast++;
+        }
+        return;
+    }
+    if (memcmp(eth->src_mac, s_net_config.mac, ETH_ADDR_LEN) == 0)
+    {
+        return;   /* our own broadcast, repeated by the AP */
+    }
+    s_net_telemetry.sta_rx_group++;
+    if (ethertype == ETHERTYPE_ARP && len >= sizeof(arp_frame_t))
+    {
+        sender_ip = NET_NTOHL(((const arp_frame_t *)frame)->arp.sender_ip);
+    }
+    else if (ethertype == ETHERTYPE_IPV4 && len >= (ETH_HDR_LEN + IPV4_MIN_HDR_LEN))
+    {
+        sender_ip = NET_NTOHL(((const ipv4_header_t *)(frame + ETH_HDR_LEN))->src_ip);
+    }
+    if (sender_ip != 0U && sender_ip != s_net_config.ip && sender_ip != s_net_config.gateway &&
+        s_net_config.ip != 0U && net_same_subnet(sender_ip, s_net_config.ip, s_net_config.netmask))
+    {
+        s_heard_ip = sender_ip;
+    }
+}
+
 net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
 {
     if (frame == NULL || len < ETH_HDR_LEN)
@@ -749,6 +789,11 @@ net_status_t net_input(const uint8_t *frame, uint16_t len, net_if_t rx_if)
 
     const ethernet_header_t *eth = (const ethernet_header_t *)frame;
     uint16_t ethertype = NET_NTOHS(eth->ethertype);
+
+    if (rx_if == NET_IF_STA)
+    {
+        net_note_sta_frame(frame, len, ethertype);
+    }
 
     if (ethertype == ETHERTYPE_ARP)
     {
@@ -1053,6 +1098,15 @@ net_status_t net_arp_request(uint32_t target_ip)
     s_net_telemetry.tx_bytes += (uint32_t)sizeof(req);
     s_net_telemetry.arp_requests_tx++;
     return NET_OK;
+}
+
+void net_probe_link(void)
+{
+    if (s_net_config.gateway != s_net_config.ip)
+    {
+        (void)net_arp_request(s_net_config.gateway);
+    }
+    (void)net_arp_request(s_heard_ip);
 }
 
 /* ========================================================================= */

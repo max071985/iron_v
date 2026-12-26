@@ -24,6 +24,7 @@
 #include "string.h"
 #include "json_lite.h"
 #include "systimer.h"
+#include "wifi_os_adapter.h"
 
 #if defined(__riscv)
 #include "console.h"
@@ -49,6 +50,25 @@ static uint64_t                s_prov_scan_allowed_us = 0U;   /* earliest time o
 static prov_setup_info_t       s_prov_setup;                 /* button setup mode (REV-15) */
 static wifi_credentials_t      s_prov_prev;                  /* proven credentials before a portal save */
 static bool                    s_prov_replaced_joined = false; /* saved during a hand-over */
+
+/* Signs of life on the STA link; the counters are only compared for a change, so they may wrap */
+typedef struct {
+    uint64_t checked_us;
+    uint64_t life_us;          /* last sign of life, or since when we are online */
+    uint64_t online_us;        /* last join */
+    uint64_t asked_us;
+    uint32_t rx_unicast;
+    uint32_t rx_group;
+    uint32_t gateway_replies;
+    uint32_t dhcp_answers;
+    uint32_t gateway;          /* gateway that has answered ARP and is missed when it is silent (0: none) */
+    uint8_t  asked;            /* questions since its last answer */
+    uint8_t  rejoins;          /* in a row, without a sign of life */
+    bool     served;           /* DHCP or the gateway has answered on this network since the boot */
+    bool     moved;            /* since the first rejoin: broadcasts heard, or the AP went away */
+} prov_dead_t;
+
+static prov_dead_t             s_prov_dead;
 
 static void prov_rollback_unproven(void);
 static void prov_setup_start(uint64_t now_us);
@@ -697,6 +717,7 @@ provisioning_status_t provisioning_request_join(bool keep_ap)
      * (a lease from another network would only be refused) */
     wifi_link_forget();
     dhcp_client_forget();
+    memset(&s_prov_dead, 0, sizeof(s_prov_dead));
     return PROV_OK;
 }
 
@@ -835,6 +856,131 @@ static void prov_join_link_lost(uint64_t now_us)
     s_prov_join.retry_delay_us = wifi_link_next_backoff_us(s_prov_join.retry_delay_us);
 }
 
+/* The station has joined: its link has PROV_DEAD_SILENCE_US to show a sign of life */
+static void prov_dead_online(uint64_t now_us)
+{
+    s_prov_dead.online_us = now_us;
+    s_prov_dead.checked_us = now_us;
+    s_prov_dead.asked_us = now_us - PROV_DEAD_PROVE_US;   /* ask with the first address */
+    net_telemetry_t net;
+    (void)net_get_telemetry(&net);
+    s_prov_dead.rx_group = net.sta_rx_group;              /* what came before the join does not count */
+    if (s_prov_dead.rejoins == 0U)
+    {
+        s_prov_dead.life_us = now_us;
+    }
+}
+
+/*
+ * True when the AP still holds the association but nothing passes any more, or DHCP gets no answer and
+ * we have no address. Silence alone proves nothing (quiet network, a gateway that answers no ARP), so
+ * with an address the gateway must have answered before, and every host we can ask must be silent now.
+ * An address set by hand would not survive the rejoin: such a link is left alone.
+ *
+ * Restarts the board only when rejoining does not help either, for an hour, although this network has
+ * served us since the boot, and not even a broadcast arrives: then the driver may be stuck. The
+ * restart forgets who has answered, so another one needs a network that worked again in between: a
+ * router that stays off, or a network without DHCP, costs at most one.
+ */
+static bool prov_link_dead(uint64_t now_us)
+{
+    prov_dead_t *d = &s_prov_dead;
+    if (now_us - d->checked_us < PROV_DEAD_CHECK_US)
+    {
+        return false;
+    }
+    d->checked_us = now_us;
+
+    net_telemetry_t net;
+    net_config_t cfg;
+    dhcp_client_telemetry_t dhcp;
+    (void)net_get_telemetry(&net);
+    (void)net_get_config(&cfg);
+    (void)dhcp_client_get_telemetry(&dhcp);
+    bool leased = cfg.ip != 0U && (dhcp.state == DHCP_CLIENT_STATE_BOUND || dhcp.state == DHCP_CLIENT_STATE_RENEWING ||
+                                   dhcp.state == DHCP_CLIENT_STATE_REBINDING);
+    bool asking = dhcp.state == DHCP_CLIENT_STATE_REBOOTING ||
+                  (cfg.ip == 0U && (dhcp.state == DHCP_CLIENT_STATE_DISCOVERING ||
+                                    dhcp.state == DHCP_CLIENT_STATE_REQUESTING));
+
+    uint32_t dhcp_answers = dhcp.offers_received + dhcp.acks_received + dhcp.naks_received;
+    bool gateway_answered = net.gateway_replies != d->gateway_replies;
+    bool dhcp_answered = dhcp_answers != d->dhcp_answers;
+    bool reached = dhcp_answered || net.sta_rx_unicast != d->rx_unicast;
+    d->moved = d->moved || net.sta_rx_group != d->rx_group;
+    d->served = d->served || gateway_answered || dhcp_answered;
+    d->gateway_replies = net.gateway_replies;
+    d->dhcp_answers = dhcp_answers;
+    d->rx_unicast = net.sta_rx_unicast;
+    d->rx_group = net.sta_rx_group;
+    if (gateway_answered)
+    {
+        d->gateway = cfg.gateway;
+        d->asked = 0U;
+    }
+    else if (reached && d->asked >= PROV_DEAD_GATEWAY_MISSES)
+    {
+        d->gateway = 0U;   /* it is the gateway, not the link */
+    }
+    if (reached || (!leased && !asking))
+    {
+        d->life_us = now_us;
+        d->rejoins = 0U;
+    }
+
+    bool missed = leased && d->gateway != 0U && d->gateway == cfg.gateway;
+    uint64_t silent_us = now_us - d->life_us;
+    if (leased && (!missed || silent_us >= PROV_DEAD_IDLE_US) &&
+        now_us - d->asked_us >= (missed ? PROV_DEAD_PROBE_US : PROV_DEAD_PROVE_US))
+    {
+        d->asked_us = now_us;
+        d->asked = (uint8_t)((d->asked < UINT8_MAX) ? (d->asked + 1U) : UINT8_MAX);
+        net_probe_link();
+    }
+    if (!(asking && cfg.ip == 0U) && !(missed && d->asked >= PROV_DEAD_MIN_PROBES))
+    {
+        return false;
+    }
+
+    if (d->rejoins >= PROV_DEAD_RESTART_REJOINS && d->served && !d->moved &&
+        silent_us >= PROV_DEAD_RESTART_US && now_us - d->online_us >= PROV_DEAD_SILENCE_US)
+    {
+        d->served = false;
+        wifi_os_adapter_restart("joined, but nothing arrives");
+    }
+
+    uint64_t wait_us = PROV_DEAD_SILENCE_US;
+    for (uint32_t i = 0U; i < d->rejoins && wait_us < PROV_DEAD_WAIT_MAX_US; i++)
+    {
+        wait_us *= 2ULL;
+    }
+    wait_us = (wait_us < PROV_DEAD_WAIT_MAX_US) ? wait_us : PROV_DEAD_WAIT_MAX_US;
+    return now_us - ((d->rejoins == 0U) ? d->life_us : d->online_us) >= wait_us;
+}
+
+/* Leaves the dead link and joins again, any AP of the network; the address stays in use */
+static void prov_join_leave_dead(uint64_t now_us)
+{
+    console_puts("[PROV] No sign of life on the Wi-Fi link: joining again\r\n");
+    if (s_prov_dead.rejoins == 0U)
+    {
+        s_prov_dead.moved = false;
+    }
+    if (s_prov_dead.rejoins < UINT8_MAX)
+    {
+        s_prov_dead.rejoins++;
+    }
+    for (uint32_t i = 0U; i < WIFI_LINK_FAST_ATTEMPTS; i++)
+    {
+        wifi_link_on_attempt_failed(true);
+    }
+    dhcp_client_hold_lease();
+    (void)wifi_sta_end_attempt();
+    prov_join_link_lost(now_us);
+    s_prov_join.last_reason = 0U;
+    s_prov_join.dead_rejoins++;
+}
+
 /* Ends a failed attempt: a portal join gives up (SoftAP stays), a STA-only join retries with backoff */
 static void prov_join_attempt_failed(uint64_t now_us, uint16_t reason)
 {
@@ -862,6 +1008,7 @@ static void prov_join_attempt_failed(uint64_t now_us, uint16_t reason)
         s_prov_setup.idle_since_us = now_us;
         return;
     }
+    s_prov_dead.moved = true;
     wifi_link_on_attempt_failed(s_prov_join.fast_path);
     /* We own the retries: stop the blob's own (re)association attempts until the backoff ends (O-31) */
     (void)wifi_sta_end_attempt();
@@ -1129,6 +1276,7 @@ void provisioning_tick(uint64_t now_us)
                 else
                 {
                     s_prov_join.state = PROV_JOIN_ONLINE;
+                    prov_dead_online(now_us);
                 }
             }
             else if (now_us >= s_prov_join.next_event_us)
@@ -1150,6 +1298,7 @@ void provisioning_tick(uint64_t now_us)
                 if (wifi_is_sta_connected() && wifi_sta_take_over() == WIFI_OK)
                 {
                     s_prov_join.state = PROV_JOIN_ONLINE;
+                    prov_dead_online(now_us);
                     break;
                 }
                 /* The SoftAP goes all the same, and the saved network is retried as after a boot */
@@ -1169,7 +1318,12 @@ void provisioning_tick(uint64_t now_us)
             if (disconnected)
             {
                 /* Never a reboot and never the SoftAP (review 7.1) */
+                s_prov_dead.moved = true;
                 prov_join_link_lost(now_us);
+            }
+            else if (prov_link_dead(now_us))
+            {
+                prov_join_leave_dead(now_us);
             }
             break;
         case PROV_JOIN_RETRY_WAIT:
@@ -1410,6 +1564,13 @@ void provisioning_print_status(void)
     prov_u32_to_dec(s_prov_setup.restored, num, sizeof(num));
     console_puts(num);
     console_puts("\r\n");
+    console_puts(" Dead Links:   ");
+    prov_u32_to_dec(s_prov_join.dead_rejoins, num, sizeof(num));
+    console_puts(num);
+    console_puts(" rejoined, of ");
+    prov_u32_to_dec(s_prov_join.link_losses, num, sizeof(num));
+    console_puts(num);
+    console_puts(" link losses\r\n");
     console_puts(" Scans Run:    ");
     prov_u32_to_dec(s_prov_telemetry.scans_completed, num, sizeof(num));
     console_puts(num);
@@ -1801,5 +1962,6 @@ void provisioning_mock_reset(void)
     memset(&s_prov_setup, 0, sizeof(s_prov_setup));
     memset(&s_prov_prev, 0, sizeof(s_prov_prev));
     s_prov_replaced_joined = false;
+    memset(&s_prov_dead, 0, sizeof(s_prov_dead));
 }
 #endif

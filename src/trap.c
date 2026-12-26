@@ -48,7 +48,7 @@ void trap_handler(trapframe_t *tf)
             return;
         }
 
-        /* Unhandled exception: dump architectural telemetry and halt */
+        /* Unhandled exception: record it, dump the registers and restart */
         panic_dump(tf);
     }
 }

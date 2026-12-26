@@ -138,6 +138,14 @@ void shell_get_health_telemetry(system_health_telemetry_t *out_telem)
     out_telem->wifi_heap_peak = (uint32_t)heap_peak;
     wifi_os_adapter_get_fault_stats(&out_telem->wifi_alloc_failures, &out_telem->wifi_timers_peak,
                                     &out_telem->wifi_timers_refused);
+
+    power_crash_t crash;
+    if (power_crash_last(&crash))
+    {
+        out_telem->last_restart_crash = 1U;
+        out_telem->crash_pc = crash.pc;
+        out_telem->crash_ra = crash.ra;
+    }
 }
 
 uint32_t shell_health_problems(const system_health_telemetry_t *h)
@@ -170,6 +178,10 @@ uint32_t shell_health_problems(const system_health_telemetry_t *h)
     if (h->wifi_timers_refused != 0U)
     {
         problems |= SHELL_HEALTH_TIMERS_REFUSED;
+    }
+    if (h->last_restart_crash != 0U)
+    {
+        problems |= SHELL_HEALTH_CRASH;
     }
     return problems;
 }
@@ -264,6 +276,14 @@ void shell_print_health(void)
         if (problems & SHELL_HEALTH_DPC_DROPS) console_puts(" DPC drops;");
         if (problems & SHELL_HEALTH_HEAP_FAILURES) console_puts(" Wi-Fi heap exhausted;");
         if (problems & SHELL_HEALTH_TIMERS_REFUSED) console_puts(" timer slots exhausted;");
+        if (problems & SHELL_HEALTH_CRASH)
+        {
+            console_puts(" last restart: crash, PC ");
+            put_hex(h.crash_pc);
+            console_puts(", RA ");
+            put_hex(h.crash_ra);
+            console_puts(";");
+        }
         console_puts("\r\n");
     }
     console_puts("=====================================================\r\n");
@@ -310,7 +330,7 @@ void shell_print_help(void)
     console_puts("  arena               - Show static memory arena allocation telemetry\r\n");
     console_puts("  mem [reset]         - RAM budget: layout and buffer peaks (reset: restart the peaks)\r\n");
     console_puts("  lp [status|start|stop] - Show or control LP core coprocessor\r\n");
-    console_puts("  power [status|mode|sample|store] - Show or control power management & shared mailbox\r\n");
+    console_puts("  power [status|mode|sample|store] - Power mode record (no sleep yet), LP mailbox, retained store\r\n");
     console_puts("  gpio [status|set|get|dir|pull] - Show or control GPIO pins & IO_MUX\r\n");
     console_puts("  dma [status]        - Show GDMA multi-channel engine status\r\n");
     console_puts("  modem [status|all|wifi|ble|15.4|coex] - Show or control wireless modem clocks and power\r\n");
@@ -323,7 +343,7 @@ void shell_print_help(void)
     console_puts("  rng [n]             - Draw n hardware random words: bit balance, repeats, time per word\r\n");
     console_puts("  http [status|routes|start|stop] - Show or control zero-allocation local REST/HTTP server\r\n");
     console_puts("  efuse [status|summary|security|mac] - Silicon eFuse controller & security seal state\r\n");
-    console_puts("  ota [status|partitions|switch|rollback|mark-valid|verify] - Dual-slot Flash OTA upgrade & rollback\r\n");
+    console_puts("  ota [status|partitions|mark-valid|verify] - Slot records & image check; the board always boots Slot 0\r\n");
     console_puts("  nvs [status|list|get|set|erase|format] - Non-Volatile Flash Key-Value storage\r\n");
     console_puts("                      set: unquoted number (decimal or 0x hex, max 8 digits) is stored as a number,\r\n");
     console_puts("                      anything else as text; quote the value (\"...\") to keep digits as text\r\n");
@@ -484,7 +504,9 @@ void shell_print_info(void)
     {
         console_puts("Active (");
         put_dec(wdt.feed_interval_ms);
-        console_puts(" ms timeout, 1s epoch window)\r\n");
+        console_puts(" ms timeout, 1s epoch window; RTC WDT backup ");
+        put_dec(WDT_RTC_TIMEOUT_MS / 1000U);
+        console_puts(" s)\r\n");
         console_puts(" Uptime:  ");
         put_dec(wdt.epoch_count);
         console_puts(" s (total feeds: ");
@@ -603,6 +625,7 @@ void shell_print_info(void)
     if (pwtel.current_mode == PM_STATE_ACTIVE) console_puts("ACTIVE");
     else if (pwtel.current_mode == PM_STATE_LIGHT_SLEEP) console_puts("LIGHT_SLEEP");
     else console_puts("DEEP_SLEEP");
+    console_puts(" (record only)");
     console_puts(", Mailbox: ");
     put_hex(pwtel.mailbox_magic);
     console_puts(", WakeCount: ");
@@ -713,7 +736,7 @@ void shell_print_info(void)
 
     ota_status_report_t ota_rep;
     ota_get_status(&ota_rep);
-    console_puts(" OTA:     Active: Slot ");
+    console_puts(" OTA:     Boot: Slot 0 (fixed), Record: Slot ");
     put_dec(ota_rep.active_slot);
     console_puts(" (Seq: ");
     put_dec(ota_rep.active_seq);
@@ -855,6 +878,14 @@ static int shell_next_arg(char **args, char *out, size_t out_size)
     return 1;
 }
 
+/* `ota switch` and `ota rollback`: the records in ota.c do not choose what boots, so changing one
+ * would only make the status wrong */
+static void shell_ota_refuse(void)
+{
+    console_puts("Refused, nothing changed: booting another slot is not implemented. The board always boots "
+                 "Slot 0; flash new firmware over USB or UART.\r\n");
+}
+
 /* Nothing but spaces is left of the command line */
 static bool shell_args_done(const char *args)
 {
@@ -921,51 +952,18 @@ void shell_execute(char *input_buffer)
         }
         else if (strncmp(p, "switch", 6) == 0)
         {
-            p += 6;
-            skip_space(&p);
-            uint32_t target_slot = 1U;
-            if (*p == '0') target_slot = 0U;
-            else if (*p == '1') target_slot = 1U;
-            ota_status_t rc = ota_switch_slot((ota_slot_t)target_slot);
-            if (rc == OTA_OK)
-            {
-                console_puts("Switched active slot to Slot ");
-                put_dec(target_slot);
-                console_puts(" (State: TESTING). Reboot to run new firmware.\r\n");
-            }
-            else if (rc == OTA_ERR_ALREADY_ACTIVE)
-            {
-                console_puts("Slot ");
-                put_dec(target_slot);
-                console_puts(" is already the active slot.\r\n");
-            }
-            else
-            {
-                console_puts("Failed to switch slot: error ");
-                put_dec((uint32_t)(-rc));
-                console_puts("\r\n");
-            }
+            shell_ota_refuse();
         }
         else if (strncmp(p, "rollback", 8) == 0)
         {
-            ota_status_t rc = ota_rollback();
-            if (rc == OTA_OK)
-            {
-                console_puts("Rolled back to previous slot (State: VALID). Reboot to run fallback firmware.\r\n");
-            }
-            else
-            {
-                console_puts("Rollback failed: error ");
-                put_dec((uint32_t)(-rc));
-                console_puts("\r\n");
-            }
+            shell_ota_refuse();
         }
         else if (strncmp(p, "mark-valid", 10) == 0)
         {
             ota_status_t rc = ota_mark_valid();
             if (rc == OTA_OK)
             {
-                console_puts("Current running slot marked as VALID & STABLE.\r\n");
+                console_puts("Slot record marked VALID (no effect on boot: the board always boots Slot 0).\r\n");
             }
             else
             {
@@ -1660,17 +1658,17 @@ void shell_execute(char *input_buffer)
             if (strcmp(mode_str, "active") == 0)
             {
                 power_set_mode(PM_STATE_ACTIVE);
-                console_puts("Power mode transitioned to ACTIVE.\r\n");
+                console_puts("Power mode record: ACTIVE.\r\n");
             }
             else if (strcmp(mode_str, "light") == 0)
             {
                 power_set_mode(PM_STATE_LIGHT_SLEEP);
-                console_puts("Power mode transitioned to LIGHT_SLEEP.\r\n");
+                console_puts("Power mode record: LIGHT_SLEEP. Sleep is not implemented: the CPU keeps running.\r\n");
             }
             else if (strcmp(mode_str, "deep") == 0)
             {
                 power_set_mode(PM_STATE_DEEP_SLEEP);
-                console_puts("Power mode transitioned to DEEP_SLEEP.\r\n");
+                console_puts("Power mode record: DEEP_SLEEP. Sleep is not implemented: the CPU keeps running.\r\n");
             }
             else
             {
@@ -1732,7 +1730,7 @@ void shell_execute(char *input_buffer)
             power_telemetry_t pt;
             power_get_telemetry(&pt);
             console_puts("Power Management & Shared Mailbox Status:\r\n");
-            console_puts("  Mode:             ");
+            console_puts("  Mode record:      ");
             if (pt.current_mode == PM_STATE_ACTIVE) console_puts("ACTIVE\r\n");
             else if (pt.current_mode == PM_STATE_LIGHT_SLEEP) console_puts("LIGHT_SLEEP\r\n");
             else console_puts("DEEP_SLEEP\r\n");

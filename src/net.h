@@ -257,6 +257,9 @@ typedef struct {
     uint32_t checksum_errors;
     uint32_t dropped_packets;
     uint32_t softap_only_drops;   /* DHCP server / captive DNS frames that arrived on the STA (O-47) */
+    uint32_t sta_rx_unicast;      /* ARP and IPv4 frames to our own MAC on the STA: the link works both ways */
+    uint32_t sta_rx_group;        /* broadcast and multicast frames of other hosts on the STA */
+    uint32_t gateway_replies;     /* ARP answers of the gateway */
 } net_telemetry_t;
 
 /* Interface a frame was received on; values match wifi_tx_if_t and the blob's wifi_interface_t */
@@ -304,6 +307,9 @@ net_status_t arp_process_packet(const uint8_t *in_frame, uint16_t in_len,
                                 uint16_t *out_reply_len);
 /* Who-has broadcast for target_ip; the reply lands in the cache through arp_process_packet */
 net_status_t net_arp_request(uint32_t target_ip);
+/* Asks for a sign of life: who-has for the gateway and for the host last heard by broadcast. Answers show
+ * in sta_rx_unicast and gateway_replies */
+void net_probe_link(void);
 /* Address to resolve for dest_ip: itself on the local subnet, else the gateway */
 uint32_t net_next_hop(uint32_t dest_ip);
 

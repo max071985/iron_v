@@ -5,8 +5,8 @@
  * TRM Chapter 3 (§3.7.1 Memory Access) & Chapter 12 (§12.4.2 PMU)
  *
  * Provides bidirectional communication with the LP core coprocessor via
- * retained LP SRAM mailbox (0x50003000), power mode state management
- * (Active, Light Sleep, Deep Sleep), and retained scratchpad memory access.
+ * retained LP SRAM mailbox (0x50003000), a power mode record (nothing sleeps yet),
+ * retained scratchpad memory access and the crash record kept over a restart.
  */
 
 #ifndef POWER_H
@@ -28,17 +28,10 @@
 #define LP_AON_STORE0_OFFSET             0x00U
 #define POWER_AON_STORE_COUNT            10U          /* STORE0 through STORE9 */
 
-/* PMU Base & Power Configuration Register */
-#define PMU_BASE_ADDR                    0x600B0000U
-#define PMU_SLP_HP_PERI_CONF_OFFSET      0x018U
-#define PMU_HP_PERI_PD_EN_BIT            (1U << 31)
-
 /* ========================================================================= */
 /* Parameterized Register Accessor Macros (AGENTS.md Compliance)             */
 /* ========================================================================= */
 #define LP_AON_STORE_REG(idx)            ((volatile uint32_t *)((uintptr_t)(LP_AON_BASE_ADDR + LP_AON_STORE0_OFFSET + ((idx) * 4U))))
-#define LP_AON_STORE0_REG                LP_AON_STORE_REG(0U)
-#define PMU_SLP_HP_PERI_CONF_REG         ((volatile uint32_t *)((uintptr_t)(PMU_BASE_ADDR + PMU_SLP_HP_PERI_CONF_OFFSET)))
 
 /* ========================================================================= */
 /* Command & Wakeup Opcodes                                                  */
@@ -61,6 +54,46 @@
 /* ========================================================================= */
 #define POWER_HANDSHAKE_TIMEOUT_CYCLES   200000U      /* ~1.25 ms @ 160 MHz CPU PLL */
 #define POWER_RETRY_CEILING              10U
+
+/* ========================================================================= */
+/* Crash Record (retained LP_AON store registers)                            */
+/* ========================================================================= */
+/* STORE5 to STORE7 survive the software reset that ends a panic. ESP-IDF v5.4 gives them to the
+ * deep-sleep wake stub only (components/esp_rom/esp32c6/include/esp32c6/rom/rtc.h) and passes its own
+ * panic hint over a restart in STORE6 (components/esp_system/port/soc/esp32c6/reset_reason.c). The
+ * ROM touches them only in its functions for that stub, where STORE5 is the stub's length: bit 31
+ * there makes the ROM reject the rest unread. STORE4 is not free: the ROM reads bit 0 at
+ * every boot and then prints no boot messages. STORE2: Wi-Fi init retries (wifi.h). */
+#define POWER_CRASH_STORE_INFO           5U
+#define POWER_CRASH_STORE_PC             6U
+#define POWER_CRASH_STORE_RA             7U
+
+/* STORE5: marker | check value over PC, RA and the low half | new | interrupt | cause | crashes in a row */
+#define POWER_CRASH_MARKER_BIT           (1U << 31)
+#define POWER_CRASH_INFO_MASK            0xFFFFU      /* below the marker and the 15 check bits */
+#define POWER_CRASH_NEW_BIT              (1U << 15)   /* not yet reported by a boot */
+#define POWER_CRASH_INTERRUPT_BIT        (1U << 14)
+#define POWER_CRASH_CAUSE_SHIFT          8U
+#define POWER_CRASH_CAUSE_MASK           0x3FU
+#define POWER_CRASH_COUNT_MASK           0xFFU
+#define POWER_CRASH_CHECK_SEED           0x43525348U  /* "CRSH"; cleared registers never pass */
+#define POWER_CRASH_NO_FRAME             0x3FU        /* cause: panic without a trap frame */
+
+/* Restart delay after a crash: the short one for the first crashes, then doubled per crash up to the
+ * limit, so a crash at every boot neither runs at full rate nor wears the flash. The count starts
+ * again after a stable uptime. */
+#define POWER_CRASH_DELAY_MS             3000U
+#define POWER_CRASH_DELAY_MAX_MS         60000U
+#define POWER_CRASH_FAST_RESTARTS        3U
+#define POWER_CRASH_STABLE_US            600000000ULL /* 10 minutes */
+
+typedef struct {
+    uint32_t pc;
+    uint32_t ra;
+    uint32_t cause;                      /* mcause code, at most POWER_CRASH_CAUSE_MASK */
+    bool     interrupt;                  /* mcause interrupt flag */
+    uint32_t count;                      /* crashes in a row, this one included */
+} power_crash_t;
 
 /* ========================================================================= */
 /* Driver Status & Error Enumeration                                         */
@@ -148,13 +181,14 @@ int power_sample_telemetry(uint32_t *out_telemetry, uint32_t timeout_cycles);
 
 /*
  * power_set_mode
- * Transitions the system power state (PM_STATE_ACTIVE, PM_STATE_LIGHT_SLEEP, PM_STATE_DEEP_SLEEP).
+ * Records the mode (and tells a running LP core about light sleep). Sleep is not implemented: the
+ * CPU keeps running in every mode.
  */
 int power_set_mode(power_mode_t mode);
 
 /*
  * power_get_mode
- * Returns current system power mode.
+ * Returns the recorded power mode.
  */
 power_mode_t power_get_mode(void);
 
@@ -175,5 +209,40 @@ uint32_t power_read_retained_store(uint32_t store_idx);
  * Writes 32-bit value to retained LP_AON scratchpad register.
  */
 int power_write_retained_store(uint32_t store_idx, uint32_t val);
+
+/*
+ * power_crash_save
+ * Panic path only: records a crash, returns the number of crashes in a row. mcause as in the CSR,
+ * or POWER_CRASH_NO_FRAME. No interrupts, scheduler or flash code.
+ */
+uint32_t power_crash_save(uint32_t mcause, uint32_t pc, uint32_t ra);
+
+/*
+ * power_crash_take
+ * At boot, once: true if the last restart followed a crash. Marks the record as reported.
+ */
+bool power_crash_take(power_crash_t *out);
+
+/*
+ * power_crash_last
+ * What power_crash_take() found at this boot; false if there was no crash.
+ */
+bool power_crash_last(power_crash_t *out);
+
+/*
+ * power_crash_tick
+ * Main loop: ends the row of crashes after POWER_CRASH_STABLE_US of uptime.
+ */
+void power_crash_tick(uint64_t uptime_us);
+
+/*
+ * power_crash_delay_ms
+ * Wait before the restart after the given number of crashes in a row.
+ */
+uint32_t power_crash_delay_ms(uint32_t count);
+
+#if !defined(__riscv)
+void power_mock_crash_reboot(void);      /* forgets what lives in RAM; the store registers stay */
+#endif
 
 #endif // POWER_H

@@ -1095,7 +1095,9 @@ static bool tcp_receive(tcp_pcb_t *pcb, uint32_t seq, const uint8_t *payload, ui
         pcb->rcv_nxt += payload_len;
         s_tcp_telemetry.bytes_rx += payload_len;
         pcb->ack_pending = true;
-        if (pcb->recv_cb != NULL)
+        /* After our tcp_close() the application is done with the connection: later data, such as a
+         * second HTTP request, is acknowledged and dropped. Acting on it with no way to answer is worse */
+        if (pcb->recv_cb != NULL && !pcb->fin_queued)
         {
             s_tcp_in_callback = true;
             net_status_t rs = pcb->recv_cb(pcb->callback_arg, pcb, payload, payload_len);

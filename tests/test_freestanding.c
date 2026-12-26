@@ -980,7 +980,6 @@ static void test_power_mailbox_subsystem(void)
     /* 1. Register Address & Offset Calculation Validation (AGENTS.md rule) */
     TEST_ASSERT((uintptr_t)LP_AON_STORE_REG(0U) == (LP_AON_BASE_ADDR + LP_AON_STORE0_OFFSET), "LP_AON_STORE_REG(0) address calculation");
     TEST_ASSERT((uintptr_t)LP_AON_STORE_REG(9U) == (LP_AON_BASE_ADDR + LP_AON_STORE0_OFFSET + 36U), "LP_AON_STORE_REG(9) address calculation");
-    TEST_ASSERT((uintptr_t)PMU_SLP_HP_PERI_CONF_REG == (PMU_BASE_ADDR + PMU_SLP_HP_PERI_CONF_OFFSET), "PMU_SLP_HP_PERI_CONF_REG address calculation");
 
     /* 2. Mailbox Structure Geometry & Alignment Validation */
     TEST_ASSERT(sizeof(lp_shared_mailbox_t) == 28U, "lp_shared_mailbox_t size must be exactly 28 bytes (7 * 4 bytes)");
@@ -7819,21 +7818,28 @@ static void test_rest_v1(void)
     nvs_mock_reset();
 }
 
-/* Module registry (REV-33): the host build links every module, so all four descriptors and their
- * commands must be in the tables, in init order, unique, and wired to the core's hooks */
+/* Module registry (REV-33): the host build links every module, so the descriptors and commands of the
+ * shipped ones must be in the tables, in init order, unique, and wired to the core's hooks. Modules
+ * added to them are checked for order and unique names only. */
 static void test_module_registry(void)
 {
     printf("  [TEST] Module registry: descriptors, order, commands, routes, events, UDP ports (REV-33)...\n");
     static const char *const want[] = {"light", "mqtt", "ieee802154", "dev"};   /* order 10, 20, 30, 90 */
-    TEST_ASSERT(module_count() == sizeof(want) / sizeof(want[0]) && module_count() <= MODULE_MAX,
-                "every module of the host build registered once");
-    for (uint32_t i = 0U; i < module_count() && i < sizeof(want) / sizeof(want[0]); i++)
+    TEST_ASSERT(module_count() >= sizeof(want) / sizeof(want[0]) && module_count() <= MODULE_MAX,
+                "every module of the host build registered");
+    for (uint32_t i = 0U; i < sizeof(want) / sizeof(want[0]); i++)
     {
-        TEST_ASSERT(strcmp(module_at(i)->name, want[i]) == 0, "registry walks the modules in init order");
-        TEST_ASSERT(module_find(want[i]) == module_at(i), "module_find returns the registry entry");
+        const module_t *m = module_find(want[i]);
+        TEST_ASSERT(m != NULL && strcmp(m->name, want[i]) == 0, "module_find returns the registry entry");
+        TEST_ASSERT(i == 0U || (m != NULL && module_find(want[i - 1U]) != NULL &&
+                                module_find(want[i - 1U])->order < m->order), "shipped modules in init order");
+    }
+    for (uint32_t i = 0U; i < module_count(); i++)
+    {
+        TEST_ASSERT(module_find(module_at(i)->name) == module_at(i), "module names unique");
         for (uint32_t j = i + 1U; j < module_count(); j++)
         {
-            TEST_ASSERT(module_at(i)->order <= module_at(j)->order, "orders ascend");
+            TEST_ASSERT(module_at(i)->order <= module_at(j)->order, "registry walks the modules in init order");
         }
     }
     TEST_ASSERT(module_at(module_count()) == NULL && module_find("nosuch") == NULL && module_find(NULL) == NULL,
@@ -7844,7 +7850,7 @@ static void test_module_registry(void)
     /* Shell commands: the host build has the light, mqtt, 15.4 and dev module commands (do-test and
      * soak live in test.c, on-target only) */
     static const char *const cmds[] = {"light", "mqtt", "15.4", "speedtest", "peek", "poke"};
-    TEST_ASSERT(shell_command_count() == sizeof(cmds) / sizeof(cmds[0]), "every module command of the host build registered once");
+    TEST_ASSERT(shell_command_count() >= sizeof(cmds) / sizeof(cmds[0]), "every module command of the host build registered");
     for (uint32_t i = 0U; i < sizeof(cmds) / sizeof(cmds[0]); i++)
     {
         const shell_command_t *c = shell_command_find(cmds[i], strlen(cmds[i]));
@@ -8024,6 +8030,7 @@ int main(void)
     regress_json();
     regress_mqtt();
     regress_usb();
+    regress_system();
 
     printf("======================================================================\n");
     if (g_assert_failures == 0)

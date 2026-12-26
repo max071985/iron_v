@@ -5,8 +5,8 @@
  * TRM Chapter 3 (§3.7.1 Memory Access) & Chapter 12 (§12.4.2 PMU)
  *
  * Implements bidirectional communication with the LP core coprocessor via
- * retained LP SRAM mailbox (0x50003000), power mode state transitions,
- * and retained scratchpad memory register access.
+ * retained LP SRAM mailbox (0x50003000), the power mode record, retained
+ * scratchpad register access and the crash record.
  */
 
 #include "power.h"
@@ -208,10 +208,9 @@ int power_set_mode(power_mode_t mode)
             return POWER_OK;
 
         case PM_STATE_DEEP_SLEEP:
-#if defined(__riscv)
-            *PMU_SLP_HP_PERI_CONF_REG |= PMU_HP_PERI_PD_EN_BIT;
-            power_fence();
-#endif
+            /* No register write: PMU + 0x18 bit 31, once set here as a "peripheral power-down", is
+             * HP_ACTIVE_BIAS.BIAS_SLEEP (regs/pmu.h). It puts the analog bias of the running chip in
+             * its sleep mode and stays set over software resets. */
             s_power_mode = PM_STATE_DEEP_SLEEP;
             return POWER_OK;
 
@@ -275,3 +274,121 @@ int power_write_retained_store(uint32_t store_idx, uint32_t val)
 
     return POWER_OK;
 }
+
+/* ========================================================================= */
+/* Crash Record                                                              */
+/* ========================================================================= */
+
+static power_crash_t s_last_crash;
+static bool s_last_crash_valid = false;
+static bool s_crash_row_ended = false;
+
+/* The upper half of the info word: marker and check value */
+static uint32_t power_crash_check(uint32_t pc, uint32_t ra, uint32_t info)
+{
+    const uint32_t words[] = { pc, ra, info & (POWER_CRASH_INFO_MASK) };
+    uint32_t h = POWER_CRASH_CHECK_SEED;
+    for (uint32_t i = 0U; i < sizeof(words) / sizeof(words[0]); i++)
+    {
+        h = (h ^ words[i]) * 0x01000193U;    /* FNV-1a prime */
+        h ^= h >> 15;
+    }
+    return POWER_CRASH_MARKER_BIT | ((h >> 1) & ~POWER_CRASH_INFO_MASK);
+}
+
+/* The info word if the record is valid, else 0 (a valid one has a count of at least 1) */
+static uint32_t power_crash_info(void)
+{
+    uint32_t info = power_read_retained_store(POWER_CRASH_STORE_INFO);
+    uint32_t check = power_crash_check(power_read_retained_store(POWER_CRASH_STORE_PC),
+                                       power_read_retained_store(POWER_CRASH_STORE_RA), info);
+    bool valid = (info & ~POWER_CRASH_INFO_MASK) == check && (info & POWER_CRASH_COUNT_MASK) != 0U;
+    return valid ? info : 0U;
+}
+
+static void power_crash_write(uint32_t pc, uint32_t ra, uint32_t info)
+{
+    info &= POWER_CRASH_INFO_MASK;
+    /* Invalid while the words do not belong together: a reset can come in between */
+    (void)power_write_retained_store(POWER_CRASH_STORE_INFO, 0U);
+    (void)power_write_retained_store(POWER_CRASH_STORE_PC, pc);
+    (void)power_write_retained_store(POWER_CRASH_STORE_RA, ra);
+    (void)power_write_retained_store(POWER_CRASH_STORE_INFO, info | power_crash_check(pc, ra, info));
+}
+
+uint32_t power_crash_save(uint32_t mcause, uint32_t pc, uint32_t ra)
+{
+    uint32_t count = power_crash_info() & POWER_CRASH_COUNT_MASK;
+    if (count < POWER_CRASH_COUNT_MASK)
+    {
+        count++;
+    }
+    uint32_t code = mcause & ~(1U << 31);
+    if (code > POWER_CRASH_CAUSE_MASK)
+    {
+        code = POWER_CRASH_CAUSE_MASK;
+    }
+    uint32_t info = POWER_CRASH_NEW_BIT | (code << POWER_CRASH_CAUSE_SHIFT) | count;
+    if ((mcause & (1U << 31)) != 0U)
+    {
+        info |= POWER_CRASH_INTERRUPT_BIT;
+    }
+    power_crash_write(pc, ra, info);
+    return count;
+}
+
+bool power_crash_take(power_crash_t *out)
+{
+    uint32_t info = power_crash_info();
+    if ((info & POWER_CRASH_NEW_BIT) != 0U)
+    {
+        s_last_crash.pc = power_read_retained_store(POWER_CRASH_STORE_PC);
+        s_last_crash.ra = power_read_retained_store(POWER_CRASH_STORE_RA);
+        s_last_crash.cause = (info >> POWER_CRASH_CAUSE_SHIFT) & POWER_CRASH_CAUSE_MASK;
+        s_last_crash.interrupt = (info & POWER_CRASH_INTERRUPT_BIT) != 0U;
+        s_last_crash.count = info & POWER_CRASH_COUNT_MASK;
+        s_last_crash_valid = true;
+        /* Reported: a later restart without a crash must not show it again. The count stays. */
+        power_crash_write(s_last_crash.pc, s_last_crash.ra, info & ~POWER_CRASH_NEW_BIT);
+    }
+    return power_crash_last(out);
+}
+
+bool power_crash_last(power_crash_t *out)
+{
+    if (out != NULL && s_last_crash_valid)
+    {
+        *out = s_last_crash;
+    }
+    return s_last_crash_valid;
+}
+
+void power_crash_tick(uint64_t uptime_us)
+{
+    if (!s_crash_row_ended && uptime_us >= POWER_CRASH_STABLE_US)
+    {
+        s_crash_row_ended = true;
+        (void)power_write_retained_store(POWER_CRASH_STORE_INFO, 0U);
+        (void)power_write_retained_store(POWER_CRASH_STORE_PC, 0U);
+        (void)power_write_retained_store(POWER_CRASH_STORE_RA, 0U);
+    }
+}
+
+uint32_t power_crash_delay_ms(uint32_t count)
+{
+    uint32_t delay = POWER_CRASH_DELAY_MS;
+    for (uint32_t i = POWER_CRASH_FAST_RESTARTS; i < count && delay < POWER_CRASH_DELAY_MAX_MS; i++)
+    {
+        delay *= 2U;
+    }
+    return (delay < POWER_CRASH_DELAY_MAX_MS) ? delay : POWER_CRASH_DELAY_MAX_MS;
+}
+
+#if !defined(__riscv)
+void power_mock_crash_reboot(void)
+{
+    memset(&s_last_crash, 0, sizeof(s_last_crash));
+    s_last_crash_valid = false;
+    s_crash_row_ended = false;
+}
+#endif

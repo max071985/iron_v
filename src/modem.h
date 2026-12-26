@@ -207,6 +207,7 @@
 
 #define MODEM_LPCON_RST_WIFIPWR_BIT          (1U << 0)
 #define MODEM_LPCON_RST_COEX_BIT             (1U << 1)
+#define MODEM_LPCON_RST_ALL                  0xFU       /* Wi-Fi power, coex, I2C master, LP timer */
 #define MODEM_LPCON_CLK_WIFIPWR_FO_BIT       (1U << 0)
 #define MODEM_LPCON_CLK_COEX_FO_BIT          (1U << 1)
 #define MODEM_LPCON_CLK_BCMEM_FO_BIT         (1U << 4)
@@ -331,6 +332,11 @@ typedef struct {
 
 /* Subsystem lifecycle initialization */
 modem_status_t modem_init(void);
+
+#if !defined(__riscv)
+/* Host tests: how often the whole radio was reset */
+uint32_t modem_mock_radio_resets(void);
+#endif
 
 /* Discrete subsystem clock controls */
 modem_status_t modem_enable_wifi_clocks(void);

@@ -25,6 +25,9 @@ The runtime targets the official ESP32-C6-DevKitC-1 development board:
   - Bluetooth 5 (LE) (radio present on the SoC; not used by Iron V)
   - IEEE 802.15.4 (radio driver in the dev build only; no Zigbee or Thread stack)
 
+Drivers: GPIO, GDMA, UART, USB serial, timers and the on-board RGB LED. I2C, SPI, ADC and PWM have only register
+headers (`src/regs/`), no driver. Light and deep sleep are not implemented (`power mode` only records the mode).
+
 ---
 
 ## Directory Topology
@@ -61,13 +64,13 @@ iron-v/
 │   ├── trap_entry.S / trap.c                    # Machine-mode trap entry, exception decoding, panic dump
 │   ├── main.c                                   # Kernel initialization and main loop
 │   ├── clock.c                                  # System clock configuration (160 MHz CPU, 40 MHz APB)
-│   ├── wdt.c                                    # Watchdog supervisor (TIMG0; SWD and RTC watchdog off at boot)
+│   ├── wdt.c                                    # Watchdog supervisor (TIMG0, RTC watchdog as backup; SWD off)
 │   ├── console.c / uart.c / usb_serial.c        # Dual multiplexed console (UART0 & USB CDC-ACM)
 │   ├── arena.c / arena.h                        # Static memory allocator and linear scratchpad
 │   ├── dpc.c / dpc.h                            # Lock-free SPSC deferred procedure call ring buffer
 │   ├── interrupt.c / systimer.c / timer.c       # Interrupt matrix, high-res SYSTIMER, and periodic timer
 │   ├── task.c / task_switch.S                   # Cooperative coroutine task engine
-│   ├── pmp.c / power.c / lp_core.c              # PMP/APM drivers (no protection set up), sleep, LP mailbox
+│   ├── pmp.c / power.c / lp_core.c              # PMP/APM drivers (no protection set up), power mode (no sleep), LP mailbox
 │   ├── gpio.c / gdma.c                          # GPIO Matrix routing and multi-channel GDMA engine
 │   ├── module.c / module.h                      # Module registry (init, routes, tick, events, commands)
 │   ├── modem.c / wifi.c                         # Modem clocks, Wi-Fi (Espressif blob glue)
@@ -217,6 +220,52 @@ On a provisioned board, hold the BOOT button (long press) to open it again. On t
 Settings are kept at `0x790000` and survive `make flash` upgrades. A downgrade is not supported in full: older
 firmware may find no settings or old ones, so Wi-Fi may have to be set up again, and a later upgrade can bring back
 the settings saved before the downgrade. `make erase_flash` removes everything.
+
+To spare the flash, a few changes are saved at once and further ones about once a minute (the last value wins;
+a change not yet saved is lost on a power cut). Erasing the old copies of a replaced password can take up to
+6 hours when passwords were changed several times in a row. Console commands save at once.
+
+### 7. Updates
+Firmware is updated over USB or UART with `make flash`. There is no network update. The `ota` commands manage
+the records of a two-slot layout, but the ROM always boots slot 0, so `ota switch` does not start the second slot.
+
+---
+
+## Writing a module
+
+An application is a module in `src/modules/<name>/` (lowercase letters, digits and `_`); `light` is a complete
+example. The core finds modules through linker tables, so none of its files change.
+
+1. `module.mk`: `MODULE_SRCS_<name> := <sources with their paths>` and `MODULE_REQUIRES_<name> := <modules it needs>`
+   (may be empty). Sources that cannot be host-compiled also go in `MODULE_TARGET_ONLY_<name>`.
+2. Describe it with `MODULE_DEFINE` (`src/module.h`). All hooks are optional:
+
+   ```c
+   MODULE_DEFINE(s_fan_module, { .name = "fan", .order = 40U,     /* lower starts first */
+                                 .init = fan_init, .routes = fan_routes, .tick = fan_tick });
+   ```
+3. Console command (`src/shell.h`), `help` lists its help line:
+
+   ```c
+   SHELL_COMMAND_DEFINE(s_fan_cmd, { .name = "fan", .help = "fan [on|off] - Fan", .run = fan_shell });
+   ```
+4. HTTP routes, registered in the `routes` hook: `http_route_register("/api/v1/fan", HTTP_METHOD_POST, fan_post);`
+   The handler's first argument is the query string, or a POST's body; it writes the reply into the second.
+5. Select it with `MODULES_ADD=fan` in `.config`, or in a profile of your own: copy `profiles/light.config`, set
+   `MODULES`, and build with `make PROFILE=<file name>`. `.config` accepts only the keys in `config.example`, so
+   a module's own settings go in NVS (`src/nvs.h`; a key ending in `_pass` is treated as a password).
+
+Rules:
+- `tick` runs on the main loop and must not block: no busy waits. The watchdog resets a stuck loop.
+- Route handlers can run on the Wi-Fi task's 8 KB stack: keep large buffers `static`.
+- There is no heap for modules: use static memory.
+- `make host-test` compiles every module with the host `gcc`: put register and RISC-V code under
+  `#if defined(__riscv)` or in a target-only source.
+- A TCP client (`tcp_connect()`) on an address not yet in the ARP table loses its first SYN and waits for the
+  retry; `mqtt.c` shows how to resolve ARP first.
+
+Limits: 16 modules; 28 HTTP routes, the core's included; a POST body of 255 bytes; 32 settings in all, keys of
+up to 31 characters and values of up to 64 bytes (strings 63 characters).
 
 ---
 

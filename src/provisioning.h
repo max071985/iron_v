@@ -38,6 +38,24 @@ extern "C" {
 #define PROV_US_PER_SECOND               1000000ULL
 #define PROV_SCAN_MIN_INTERVAL_US        10000000ULL   /* between two scans asked for over HTTP */
 
+/* A link that is associated but dead. After PROV_DEAD_IDLE_US without a frame to our address the gateway and
+ * the host last heard are asked by ARP every PROV_DEAD_PROBE_US. After PROV_DEAD_MIN_PROBES questions in
+ * vain (10 min, longer than a router takes to reboot), or PROV_DEAD_SILENCE_US without an address, the
+ * station rejoins; again after twice PROV_DEAD_SILENCE_US and so on up to PROV_DEAD_WAIT_MAX_US. See
+ * prov_link_dead() */
+#define PROV_DEAD_CHECK_US               1000000ULL
+#define PROV_DEAD_IDLE_US                300000000ULL    /* 5 min */
+#define PROV_DEAD_PROBE_US               30000000ULL
+#define PROV_DEAD_PROVE_US               300000000ULL    /* between questions to a gateway that never answered */
+#define PROV_DEAD_MIN_PROBES             20U
+#define PROV_DEAD_SILENCE_US             600000000ULL    /* 10 min */
+#define PROV_DEAD_WAIT_MAX_US            14400000000ULL  /* 4 h */
+/* A gateway silent for this many questions while other hosts reach us is no witness any more */
+#define PROV_DEAD_GATEWAY_MISSES         3U
+/* Restart: after this many rejoins in vain and this much silence */
+#define PROV_DEAD_RESTART_REJOINS        3U
+#define PROV_DEAD_RESTART_US             3600000000ULL   /* 1 h */
+
 /* Setup mode (REV-15): setup SoftAP opened by the button on a provisioned board. It closes once
  * it has been unused (no client connected, no portal join) for the idle timeout, at the latest
  * after the maximum, never while a portal join is in flight. */
@@ -94,6 +112,7 @@ typedef struct {
     bool     fast_path;        /* current STA-only attempt targets the cached BSSID/channel (REV-12) */
     uint32_t attempts;
     uint32_t link_losses;      /* established links lost since boot */
+    uint32_t dead_rejoins;     /* of these: associated but dead, left by us */
     uint64_t next_event_us;    /* JOINING timeout, HANDOVER time or RETRY_WAIT end */
     uint64_t retry_delay_us;   /* backoff for the next failure (before jitter, wifi_link.h) */
 } prov_join_info_t;

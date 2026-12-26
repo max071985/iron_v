@@ -5,13 +5,15 @@
  * TRM Chapter 3 (§3.7.1 Memory Access) & Chapter 12 (§12.4.2 PMU)
  *
  * Implements bidirectional communication with the LP core coprocessor via
- * retained LP SRAM mailbox (0x50003000), power mode state transitions,
- * and retained scratchpad memory register access.
+ * retained LP SRAM mailbox (0x50003000), the power mode record, retained
+ * scratchpad register access and the brownout detector.
  */
 
 #include "power.h"
 #include "lp_core.h"
 #include "string.h"
+#include "regs/lp_ana.h"
+#include "regs/i2c_ana.h"
 
 /* ========================================================================= */
 /* Subsystem Internal State Tracking                                         */
@@ -272,5 +274,164 @@ int power_write_retained_store(uint32_t store_idx, uint32_t val)
     s_mock_aon_store[store_idx] = val;
 #endif
 
+    return POWER_OK;
+}
+
+/* ========================================================================= */
+/* Brownout Detector                                                         */
+/* ========================================================================= */
+
+#if defined(__riscv)
+
+static inline uint32_t bod_read(volatile uint32_t *reg)
+{
+    return *reg;
+}
+
+static inline void bod_write(volatile uint32_t *reg, uint32_t val)
+{
+    *reg = val;
+    power_fence();
+}
+
+#else
+
+static power_mock_brownout_t s_mock_bod;
+
+power_mock_brownout_t *power_mock_brownout(void)
+{
+    return &s_mock_bod;
+}
+
+static uint32_t *bod_mock_reg(volatile uint32_t *reg)
+{
+    if (reg == LP_ANA_BOD_MODE0_CNTL_REG) return &s_mock_bod.bod_mode0;
+    if (reg == LP_ANA_BOD_MODE1_CNTL_REG) return &s_mock_bod.bod_mode1;
+    if (reg == LP_ANA_FIB_ENABLE_REG) return &s_mock_bod.fib_enable;
+    if (reg == I2C_ANA_MST_ANA_CONF1_REG) return &s_mock_bod.ana_conf1;
+    if (reg == I2C_ANA_MST_ANA_CONF2_REG) return &s_mock_bod.ana_conf2;
+    return (reg == I2C_ANA_MST_I2C_CTRL_REG(0U)) ? &s_mock_bod.i2c_ctrl[0] : &s_mock_bod.i2c_ctrl[1];
+}
+
+static uint32_t bod_read(volatile uint32_t *reg)
+{
+    return *bod_mock_reg(reg);
+}
+
+/* A transfer ends at once, on the master ANA_CONF2 selects for the slave only */
+static void bod_write(volatile uint32_t *reg, uint32_t val)
+{
+    uint32_t *mock = bod_mock_reg(reg);
+    *mock = val;
+    uint32_t master = ((s_mock_bod.ana_conf2 & POWER_I2C_ULP_CAL_MST_SEL_BIT) != 0U) ? 0U : 1U;
+    if (mock != &s_mock_bod.i2c_ctrl[0] && mock != &s_mock_bod.i2c_ctrl[1])
+    {
+        return;
+    }
+    s_mock_bod.ana_conf1_at_transfer = s_mock_bod.ana_conf1;
+    if (s_mock_bod.stuck)
+    {
+        *mock |= I2C_ANA_MST_BUSY_BIT;
+    }
+    else if (mock == &s_mock_bod.i2c_ctrl[master] &&
+             (val & (I2C_ANA_MST_SLAVE_ADDR_MASK | I2C_ANA_MST_SLAVE_REG_ADDR_MASK)) ==
+                 I2C_ANA_MST_CMD_READ(POWER_I2C_BOD_SLAVE, POWER_I2C_BOD_THRESHOLD_REG))
+    {
+        if ((val & I2C_ANA_MST_READ_WRITE_BIT) != 0U)
+        {
+            s_mock_bod.threshold_reg = (uint8_t)((val & I2C_ANA_MST_DATA_MASK) >> I2C_ANA_MST_DATA_SHIFT);
+        }
+        *mock = (val & ~I2C_ANA_MST_DATA_MASK) | ((uint32_t)s_mock_bod.threshold_reg << I2C_ANA_MST_DATA_SHIFT);
+    }
+}
+
+#endif /* __riscv */
+
+static bool bod_i2c_idle(volatile uint32_t *ctrl)
+{
+    for (uint32_t i = 0U; i < POWER_I2C_POLL_LIMIT; i++)
+    {
+        if ((bod_read(ctrl) & I2C_ANA_MST_BUSY_BIT) == 0U)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* One transfer with the threshold register; *data is what the bus returned */
+static bool bod_i2c_transfer(volatile uint32_t *ctrl, uint32_t cmd, uint32_t *data)
+{
+    if (!bod_i2c_idle(ctrl))
+    {
+        return false;
+    }
+    bod_write(ctrl, cmd);
+    if (!bod_i2c_idle(ctrl))
+    {
+        return false;
+    }
+    *data = (bod_read(ctrl) & I2C_ANA_MST_DATA_MASK) >> I2C_ANA_MST_DATA_SHIFT;
+    return true;
+}
+
+/* REGI2C_WRITE_MASK(I2C_BOD, I2C_BOD_THRESHOLD, level) as in regi2c_enable_block() and
+ * regi2c_write_mask_impl() of esp_rom_hp_regi2c_esp32c6.c, with bounded waits and a read back.
+ * ANA_CONF1 selects the slave; it is put back because the PHY library uses the same master. */
+static bool bod_set_threshold(uint32_t level)
+{
+    volatile uint32_t *ctrl =
+        I2C_ANA_MST_I2C_CTRL_REG(((bod_read(I2C_ANA_MST_ANA_CONF2_REG) & POWER_I2C_ULP_CAL_MST_SEL_BIT) != 0U) ? 0U : 1U);
+    uint32_t conf1 = bod_read(I2C_ANA_MST_ANA_CONF1_REG);
+    uint32_t val = 0U;
+
+    bod_write(I2C_ANA_MST_ANA_CONF1_REG, I2C_ANA_MST_ANA_CONF1_DEFAULT_MASK & ~I2C_ANA_MST_ANA_CONF1_ULP_CAL_RD_BIT);
+
+    bool ok = bod_i2c_transfer(ctrl, I2C_ANA_MST_CMD_READ(POWER_I2C_BOD_SLAVE, POWER_I2C_BOD_THRESHOLD_REG), &val);
+    if (ok)
+    {
+        val = (val & ~POWER_I2C_BOD_THRESHOLD_MASK) | level;
+        ok = bod_i2c_transfer(ctrl, I2C_ANA_MST_CMD_WRITE(POWER_I2C_BOD_SLAVE, POWER_I2C_BOD_THRESHOLD_REG, val), &val) &&
+             bod_i2c_transfer(ctrl, I2C_ANA_MST_CMD_READ(POWER_I2C_BOD_SLAVE, POWER_I2C_BOD_THRESHOLD_REG), &val) &&
+             (val & POWER_I2C_BOD_THRESHOLD_MASK) == level;
+    }
+
+    bod_write(I2C_ANA_MST_ANA_CONF1_REG, conf1);
+    return ok;
+}
+
+/* ESP-IDF v5.4: brownout_hal_config() (components/hal/brownout_hal.c, components/hal/esp32c6/include/
+ * hal/brownout_ll.h) with the configuration esp_brownout_init() uses without its interrupt.
+ *
+ * Mode 1, a direct system reset, is on from power-up (TRM §12.4.4) and modem_enable_rf_synthesizer()
+ * writes the same setting; it stays, as in ESP-IDF's bootloader (brownout_ll_ana_reset_enable(true)).
+ * Mode 0 comes on top with ESP-IDF's settings. Both use the threshold set here and both report
+ * RESET_CAUSE_BROWNOUT, because mode 0 is set to a system reset: a chip reset would read as power-on. */
+int power_brownout_init(void)
+{
+    if (!bod_set_threshold(POWER_BROWNOUT_LEVEL))
+    {
+        return POWER_ERR_TIMEOUT;
+    }
+
+    bod_write(LP_ANA_FIB_ENABLE_REG, bod_read(LP_ANA_FIB_ENABLE_REG) & ~POWER_BROWNOUT_FIB_MODE1_BIT);
+    bod_write(LP_ANA_BOD_MODE1_CNTL_REG, bod_read(LP_ANA_BOD_MODE1_CNTL_REG) | LP_ANA_BOD_MODE1_CNTL_BOD_MODE1_RESET_ENA_M);
+
+    uint32_t mode0 = bod_read(LP_ANA_BOD_MODE0_CNTL_REG);
+    mode0 &= ~(LP_ANA_BOD_MODE0_CNTL_BOD_MODE0_INTR_WAIT_M | LP_ANA_BOD_MODE0_CNTL_BOD_MODE0_CNT_CLR_M);
+    mode0 |= LP_ANA_BOD_MODE0_CNTL_BOD_MODE0_INTR_WAIT_V(POWER_BROWNOUT_INTR_WAIT) |
+             LP_ANA_BOD_MODE0_CNTL_BOD_MODE0_CLOSE_FLASH_ENA_M |
+             LP_ANA_BOD_MODE0_CNTL_BOD_MODE0_PD_RF_ENA_M;
+    bod_write(LP_ANA_BOD_MODE0_CNTL_REG, mode0);
+    bod_write(LP_ANA_BOD_MODE0_CNTL_REG, mode0 | LP_ANA_BOD_MODE0_CNTL_BOD_MODE0_CNT_CLR_M);
+    bod_write(LP_ANA_BOD_MODE0_CNTL_REG, mode0);
+
+    mode0 |= LP_ANA_BOD_MODE0_CNTL_BOD_MODE0_RESET_WAIT_V(POWER_BROWNOUT_RESET_WAIT) |
+             LP_ANA_BOD_MODE0_CNTL_BOD_MODE0_RESET_SEL_M |     /* 1 = system reset */
+             LP_ANA_BOD_MODE0_CNTL_BOD_MODE0_RESET_ENA_M;
+    bod_write(LP_ANA_BOD_MODE0_CNTL_REG, mode0);
+
+    /* INTR_ENA switches mode 0 on (brownout_ll_bod_enable); the interrupt itself stays off in INT_ENA */
+    bod_write(LP_ANA_BOD_MODE0_CNTL_REG, mode0 | LP_ANA_BOD_MODE0_CNTL_BOD_MODE0_INTR_ENA_M);
     return POWER_OK;
 }

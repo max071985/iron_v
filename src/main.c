@@ -107,6 +107,13 @@ void main(void)
     /* Initialize Modem Clock & Power Control (MODEM_SYSCON / MODEM_LPCON) */
     modem_init();
 
+    /* Brownout detector at ESP-IDF's level. It needs the analog I2C clock from modem_init(); until here,
+     * after a power-up, the hardware's own default level protects. Before Wi-Fi draws its current. */
+    if (power_brownout_init() != POWER_OK)
+    {
+        console_puts("[BOOT] Brownout level not set: the detector keeps its previous level\r\n");
+    }
+
     /* Hardware RNG clock (REV-20): the Wi-Fi blob draws random numbers from wifi_init on */
     hw_rng_init();
 

@@ -5,8 +5,8 @@
  * TRM Chapter 3 (§3.7.1 Memory Access) & Chapter 12 (§12.4.2 PMU)
  *
  * Provides bidirectional communication with the LP core coprocessor via
- * retained LP SRAM mailbox (0x50003000), power mode state management
- * (Active, Light Sleep, Deep Sleep), and retained scratchpad memory access.
+ * retained LP SRAM mailbox (0x50003000), a power mode record (nothing sleeps yet),
+ * retained scratchpad memory access, and the brownout detector.
  */
 
 #ifndef POWER_H
@@ -54,6 +54,24 @@
 /* ========================================================================= */
 #define POWER_HANDSHAKE_TIMEOUT_CYCLES   200000U      /* ~1.25 ms @ 160 MHz CPU PLL */
 #define POWER_RETRY_CEILING              10U
+
+/* ========================================================================= */
+/* Brownout Detector                                                         */
+/* ========================================================================= */
+/* ESP-IDF's default level for the ESP32-C6, about 2.51 V (v5.4,
+ * components/esp_system/port/soc/esp32c6/Kconfig.system: ESP_BROWNOUT_DET_LVL_SEL_7) */
+#define POWER_BROWNOUT_LEVEL             7U
+#define POWER_BROWNOUT_INTR_WAIT         2U           /* LP_FAST_CLK cycles, as brownout_hal_config() */
+#define POWER_BROWNOUT_RESET_WAIT        0x3FFU
+#define POWER_BROWNOUT_FIB_MODE1_BIT     (1U << 1)    /* brownout_ll.h: BROWNOUT_DETECTOR_LL_FIB_ENABLE */
+
+/* The threshold sits behind the analog I2C bus (components/soc/esp32c6/include/soc/regi2c_brownout.h,
+ * components/esp_rom/patches/esp_rom_hp_regi2c_esp32c6.c) */
+#define POWER_I2C_BOD_SLAVE              0x61U
+#define POWER_I2C_BOD_THRESHOLD_REG      5U
+#define POWER_I2C_BOD_THRESHOLD_MASK     0x07U
+#define POWER_I2C_ULP_CAL_MST_SEL_BIT    (1U << 10)   /* ANA_CONF2: 1 = I2C0 master, 0 = I2C1 */
+#define POWER_I2C_POLL_LIMIT             100000U      /* one transfer takes microseconds */
 
 /* ========================================================================= */
 /* Driver Status & Error Enumeration                                         */
@@ -169,5 +187,29 @@ uint32_t power_read_retained_store(uint32_t store_idx);
  * Writes 32-bit value to retained LP_AON scratchpad register.
  */
 int power_write_retained_store(uint32_t store_idx, uint32_t val);
+
+/*
+ * power_brownout_init
+ * Sets the brownout threshold and a system reset on brownout (reset cause RESET_CAUSE_BROWNOUT).
+ * Call after modem_init(), which clocks the analog I2C master. POWER_ERR_TIMEOUT: the threshold could
+ * not be set and nothing else was changed.
+ */
+int power_brownout_init(void);
+
+#if !defined(__riscv)
+/* Host tests: the emulated brownout registers; stuck = the I2C master never finishes */
+typedef struct {
+    uint32_t bod_mode0;
+    uint32_t bod_mode1;
+    uint32_t fib_enable;
+    uint32_t ana_conf1;
+    uint32_t ana_conf2;
+    uint32_t i2c_ctrl[2];
+    uint32_t ana_conf1_at_transfer;
+    uint8_t  threshold_reg;
+    bool     stuck;
+} power_mock_brownout_t;
+power_mock_brownout_t *power_mock_brownout(void);
+#endif
 
 #endif // POWER_H
